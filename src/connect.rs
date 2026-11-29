@@ -61,6 +61,10 @@ fn valid_host(h: &str) -> bool {
 }
 
 fn hop(p: &Profile, secrets: &Secrets, jump: Option<Box<SshProfile>>) -> Result<SshProfile, String> {
+    // The id keys Keychain slots and secret maps.
+    if p.id.is_empty() {
+        return Err("invalid profile id".into());
+    }
     if !valid_host(&p.host) {
         return Err("invalid host".into());
     }
@@ -142,7 +146,7 @@ pub fn passphrase_owner<'a>(err: &PortixError, chain: &[&'a Profile], home: &Pat
     })
 }
 
-/// Connects in flight, one per (host, port).
+/// Connects in flight, one per (host, port) of every hop in the chain.
 #[derive(Default)]
 pub struct Attempts {
     live: HashSet<(String, u16)>,
@@ -157,18 +161,35 @@ pub enum Finish {
 }
 
 impl Attempts {
-    pub fn begin(&mut self, host: &str, port: u16) -> Result<(), String> {
-        if self.live.insert((host.to_owned(), port)) { Ok(()) } else { Err("already connecting".into()) }
+    /// Takes every hop's (host, port), or none of them.
+    pub fn begin(&mut self, keys: &[(String, u16)]) -> Result<(), String> {
+        if keys.iter().any(|k| self.live.contains(k)) {
+            return Err("already connecting".into());
+        }
+        self.live.extend(keys.iter().cloned());
+        Ok(())
     }
 
-    pub fn finish(&mut self, host: &str, port: u16) -> Finish {
-        self.live.remove(&(host.to_owned(), port));
+    pub fn finish(&mut self, keys: &[(String, u16)]) -> Finish {
+        for k in keys {
+            self.live.remove(k);
+        }
         if self.shut_down { Finish::Drop } else { Finish::Keep }
     }
 
     pub fn shutdown(&mut self) {
         self.shut_down = true;
     }
+}
+
+/// After AuthenticationFailed: the hop whose Keychain password to drop and
+/// ask for again. The target first, else the innermost Keychain hop. None
+/// when every password was typed, so a typed mistake does not loop.
+pub fn reprompt_after_auth_failure(keychain_sourced: &HashSet<String>, chain_ids: &[&str], target: &str) -> Option<String> {
+    if keychain_sourced.contains(target) {
+        return Some(target.to_owned());
+    }
+    chain_ids.iter().rev().find(|id| keychain_sourced.contains(**id)).map(|id| (*id).to_owned())
 }
 
 /// (profile id, secret) pairs for Keychain: only after a successful connect,
@@ -391,28 +412,75 @@ mod tests {
         assert_eq!(passphrase_owner(&PortixError::AuthenticationFailed, &chain, home), None);
     }
 
+    fn keys(v: &[(&str, u16)]) -> Vec<(String, u16)> {
+        v.iter().map(|(h, p)| (h.to_string(), *p)).collect()
+    }
+
     #[test]
     fn attempts_refuse_second_connect_same_host() {
         let mut a = Attempts::default();
-        assert_eq!(a.begin("h", 22), Ok(()));
-        assert_eq!(a.begin("h", 22), Err("already connecting".into()));
-        assert_eq!(a.finish("h", 22), Finish::Keep);
-        assert_eq!(a.begin("h", 22), Ok(()));
+        let h = keys(&[("h", 22)]);
+        assert_eq!(a.begin(&h), Ok(()));
+        assert_eq!(a.begin(&h), Err("already connecting".into()));
+        assert_eq!(a.finish(&h), Finish::Keep);
+        assert_eq!(a.begin(&h), Ok(()));
     }
 
     #[test]
     fn attempts_allow_different_port() {
         let mut a = Attempts::default();
-        assert_eq!(a.begin("h", 22), Ok(()));
-        assert_eq!(a.begin("h", 2222), Ok(()));
+        assert_eq!(a.begin(&keys(&[("h", 22)])), Ok(()));
+        assert_eq!(a.begin(&keys(&[("h", 2222)])), Ok(()));
+    }
+
+    #[test]
+    fn attempts_refuse_shared_jump_host_all_or_nothing() {
+        let mut a = Attempts::default();
+        let first = keys(&[("j", 22), ("t1", 22)]);
+        let second = keys(&[("j", 22), ("t2", 22)]);
+        assert_eq!(a.begin(&first), Ok(()));
+        assert_eq!(a.begin(&second), Err("already connecting".into()));
+        // The refused attempt took nothing: t2 alone is still free.
+        assert_eq!(a.begin(&keys(&[("t2", 22)])), Ok(()));
+        a.finish(&keys(&[("t2", 22)]));
+        assert_eq!(a.finish(&first), Finish::Keep);
+        assert_eq!(a.begin(&second), Ok(()));
+        a.finish(&second);
+        assert_eq!(a.begin(&first), Ok(()));
+    }
+
+    #[test]
+    fn attempts_chain_through_own_host_twice_is_fine() {
+        let mut a = Attempts::default();
+        assert_eq!(a.begin(&keys(&[("h", 22), ("h", 22)])), Ok(()));
     }
 
     #[test]
     fn finish_after_shutdown_drops() {
         let mut a = Attempts::default();
-        a.begin("h", 22).unwrap();
+        let h = keys(&[("h", 22)]);
+        a.begin(&h).unwrap();
         a.shutdown();
-        assert_eq!(a.finish("h", 22), Finish::Drop);
+        assert_eq!(a.finish(&h), Finish::Drop);
+    }
+
+    #[test]
+    fn reprompt_target_first_then_innermost_keychain_hop() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let chain = ["j1", "j2", "t"];
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "t"]), &chain, "t"), Some("t".into()));
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "j2"]), &chain, "t"), Some("j2".into()));
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1"]), &chain, "t"), Some("j1".into()));
+        // Typed by the user: no loop, the banner stays.
+        assert_eq!(reprompt_after_auth_failure(&set(&[]), &chain, "t"), None);
+        // A stale id not in this chain is ignored.
+        assert_eq!(reprompt_after_auth_failure(&set(&["x"]), &chain, "t"), None);
+    }
+
+    #[test]
+    fn build_rejects_empty_profile_id() {
+        let a = p("", None);
+        assert_eq!(build(&a, std::slice::from_ref(&a), &Secrets::default()).unwrap_err(), "invalid profile id");
     }
 
     #[test]

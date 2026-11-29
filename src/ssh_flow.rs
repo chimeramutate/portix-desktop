@@ -24,13 +24,13 @@ use crate::{TermSession, View, Workspace, font_size, keychain};
 pub struct Attempt {
     target: Profile,
     all: Vec<Profile>,
-    /// The `Attempts` key: the target's host and port.
-    key: (String, u16),
+    /// The `Attempts` keys: every hop's host and port, outermost first.
+    keys: Vec<(String, u16)>,
     secrets: Secrets,
-    /// What the user typed, saved to Keychain only once connected.
+    /// What the user typed with "Save to Keychain" ticked, saved only once connected.
     pending: Secrets,
-    /// Cleared when any secret dialog had "Save to Keychain" unticked.
-    save: bool,
+    /// Hops whose password in `secrets` came from Keychain this attempt.
+    keychain_pw: HashSet<String>,
     /// (host, port, fingerprint) to trust before the next connect.
     trust: Option<(String, u16, String)>,
     /// Key hops whose Keychain passphrase slot was already read this attempt.
@@ -59,12 +59,21 @@ impl Workspace {
     pub(crate) fn connect_profile(&mut self, target: Profile, window: &mut Window, cx: &mut Context<Self>) {
         self.open_error = None;
         cx.notify();
-        // Validates every hop before anything else, and gives the target's port.
-        let key = match connect::build(&target, &self.profiles, &Secrets::default()) {
-            Ok(p) => (p.host, p.port),
+        // Validates every hop before anything else, and gives every hop's (host, port).
+        let mut keys = Vec::new();
+        match connect::build(&target, &self.profiles, &Secrets::default()) {
+            Ok(p) => {
+                let mut hop = Some(&p);
+                while let Some(h) = hop {
+                    keys.push((h.host.clone(), h.port));
+                    hop = h.jump_host.as_deref();
+                }
+            }
             Err(e) => return self.banner(&target.name, e),
-        };
-        if let Err(e) = self.attempts.begin(&key.0, key.1) {
+        }
+        // The engine keys pending host keys and prompts per hop, so a jump
+        // host shared with a running attempt is refused too.
+        if let Err(e) = self.attempts.begin(&keys) {
             return self.banner(&target.name, e);
         }
         let all = self.profiles.clone();
@@ -81,10 +90,10 @@ impl Workspace {
         let mut attempt = Attempt {
             target,
             all,
-            key,
+            keys,
             secrets: Secrets::default(),
             pending: Secrets::default(),
-            save: true,
+            keychain_pw: HashSet::new(),
             trust: None,
             tried_keychain: HashSet::new(),
         };
@@ -98,6 +107,7 @@ impl Workspace {
                 for (read, id) in reads {
                     // Denied or missing reads are `Ask`: the dialog asks later.
                     if let PasswordSource::Saved(secret) = connect::password_source(read) {
+                        attempt.keychain_pw.insert(id.clone());
                         attempt.secrets.passwords.insert(id, secret);
                     }
                 }
@@ -141,18 +151,25 @@ impl Workspace {
         cx.notify();
         let err = match result {
             Ok(Ok((info, io))) => {
-                if self.attempts.finish(&attempt.key.0, attempt.key.1) == Finish::Drop {
+                if self.attempts.finish(&attempt.keys) == Finish::Drop {
                     runtime().spawn(ssh::disconnect(info.id));
                     return;
                 }
-                let save = connect::secrets_to_save(true, &attempt.pending, attempt.save);
+                // `pending` holds only secrets whose dialog had Save ticked.
+                let save = connect::secrets_to_save(true, &attempt.pending, true);
                 if !save.is_empty() {
-                    // ponytail: a failed Keychain write is dropped silently; the session is open anyway.
-                    runtime().spawn_blocking(move || {
-                        for (id, secret) in save {
-                            let _ = keychain::save_password(&id, &secret);
+                    let name = attempt.target.name.clone();
+                    let task = runtime().spawn_blocking(move || save.iter().all(|(id, s)| keychain::save_password(id, s).is_ok()));
+                    cx.spawn_in(window, async move |this, cx| {
+                        if !task.await.unwrap_or(false) {
+                            // The session is open; say so without blocking it. No secret here.
+                            let _ = this.update(cx, |this, cx| {
+                                this.open_error = Some(("Could not save to Keychain".into(), format!("{name} is connected, but its secret was not saved.")));
+                                cx.notify();
+                            });
                         }
-                    });
+                    })
+                    .detach();
                 }
                 return self.open_terminal(&attempt.target, info, io, window, cx);
             }
@@ -194,7 +211,22 @@ impl Workspace {
                 }
                 self.ask_passphrase(attempt, profile_id, window, cx)
             }
-            Outcome::Failed(msg) => self.give_up(attempt, msg),
+            Outcome::Failed(msg) => {
+                // A wrong Keychain password: drop it and ask, so the user can
+                // fix it instead of failing on the same entry every Enter.
+                if matches!(err, PortixError::AuthenticationFailed) {
+                    let ids = connect::chain(&attempt.target, &attempt.all)
+                        .map(|c| c.iter().map(|p| p.id.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    if let Some(id) = connect::reprompt_after_auth_failure(&attempt.keychain_pw, &ids, &attempt.target.id) {
+                        attempt.keychain_pw.remove(&id);
+                        attempt.secrets.passwords.remove(&id);
+                        return self.advance(attempt, window, cx);
+                    }
+                }
+                self.give_up(attempt, msg)
+            }
         }
     }
 
@@ -251,9 +283,18 @@ impl Workspace {
             }
             DialogEvent::Action(label) => *label,
         };
+        let cancel = matches!(label, "Cancel" | "Close");
+        // An empty secret would only cost failed auth attempts.
+        if let Dialog::Password { input, .. } | Dialog::Passphrase { input, .. } = &asking.dialog
+            && !cancel
+            && input.read(cx).is_empty()
+        {
+            self.asking = Some(asking);
+            return;
+        }
         window.focus(&self.grid_focus);
         let Asking { dialog, mut attempt, host, port, profile_id } = asking;
-        if matches!(label, "Cancel" | "Close") {
+        if cancel {
             clear_inputs(&dialog, cx);
             return self.give_up_quietly(attempt);
         }
@@ -281,14 +322,10 @@ impl Workspace {
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
     /// or prompt answers for every hop, so nothing leaks into the next connect.
     fn give_up_quietly(&mut self, attempt: Attempt) {
-        self.attempts.finish(&attempt.key.0, attempt.key.1);
-        if let Ok(chain) = connect::build(&attempt.target, &attempt.all, &Secrets::default()) {
-            let mut hop = Some(&chain);
-            while let Some(h) = hop {
-                host_keys::forget_pending_host_key(&h.host, h.port);
-                keyboard_interactive::clear_pending(&h.host, h.port);
-                hop = h.jump_host.as_deref();
-            }
+        self.attempts.finish(&attempt.keys);
+        for (host, port) in &attempt.keys {
+            host_keys::forget_pending_host_key(host, *port);
+            keyboard_interactive::clear_pending(host, *port);
         }
     }
 
@@ -297,9 +334,10 @@ impl Workspace {
     }
 
     fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
-        // tokio output -> std mpsc. Dropping `tx` when the remote closes ends
-        // the parser thread, and the view shows "[process exited]".
-        let (tx, rx) = std::sync::mpsc::channel();
+        // tokio output -> bounded std mpsc, so a slow parser blocks this thread
+        // and backpressure reaches the engine. Dropping `tx` when the remote
+        // closes ends the parser thread, and the view shows "[process exited]".
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
         let mut output = io.output;
         std::thread::spawn(move || {
             while let Some(chunk) = output.blocking_recv() {
@@ -368,8 +406,6 @@ fn take_secret(attempt: &mut Attempt, passphrase: bool, input: &gpui::Entity<Tex
     };
     if save {
         pending.insert(id.clone(), secret.clone());
-    } else {
-        attempt.save = false;
     }
     map.insert(id, secret);
 }
@@ -384,6 +420,5 @@ fn clear_inputs(dialog: &Dialog, cx: &mut Context<Workspace>) {
 
 /// The dialog's (cancel, primary) labels, for Escape and Enter.
 pub(crate) fn dialog_keys(asking: &Asking) -> (&'static str, &'static str) {
-    let a = dialogs::actions(&asking.dialog);
-    (a[0], a[a.len() - 1])
+    (dialogs::actions(&asking.dialog)[0], dialogs::enter_label(&asking.dialog, None))
 }

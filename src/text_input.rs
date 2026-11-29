@@ -128,6 +128,10 @@ impl TextInput {
         self.content.clone()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+    }
+
     pub fn clear(&mut self) {
         wipe(&mut self.content);
         self.selected_range = 0..0;

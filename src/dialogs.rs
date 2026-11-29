@@ -37,6 +37,13 @@ pub fn actions(d: &Dialog) -> &'static [&'static str] {
     }
 }
 
+/// What Enter runs: the focused button's action, or the primary one when
+/// focus is on the dialog itself or an input.
+pub fn enter_label(d: &Dialog, focused_button: Option<usize>) -> &'static str {
+    let a = actions(d);
+    focused_button.and_then(|ix| a.get(ix).copied()).unwrap_or(a[a.len() - 1])
+}
+
 /// Which prompt answers to mask: the server asked for no echo.
 pub fn prompt_masks(round: &PendingPrompts) -> Vec<bool> {
     round.prompts.iter().map(|(_, echo)| !echo).collect()
@@ -141,6 +148,7 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
 
     let buttons = actions(d).iter().enumerate().map(|(ix, &label)| {
         let primary = !matches!(label, "Cancel" | "Close");
+        let enter = enter_label(d, Some(ix));
         div()
             .id(("dialog-action", ix))
             .tab_index(0)
@@ -156,6 +164,9 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
             .focus(|f| f.border_color(rgb(p.text)))
             .child(label)
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(DialogEvent::Action(label))))
+            // Handled here, before the dialog's own Enter (primary) handler:
+            // Enter on a focused Cancel must never trust a host key.
+            .on_action(cx.listener(move |_, _: &crate::DialogConfirm, _, cx| cx.emit(DialogEvent::Action(enter))))
     });
 
     div()
@@ -205,6 +216,17 @@ mod tests {
     fn unknown_key_actions() {
         let d = Dialog::HostKey { target: "h".into(), info: info() };
         assert_eq!(actions(&d), ["Cancel", "Trust and connect"]);
+    }
+
+    #[test]
+    fn enter_runs_focused_button() {
+        let d = Dialog::HostKey { target: "h".into(), info: info() };
+        assert_eq!(enter_label(&d, Some(0)), "Cancel");
+        assert_eq!(enter_label(&d, Some(1)), "Trust and connect");
+        // Focus on the dialog itself or an input: the primary action.
+        assert_eq!(enter_label(&d, None), "Trust and connect");
+        let d = Dialog::HostKeyChanged { target: "h".into(), info: info() };
+        assert_eq!(enter_label(&d, None), "Close");
     }
 
     #[test]
