@@ -26,6 +26,8 @@ pub struct Attempt {
     all: Vec<Profile>,
     /// The `Attempts` keys: every hop's host and port, outermost first.
     keys: Vec<(String, u16)>,
+    /// Every hop's profile id, in `keys` order.
+    ids: Vec<String>,
     secrets: Secrets,
     /// What the user typed with "Save to Keychain" ticked, saved only once connected.
     pending: Secrets,
@@ -60,17 +62,20 @@ impl Workspace {
         self.open_error = None;
         cx.notify();
         // Validates every hop before anything else, and gives every hop's (host, port).
-        let mut keys = Vec::new();
+        let (mut keys, mut hop_ids) = (Vec::new(), Vec::new());
         match connect::build(&target, &self.profiles, &Secrets::default()) {
             Ok(p) => {
                 let mut hop = Some(&p);
                 while let Some(h) = hop {
                     keys.push((h.host.clone(), h.port));
+                    hop_ids.push(h.id.clone());
                     hop = h.jump_host.as_deref();
                 }
             }
             Err(e) => return self.banner(&target.name, e),
         }
+        keys.reverse();
+        hop_ids.reverse();
         // The engine keys pending host keys and prompts per hop, so a jump
         // host shared with a running attempt is refused too.
         if let Err(e) = self.attempts.begin(&keys) {
@@ -91,6 +96,7 @@ impl Workspace {
             target,
             all,
             keys,
+            ids: hop_ids,
             secrets: Secrets::default(),
             pending: Secrets::default(),
             keychain_pw: HashSet::new(),
@@ -214,12 +220,10 @@ impl Workspace {
             Outcome::Failed(msg) => {
                 // A wrong Keychain password: drop it and ask, so the user can
                 // fix it instead of failing on the same entry every Enter.
-                if matches!(err, PortixError::AuthenticationFailed { .. }) {
-                    let ids = connect::chain(&attempt.target, &attempt.all)
-                        .map(|c| c.iter().map(|p| p.id.clone()).collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    if let Some(id) = connect::reprompt_after_auth_failure(&attempt.keychain_pw, &ids, &attempt.target.id) {
+                if let PortixError::AuthenticationFailed { host, port } = &err {
+                    let hops: Vec<_> =
+                        attempt.ids.iter().zip(&attempt.keys).map(|(id, (h, p))| (id.as_str(), h.as_str(), *p)).collect();
+                    if let Some(id) = connect::reprompt_after_auth_failure(&attempt.keychain_pw, &hops, (host, *port), &attempt.target.id) {
                         attempt.keychain_pw.remove(&id);
                         attempt.secrets.passwords.remove(&id);
                         return self.advance(attempt, window, cx);

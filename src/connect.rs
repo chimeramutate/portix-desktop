@@ -182,14 +182,25 @@ impl Attempts {
     }
 }
 
-/// After AuthenticationFailed: the hop whose Keychain password to drop and
-/// ask for again. The target first, else the innermost Keychain hop. None
-/// when every password was typed, so a typed mistake does not loop.
-pub fn reprompt_after_auth_failure(keychain_sourced: &HashSet<String>, chain_ids: &[&str], target: &str) -> Option<String> {
+/// After AuthenticationFailed at `failed` (host, port): the hop whose Keychain
+/// password to drop and ask for again. `hops` is (id, host, port), outermost
+/// first. The matching hop if its password came from Keychain; None if it was
+/// typed, so a typed mistake does not loop. With no match, the old guess: the
+/// target, else the innermost Keychain hop.
+pub fn reprompt_after_auth_failure(
+    keychain_sourced: &HashSet<String>,
+    hops: &[(&str, &str, u16)],
+    failed: (&str, u16),
+    target: &str,
+) -> Option<String> {
+    let matching: Vec<_> = hops.iter().filter(|(_, h, p)| (*h, *p) == failed).collect();
+    if !matching.is_empty() {
+        return matching.into_iter().rev().find(|(id, ..)| keychain_sourced.contains(*id)).map(|(id, ..)| (*id).to_owned());
+    }
     if keychain_sourced.contains(target) {
         return Some(target.to_owned());
     }
-    chain_ids.iter().rev().find(|id| keychain_sourced.contains(**id)).map(|id| (*id).to_owned())
+    hops.iter().rev().find(|(id, ..)| keychain_sourced.contains(*id)).map(|(id, ..)| (*id).to_owned())
 }
 
 /// (profile id, secret) pairs for Keychain: only after a successful connect,
@@ -467,17 +478,37 @@ mod tests {
         assert_eq!(a.finish(&h), Finish::Drop);
     }
 
+    fn set(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+    const HOPS: [(&str, &str, u16); 3] = [("j1", "j1.example", 22), ("j2", "j2.example", 2222), ("t", "t.example", 22)];
+
     #[test]
-    fn reprompt_target_first_then_innermost_keychain_hop() {
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
-        let chain = ["j1", "j2", "t"];
-        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "t"]), &chain, "t"), Some("t".into()));
-        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "j2"]), &chain, "t"), Some("j2".into()));
-        assert_eq!(reprompt_after_auth_failure(&set(&["j1"]), &chain, "t"), Some("j1".into()));
-        // Typed by the user: no loop, the banner stays.
-        assert_eq!(reprompt_after_auth_failure(&set(&[]), &chain, "t"), None);
+    fn reprompt_the_failing_jump_hop_not_the_target() {
+        let got = reprompt_after_auth_failure(&set(&["j2", "t"]), &HOPS, ("j2.example", 2222), "t");
+        assert_eq!(got, Some("j2".into()));
+        let got = reprompt_after_auth_failure(&set(&["j1", "t"]), &HOPS, ("t.example", 22), "t");
+        assert_eq!(got, Some("t".into()));
+    }
+
+    #[test]
+    fn reprompt_none_when_failing_hop_was_typed() {
+        // The failing hop's password was typed: the banner stays, no loop,
+        // even though other hops came from Keychain.
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "t"]), &HOPS, ("j2.example", 2222), "t"), None);
+        // Same host, other port: not that hop.
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1"]), &HOPS, ("j2.example", 22), "t"), Some("j1".into()));
+    }
+
+    #[test]
+    fn reprompt_falls_back_when_no_hop_matches() {
+        let none = ("elsewhere", 22);
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "t"]), &HOPS, none, "t"), Some("t".into()));
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1", "j2"]), &HOPS, none, "t"), Some("j2".into()));
+        assert_eq!(reprompt_after_auth_failure(&set(&["j1"]), &HOPS, none, "t"), Some("j1".into()));
+        assert_eq!(reprompt_after_auth_failure(&set(&[]), &HOPS, none, "t"), None);
         // A stale id not in this chain is ignored.
-        assert_eq!(reprompt_after_auth_failure(&set(&["x"]), &chain, "t"), None);
+        assert_eq!(reprompt_after_auth_failure(&set(&["x"]), &HOPS, none, "t"), None);
     }
 
     #[test]
