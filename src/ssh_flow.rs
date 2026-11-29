@@ -1,0 +1,352 @@
+//! The gpui side of the SSH connect flow: Keychain read, connect, dialogs,
+//! retry, and the terminal bridge. Pure decisions live in `connect`.
+
+use std::time::Duration;
+
+use portix_ssh::api::ssh;
+use portix_ssh::application::session_manager::SessionIo;
+use portix_ssh::domain::errors::PortixError;
+use portix_ssh::domain::session::SessionInfo;
+use portix_ssh::infrastructure::{host_keys, keyboard_interactive};
+use portix_terminal::portix::session::{Session, StreamSink};
+use portix_terminal::portix::view::TerminalView;
+use portix_ui::gpui;
+use gpui::{AppContext, Context, Focusable, Window};
+
+use crate::connect::{self, Finish, Outcome, PasswordSource, Secrets, runtime};
+use crate::dialogs::{self, Dialog, DialogEvent};
+use crate::profiles::{AuthMethod, Profile};
+use crate::text_input::TextInput;
+use crate::{TermSession, View, Workspace, font_size, keychain};
+
+/// One connect, from Enter to an open tab or a give-up. No Debug: holds secrets.
+pub struct Attempt {
+    target: Profile,
+    all: Vec<Profile>,
+    /// The `Attempts` key: the target's host and port.
+    key: (String, u16),
+    secrets: Secrets,
+    /// What the user typed, saved to Keychain only once connected.
+    pending: Secrets,
+    /// Cleared when any secret dialog had "Save to Keychain" unticked.
+    save: bool,
+    /// (host, port, fingerprint) to trust before the next connect.
+    trust: Option<(String, u16, String)>,
+}
+
+/// An open dialog and the attempt waiting on it.
+pub struct Asking {
+    pub(crate) dialog: Dialog,
+    attempt: Attempt,
+    /// The host the dialog is about: a jump host's, not always the target's.
+    host: String,
+    port: u16,
+    /// The hop a Password or Passphrase dialog asks for.
+    profile_id: String,
+}
+
+enum Cmd {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+}
+
+type ConnectResult = Result<Result<(SessionInfo, SessionIo), PortixError>, tokio::task::JoinError>;
+
+impl Workspace {
+    pub(crate) fn connect_profile(&mut self, target: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_error = None;
+        cx.notify();
+        // Validates every hop before anything else, and gives the target's port.
+        let key = match connect::build(&target, &self.profiles, &Secrets::default()) {
+            Ok(p) => (p.host, p.port),
+            Err(e) => return self.banner(&target.name, e),
+        };
+        if let Err(e) = self.attempts.begin(&key.0, key.1) {
+            return self.banner(&target.name, e);
+        }
+        let all = self.profiles.clone();
+        // Every hop that may hold a secret: Password hops (jump hosts too) and key files.
+        let ids: Vec<String> = match connect::chain(&target, &all) {
+            Ok(c) => c
+                .into_iter()
+                .filter(|p| p.auth_method == AuthMethod::Password || p.private_key_path.as_deref().is_some_and(|k| !k.is_empty()))
+                .map(|p| p.id.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut attempt =
+            Attempt { target, all, key, secrets: Secrets::default(), pending: Secrets::default(), save: true, trust: None };
+        cx.spawn_in(window, async move |this, cx| {
+            let reads = runtime()
+                .spawn_blocking(move || ids.into_iter().map(|id| (keychain::read_password(&id), id)).collect::<Vec<_>>())
+                .await
+                .unwrap_or_default();
+            let _ = this.update_in(cx, |this, window, cx| {
+                cx.notify();
+                for (read, id) in reads {
+                    // Denied or missing reads are `Ask`: the dialog asks later.
+                    let PasswordSource::Saved(secret) = connect::password_source(read) else { continue };
+                    let password = attempt.all.iter().any(|p| p.id == id && p.auth_method == AuthMethod::Password);
+                    let map = if password { &mut attempt.secrets.passwords } else { &mut attempt.secrets.passphrases };
+                    map.insert(id, secret);
+                }
+                this.advance(attempt, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for the next missing hop password, or connects.
+    fn advance(&mut self, mut attempt: Attempt, window: &mut Window, cx: &mut Context<Self>) {
+        let missing = connect::chain(&attempt.target, &attempt.all).ok().and_then(|c| {
+            c.into_iter()
+                .find(|p| p.auth_method == AuthMethod::Password && !attempt.secrets.passwords.contains_key(&p.id))
+                .map(|p| (p.id.clone(), p.name.clone()))
+        });
+        if let Some((profile_id, profile_name)) = missing {
+            let input = cx.new(|cx| TextInput::new(true, cx));
+            let dialog = Dialog::Password { profile_name, input, save: true };
+            return self.ask(Asking { dialog, attempt, host: String::new(), port: 0, profile_id }, window, cx);
+        }
+        let profile = match connect::build(&attempt.target, &attempt.all, &attempt.secrets) {
+            Ok(p) => p,
+            Err(e) => return self.give_up(attempt, e),
+        };
+        let trust = attempt.trust.take();
+        let task = runtime().spawn(async move {
+            if let Some((host, port, fingerprint)) = trust {
+                ssh::trust_host_key(host, port, fingerprint)?;
+            }
+            ssh::connect(profile, 80, 24).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| this.connected(attempt, result, window, cx));
+        })
+        .detach();
+    }
+
+    fn connected(&mut self, attempt: Attempt, result: ConnectResult, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let err = match result {
+            Ok(Ok((info, io))) => {
+                if self.attempts.finish(&attempt.key.0, attempt.key.1) == Finish::Drop {
+                    runtime().spawn(ssh::disconnect(info.id));
+                    return;
+                }
+                let save = connect::secrets_to_save(true, &attempt.pending, attempt.save);
+                if !save.is_empty() {
+                    // ponytail: a failed Keychain write is dropped silently; the session is open anyway.
+                    runtime().spawn_blocking(move || {
+                        for (id, secret) in save {
+                            let _ = keychain::save_password(&id, &secret);
+                        }
+                    });
+                }
+                return self.open_terminal(&attempt.target, info, io, window, cx);
+            }
+            Ok(Err(e)) => e,
+            Err(e) => return self.give_up(attempt, e.to_string()),
+        };
+        let home = std::env::home_dir().unwrap_or_default();
+        let owner = connect::chain(&attempt.target, &attempt.all)
+            .ok()
+            .and_then(|c| connect::passphrase_owner(&err, &c, &home).map(str::to_owned))
+            .unwrap_or_else(|| attempt.target.id.clone());
+        let asking = |dialog, attempt, host, port| Asking { dialog, attempt, host, port, profile_id: String::new() };
+        match connect::classify(&err, &owner) {
+            Outcome::HostKey { host, port } => match ssh::pending_host_key(host.clone(), port) {
+                Some(info) => {
+                    let dialog = Dialog::HostKey { target: dialogs::target_label(&host, port), info };
+                    self.ask(asking(dialog, attempt, host, port), window, cx)
+                }
+                None => self.give_up(attempt, err.to_string()),
+            },
+            Outcome::HostKeyChanged { host, port } => match ssh::pending_host_key(host.clone(), port) {
+                Some(info) => {
+                    let dialog = Dialog::HostKeyChanged { target: dialogs::target_label(&host, port), info };
+                    self.ask(asking(dialog, attempt, host, port), window, cx)
+                }
+                None => self.give_up(attempt, err.to_string()),
+            },
+            Outcome::Prompts { host, port } => match keyboard_interactive::pending_prompts(&host, port) {
+                Some(round) => {
+                    let inputs = dialogs::prompt_masks(&round).into_iter().map(|m| cx.new(|cx| TextInput::new(m, cx))).collect();
+                    let dialog = Dialog::Prompts { target: dialogs::target_label(&host, port), round, inputs };
+                    self.ask(asking(dialog, attempt, host, port), window, cx)
+                }
+                None => self.give_up(attempt, err.to_string()),
+            },
+            Outcome::Passphrase { profile_id } => {
+                let profile_name = attempt.all.iter().find(|p| p.id == profile_id).map_or_else(String::new, |p| p.name.clone());
+                let input = cx.new(|cx| TextInput::new(true, cx));
+                let dialog = Dialog::Passphrase { profile_name, input, save: true };
+                self.ask(Asking { dialog, attempt, host: String::new(), port: 0, profile_id }, window, cx)
+            }
+            Outcome::Failed(msg) => self.give_up(attempt, msg),
+        }
+    }
+
+    fn ask(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
+        // An earlier attempt is still waiting on its dialog.
+        if self.asking.is_some() {
+            return self.give_up(asking.attempt, "another connect is waiting for input".into());
+        }
+        match &asking.dialog {
+            Dialog::Password { input, .. } | Dialog::Passphrase { input, .. } => window.focus(&input.focus_handle(cx)),
+            Dialog::Prompts { inputs, .. } if !inputs.is_empty() => window.focus(&inputs[0].focus_handle(cx)),
+            _ => window.focus(&self.dialog_focus),
+        }
+        self.asking = Some(asking);
+        cx.notify();
+    }
+
+    pub(crate) fn on_dialog(&mut self, event: &DialogEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut asking) = self.asking.take() else { return };
+        cx.notify();
+        let label = match event {
+            DialogEvent::ToggleSave => {
+                if let Dialog::Password { save, .. } | Dialog::Passphrase { save, .. } = &mut asking.dialog {
+                    *save = !*save;
+                }
+                self.asking = Some(asking);
+                return;
+            }
+            DialogEvent::Action(label) => *label,
+        };
+        window.focus(&self.grid_focus);
+        let Asking { dialog, mut attempt, host, port, profile_id } = asking;
+        if matches!(label, "Cancel" | "Close") {
+            clear_inputs(&dialog, cx);
+            return self.give_up_quietly(attempt);
+        }
+        match dialog {
+            Dialog::HostKey { info, .. } => attempt.trust = Some((host, port, info.fingerprint)),
+            Dialog::HostKeyChanged { .. } => return self.give_up_quietly(attempt),
+            Dialog::Prompts { inputs, .. } => {
+                let answers = inputs.iter().map(|i| i.read(cx).text()).collect();
+                ssh::answer_auth_prompts(host, port, answers);
+                inputs.iter().for_each(|i| i.update(cx, |i, _| i.clear()));
+            }
+            Dialog::Password { input, save, .. } => take_secret(&mut attempt, false, &input, save, profile_id, cx),
+            Dialog::Passphrase { input, save, .. } => take_secret(&mut attempt, true, &input, save, profile_id, cx),
+        }
+        self.advance(attempt, window, cx);
+    }
+
+    /// Ends `attempt` with a banner.
+    fn give_up(&mut self, attempt: Attempt, msg: String) {
+        let name = attempt.target.name.clone();
+        self.give_up_quietly(attempt);
+        self.banner(&name, msg);
+    }
+
+    /// Ends `attempt`: frees its (host, port) and drops any pending host key
+    /// or prompt answers for every hop, so nothing leaks into the next connect.
+    fn give_up_quietly(&mut self, attempt: Attempt) {
+        self.attempts.finish(&attempt.key.0, attempt.key.1);
+        if let Ok(chain) = connect::build(&attempt.target, &attempt.all, &Secrets::default()) {
+            let mut hop = Some(&chain);
+            while let Some(h) = hop {
+                host_keys::forget_pending_host_key(&h.host, h.port);
+                keyboard_interactive::clear_pending(&h.host, h.port);
+                hop = h.jump_host.as_deref();
+            }
+        }
+    }
+
+    fn banner(&mut self, name: &str, msg: String) {
+        self.open_error = Some((format!("Can't open {name}"), msg));
+    }
+
+    fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+        // tokio output -> std mpsc. Dropping `tx` when the remote closes ends
+        // the parser thread, and the view shows "[process exited]".
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut output = io.output;
+        std::thread::spawn(move || {
+            while let Some(chunk) = output.blocking_recv() {
+                if tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        // The sink must not block: an unbounded queue into one task keeps
+        // keystrokes and resizes in order.
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = info.id.clone();
+        runtime().spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let _ = match cmd {
+                    Cmd::Input(bytes) => ssh::send_terminal_input(id.clone(), bytes).await,
+                    Cmd::Resize(cols, rows) => ssh::resize_terminal(id.clone(), cols.into(), rows.into()).await,
+                };
+            }
+        });
+        let resize_tx = cmd_tx.clone();
+        let sink = StreamSink {
+            write: Box::new(move |bytes| drop(cmd_tx.send(Cmd::Input(bytes)))),
+            resize: Box::new(move |cols, rows| drop(resize_tx.send(Cmd::Resize(cols, rows)))),
+        };
+        let (session, events) = Session::stream(80, 24, rx, sink);
+        let size = font_size(target.terminal_font_size);
+        let view = cx.new(|cx| TerminalView::from_session(session, events, size, window, cx));
+        window.focus(&view.focus_handle(cx));
+        self.sessions.push(TermSession { name: target.name.clone(), view, ssh_id: info.id });
+        self.active_session = self.sessions.len() - 1;
+        self.view = View::Terminals;
+        cx.notify();
+    }
+
+    /// Cmd-Q: later connects are dropped, open sessions get 2 s to disconnect.
+    pub(crate) fn shutdown(&mut self) {
+        self.attempts.shutdown();
+        let ids: Vec<String> = self.sessions.drain(..).map(|s| s.ssh_id).collect();
+        runtime().block_on(async {
+            let tasks: Vec<_> = ids.into_iter().map(|id| runtime().spawn(ssh::disconnect(id))).collect();
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                for t in tasks {
+                    let _ = t.await;
+                }
+            })
+            .await;
+        });
+    }
+}
+
+/// Disconnects a closed tab. A remote close already removed the session, so
+/// SessionNotFound is expected and ignored.
+pub(crate) fn disconnect(ssh_id: String) {
+    runtime().spawn(async move { drop(ssh::disconnect(ssh_id).await) });
+}
+
+/// Moves the typed secret into the attempt; into `pending` too when it may be saved.
+fn take_secret(attempt: &mut Attempt, passphrase: bool, input: &gpui::Entity<TextInput>, save: bool, id: String, cx: &mut Context<Workspace>) {
+    let secret = input.read(cx).text();
+    input.update(cx, |i, _| i.clear());
+    let (map, pending) = if passphrase {
+        (&mut attempt.secrets.passphrases, &mut attempt.pending.passphrases)
+    } else {
+        (&mut attempt.secrets.passwords, &mut attempt.pending.passwords)
+    };
+    if save {
+        pending.insert(id.clone(), secret.clone());
+    } else {
+        attempt.save = false;
+    }
+    map.insert(id, secret);
+}
+
+fn clear_inputs(dialog: &Dialog, cx: &mut Context<Workspace>) {
+    match dialog {
+        Dialog::Password { input, .. } | Dialog::Passphrase { input, .. } => input.update(cx, |i, _| i.clear()),
+        Dialog::Prompts { inputs, .. } => inputs.iter().for_each(|i| i.update(cx, |i, _| i.clear())),
+        _ => {}
+    }
+}
+
+/// The dialog's (cancel, primary) labels, for Escape and Enter.
+pub(crate) fn dialog_keys(asking: &Asking) -> (&'static str, &'static str) {
+    let a = dialogs::actions(&asking.dialog);
+    (a[0], a[a.len() - 1])
+}

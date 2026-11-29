@@ -22,7 +22,6 @@ actions!(
 const BULLET: char = '•';
 
 /// No Debug: a masked input holds a secret.
-#[allow(dead_code)] // constructed from dialogs once Task 7 wires them
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -110,7 +109,6 @@ fn splice(s: &mut String, range: Range<usize>, new_text: &str) {
     s.replace_range(range, new_text);
 }
 
-#[allow(dead_code)] // the public API is used once Task 7 wires the dialogs
 impl TextInput {
     pub fn new(masked: bool, cx: &mut Context<Self>) -> Self {
         Self {

@@ -2,20 +2,24 @@ mod connect;
 mod dialogs;
 mod keychain;
 mod profiles;
+mod ssh_flow;
 mod text_input;
 
 use std::path::PathBuf;
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
+    App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
+    ScrollHandle, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
     point, prelude::*, px, rgb, size,
 };
 use portix_terminal::portix::view::TerminalView;
+use connect::Attempts;
+use dialogs::DialogEvent;
 use profiles::Profile;
+use ssh_flow::Asking;
 
-actions!(portix, [Left, Right, Up, Down, Open, Tab, TabPrev, Quit]);
+actions!(portix, [Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel]);
 
 const TITLE: &str = "SSH profiles";
 
@@ -38,6 +42,8 @@ enum View {
 struct TermSession {
     name: String,
     view: Entity<TerminalView>,
+    /// portix-ssh session id, disconnected when the tab closes.
+    ssh_id: String,
 }
 
 struct Workspace {
@@ -54,13 +60,20 @@ struct Workspace {
     panel_collapsed: bool,
     scroll: ScrollHandle,
     view: View,
-    /// Dropping a session's entity kills its ssh process group.
     sessions: Vec<TermSession>,
     active_session: usize,
     /// (title, detail) of the last failed open.
     open_error: Option<(String, String)>,
+    attempts: Attempts,
+    /// The open connect dialog, if any.
+    asking: Option<Asking>,
+    /// Focused by dialogs without an input, so Enter and Escape still work.
+    dialog_focus: FocusHandle,
     _appearance: Subscription,
+    _dialog_events: Subscription,
 }
+
+impl EventEmitter<DialogEvent> for Workspace {}
 
 impl Workspace {
     fn new(store: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -84,7 +97,13 @@ impl Workspace {
             sessions: Vec::new(),
             active_session: 0,
             open_error: None,
+            attempts: Attempts::default(),
+            asking: None,
+            dialog_focus: cx.focus_handle(),
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            _dialog_events: cx.subscribe_in(&cx.entity(), window, |this, _, e: &DialogEvent, window, cx| {
+                this.on_dialog(e, window, cx)
+            }),
         }
     }
 
@@ -117,13 +136,11 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(profile) = self.visible().get(self.selected).copied() else {
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.visible().get(self.selected).map(|p| (*p).clone()) else {
             return;
         };
-        // Task 7 replaces this stub.
-        self.open_error = Some((format!("Can't open {}", profile.name), "not wired yet".into()));
-        cx.notify();
+        self.connect_profile(profile, window, cx);
     }
 
     fn close_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,7 +148,7 @@ impl Workspace {
         if ix >= self.sessions.len() {
             return;
         }
-        self.sessions.remove(ix);
+        ssh_flow::disconnect(self.sessions.remove(ix).ssh_id);
         if self.sessions.is_empty() {
             self.show_profiles(window, cx);
             return;
@@ -294,7 +311,6 @@ impl Workspace {
 
 /// Profile colors label profiles; they are never used for interaction.
 /// Terminal font size from profiles.json; 0, negative, NaN or huge sizes hang the UI.
-#[allow(dead_code)] // used again when Task 7 wires sessions
 fn font_size(size: Option<f32>) -> f32 {
     size.filter(|s| s.is_finite()).unwrap_or(13.).clamp(8., 48.)
 }
@@ -322,13 +338,13 @@ impl Render for Workspace {
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
             .key_context("Workspace")
-            // Drop the sessions first so every ssh process group gets SIGHUP.
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
-                this.sessions.clear();
+                this.shutdown();
                 cx.quit();
             }))
             .on_action(|_: &Tab, window, _| window.focus_next())
             .on_action(|_: &TabPrev, window, _| window.focus_prev())
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -401,6 +417,22 @@ impl Render for Workspace {
                             .into_any_element(),
                     })),
             )
+            // Last child, so the overlay covers the whole window.
+            .children(self.asking.as_ref().map(|asking| {
+                let (cancel, primary) = ssh_flow::dialog_keys(asking);
+                div()
+                    .key_context("Dialog")
+                    .track_focus(&self.dialog_focus)
+                    .on_action(cx.listener(move |this, _: &DialogCancel, window, cx| {
+                        this.on_dialog(&DialogEvent::Action(cancel), window, cx)
+                    }))
+                    .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| {
+                        this.on_dialog(&DialogEvent::Action(primary), window, cx)
+                    }))
+                    .absolute()
+                    .inset_0()
+                    .child(dialogs::render_dialog(&asking.dialog, p, cx))
+            }))
     }
 }
 
@@ -419,6 +451,8 @@ fn main() {
             KeyBinding::new("tab", Tab, Some("!Terminal")),
             KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
             KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("enter", DialogConfirm, Some("Dialog")),
+            KeyBinding::new("escape", DialogCancel, Some("Dialog")),
             KeyBinding::new("backspace", text_input::Backspace, Some("TextInput")),
             KeyBinding::new("delete", text_input::Delete, Some("TextInput")),
             KeyBinding::new("left", text_input::Left, Some("TextInput")),

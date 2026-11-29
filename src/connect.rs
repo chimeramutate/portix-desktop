@@ -1,7 +1,8 @@
-#![allow(dead_code)] // consumed by Task 7; drop this then
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
 
-use std::collections::HashMap;
-
+use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::profile::SshProfile;
 
 use crate::profiles::{AuthMethod, Profile};
@@ -100,6 +101,94 @@ pub fn build(target: &Profile, all: &[Profile], secrets: &Secrets) -> Result<Ssh
         built = Some(Box::new(hop(p, secrets, built)?));
     }
     built.map(|b| *b).ok_or_else(|| "empty chain".into())
+}
+
+/// What the UI does after a failed connect.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    HostKey { host: String, port: u16 },
+    HostKeyChanged { host: String, port: u16 },
+    Prompts { host: String, port: u16 },
+    Passphrase { profile_id: String },
+    Failed(String),
+}
+
+pub fn classify(err: &PortixError, target_id: &str) -> Outcome {
+    match err {
+        PortixError::HostKeyUnknown { host, port, .. } => Outcome::HostKey { host: host.clone(), port: *port },
+        PortixError::HostKeyChanged { host, port, .. } => Outcome::HostKeyChanged { host: host.clone(), port: *port },
+        PortixError::KeyboardInteractiveRequired { host, port } => Outcome::Prompts { host: host.clone(), port: *port },
+        PortixError::KeyPassphraseRequired(_) | PortixError::KeyPassphraseIncorrect(_) => {
+            Outcome::Passphrase { profile_id: target_id.to_owned() }
+        }
+        PortixError::AuthenticationFailed => Outcome::Failed("authentication failed".into()),
+        other => Outcome::Failed(other.to_string()),
+    }
+}
+
+/// The chain hop whose key file a passphrase error names. portix-ssh shows
+/// the path with a leading `~/` expanded.
+pub fn passphrase_owner<'a>(err: &PortixError, chain: &[&'a Profile], home: &Path) -> Option<&'a str> {
+    let (PortixError::KeyPassphraseRequired(shown) | PortixError::KeyPassphraseIncorrect(shown)) = err else {
+        return None;
+    };
+    chain.iter().find_map(|p| {
+        let path = p.private_key_path.as_deref()?;
+        let path = match path.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => path.into(),
+        };
+        (path == Path::new(shown)).then_some(p.id.as_str())
+    })
+}
+
+/// Connects in flight, one per (host, port).
+#[derive(Default)]
+pub struct Attempts {
+    live: HashSet<(String, u16)>,
+    shut_down: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Finish {
+    Keep,
+    /// The app is quitting: disconnect the new session at once.
+    Drop,
+}
+
+impl Attempts {
+    pub fn begin(&mut self, host: &str, port: u16) -> Result<(), String> {
+        if self.live.insert((host.to_owned(), port)) { Ok(()) } else { Err("already connecting".into()) }
+    }
+
+    pub fn finish(&mut self, host: &str, port: u16) -> Finish {
+        self.live.remove(&(host.to_owned(), port));
+        if self.shut_down { Finish::Drop } else { Finish::Keep }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.shut_down = true;
+    }
+}
+
+/// (profile id, secret) pairs for Keychain: only after a successful connect,
+/// so a wrong password is never saved.
+pub fn secrets_to_save(connected: bool, pending: &Secrets, save: bool) -> Vec<(String, String)> {
+    if !(connected && save) {
+        return Vec::new();
+    }
+    pending.passwords.iter().chain(&pending.passphrases).map(|(id, s)| (id.clone(), s.clone())).collect()
+}
+
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to start the SSH runtime")
+    })
 }
 
 #[cfg(test)]
@@ -245,11 +334,99 @@ mod tests {
         assert_eq!(build(&all[0], &all, &Secrets::default()).unwrap_err(), "invalid host");
     }
 
+
+    #[test]
+    fn classify_maps_each_variant() {
+        let h = || "j.example".to_string();
+        assert_eq!(
+            classify(&PortixError::HostKeyUnknown { host: h(), port: 2222, fingerprint: "f".into() }, "t"),
+            Outcome::HostKey { host: h(), port: 2222 }
+        );
+        assert_eq!(
+            classify(&PortixError::HostKeyChanged { host: h(), port: 22, line: 3, fingerprint: "f".into() }, "t"),
+            Outcome::HostKeyChanged { host: h(), port: 22 }
+        );
+        assert_eq!(
+            classify(&PortixError::KeyboardInteractiveRequired { host: h(), port: 22 }, "t"),
+            Outcome::Prompts { host: h(), port: 22 }
+        );
+        assert_eq!(
+            classify(&PortixError::KeyPassphraseRequired("/k".into()), "t"),
+            Outcome::Passphrase { profile_id: "t".into() }
+        );
+        assert_eq!(
+            classify(&PortixError::KeyPassphraseIncorrect("/k".into()), "t"),
+            Outcome::Passphrase { profile_id: "t".into() }
+        );
+        assert_eq!(classify(&PortixError::AuthenticationFailed, "t"), Outcome::Failed("authentication failed".into()));
+        assert_eq!(classify(&PortixError::ConnectionTimeout, "t"), Outcome::Failed("connection timed out".into()));
+    }
+
+    #[test]
+    fn passphrase_owner_finds_jump_hop() {
+        let mut j = p("j", None);
+        j.private_key_path = Some("~/.ssh/jump".into());
+        let mut t = p("t", Some("j"));
+        t.private_key_path = Some("/keys/t".into());
+        let chain = [&j, &t];
+        let home = Path::new("/home/u");
+        let err = |path: &str| PortixError::KeyPassphraseRequired(path.into());
+        assert_eq!(passphrase_owner(&err("/home/u/.ssh/jump"), &chain, home), Some("j"));
+        assert_eq!(passphrase_owner(&PortixError::KeyPassphraseIncorrect("/keys/t".into()), &chain, home), Some("t"));
+        assert_eq!(passphrase_owner(&err("/other"), &chain, home), None);
+        assert_eq!(passphrase_owner(&PortixError::AuthenticationFailed, &chain, home), None);
+    }
+
+    #[test]
+    fn attempts_refuse_second_connect_same_host() {
+        let mut a = Attempts::default();
+        assert_eq!(a.begin("h", 22), Ok(()));
+        assert_eq!(a.begin("h", 22), Err("already connecting".into()));
+        assert_eq!(a.finish("h", 22), Finish::Keep);
+        assert_eq!(a.begin("h", 22), Ok(()));
+    }
+
+    #[test]
+    fn attempts_allow_different_port() {
+        let mut a = Attempts::default();
+        assert_eq!(a.begin("h", 22), Ok(()));
+        assert_eq!(a.begin("h", 2222), Ok(()));
+    }
+
+    #[test]
+    fn finish_after_shutdown_drops() {
+        let mut a = Attempts::default();
+        a.begin("h", 22).unwrap();
+        a.shutdown();
+        assert_eq!(a.finish("h", 22), Finish::Drop);
+    }
+
+    #[test]
+    fn secrets_saved_only_on_success() {
+        let mut s = Secrets::default();
+        s.passwords.insert("a".into(), "pw".into());
+        s.passphrases.insert("k".into(), "pp".into());
+        assert!(secrets_to_save(false, &s, true).is_empty());
+        assert!(secrets_to_save(true, &s, false).is_empty());
+        let mut got = secrets_to_save(true, &s, true);
+        got.sort();
+        assert_eq!(got, [("a".to_string(), "pw".to_string()), ("k".to_string(), "pp".to_string())]);
+    }
+
+    #[test]
+    fn runtime_runs_tasks() {
+        assert_eq!(runtime().block_on(async { 1 + 1 }), 2);
+    }
+
     #[test]
     fn no_secret_logging() {
-        for src in [include_str!("connect.rs"), include_str!("keychain.rs")] {
+        for src in [include_str!("connect.rs"), include_str!("keychain.rs"), include_str!("ssh_flow.rs")] {
             for needle in [concat!("print", "ln!"), concat!("eprint", "ln!"), concat!("db", "g!"), concat!("lo", "g::")] {
-                assert!(!src.contains(needle), "{needle}");
+                // At a word start only, so a path like `Dialog::X` is no hit.
+                let hit = src
+                    .match_indices(needle)
+                    .any(|(i, _)| !src[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                assert!(!hit, "{needle}");
             }
         }
     }

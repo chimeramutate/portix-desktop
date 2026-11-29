@@ -10,7 +10,6 @@ use gpui::{ClickEvent, Context, Entity, EventEmitter, FontWeight, SharedString, 
 use crate::text_input::TextInput;
 
 /// No Debug: the inputs hold secrets.
-#[allow(dead_code)] // built by the connect flow in Task 7
 pub enum Dialog {
     /// Unknown host: the user may trust the key.
     HostKey { target: String, info: HostKeyInfo },
@@ -21,7 +20,6 @@ pub enum Dialog {
     Passphrase { profile_name: String, input: Entity<TextInput>, save: bool },
 }
 
-#[allow(dead_code)] // handled by the workspace in Task 7
 pub enum DialogEvent {
     /// One of `actions(dialog)`.
     Action(&'static str),
@@ -31,7 +29,6 @@ pub enum DialogEvent {
 
 pub const SAVE_LABEL: &str = "Save to Keychain";
 
-#[allow(dead_code)] // used by render_dialog, wired in Task 7
 pub fn actions(d: &Dialog) -> &'static [&'static str] {
     match d {
         Dialog::HostKey { .. } => &["Cancel", "Trust and connect"],
@@ -41,13 +38,11 @@ pub fn actions(d: &Dialog) -> &'static [&'static str] {
 }
 
 /// Which prompt answers to mask: the server asked for no echo.
-#[allow(dead_code)] // used when the connect flow builds a Prompts dialog
 pub fn prompt_masks(round: &PendingPrompts) -> Vec<bool> {
     round.prompts.iter().map(|(_, echo)| !echo).collect()
 }
 
 /// The host as known_hosts and ssh-keygen name it.
-#[allow(dead_code)] // used when the connect flow builds a dialog
 pub fn target_label(host: &str, port: u16) -> String {
     if port == 22 { host.to_owned() } else { format!("[{host}]:{port}") }
 }
@@ -100,7 +95,6 @@ fn labeled(p: &Palette, label: impl Into<SharedString>, input: &Entity<TextInput
 
 /// A modal overlay over the whole window. Place it as the last child of a
 /// `relative` root so it covers and blocks everything beneath.
-#[allow(dead_code)] // rendered by the workspace in Task 7
 pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: &mut Context<T>) -> impl IntoElement {
     let (title, body): (String, Vec<gpui::AnyElement>) = match d {
         Dialog::HostKey { target, info } => (

@@ -1,5 +1,3 @@
-#![allow(dead_code)] // consumed by Task 7; drop this then
-
 use security_framework::passwords::{get_generic_password, set_generic_password};
 
 pub const SERVICE: &str = "Portix SSH Profile Password";
