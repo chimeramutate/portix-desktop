@@ -6,7 +6,6 @@ use portix_ssh::domain::profile::SshProfile;
 
 use crate::profiles::{AuthMethod, Profile};
 
-#[derive(Debug, PartialEq)]
 pub enum PasswordSource {
     Saved(String),
     Ask,
@@ -43,11 +42,28 @@ pub fn chain<'a>(target: &'a Profile, all: &'a [Profile]) -> Result<Vec<&'a Prof
     Ok(out)
 }
 
+fn valid_user(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 32
+        && !u.starts_with('-')
+        && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// The host reaches known_hosts, so no whitespace or control characters.
+fn valid_host(h: &str) -> bool {
+    if h.is_empty() || h.len() > 253 || h.starts_with('-') {
+        return false;
+    }
+    let name = h.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
+    let v6 = h.contains(':') && h.chars().all(|c| c.is_ascii_hexdigit() || ":.".contains(c));
+    name || v6
+}
+
 fn hop(p: &Profile, secrets: &Secrets, jump: Option<Box<SshProfile>>) -> Result<SshProfile, String> {
-    if p.host.is_empty() {
+    if !valid_host(&p.host) {
         return Err("invalid host".into());
     }
-    if p.username.is_empty() {
+    if !valid_user(&p.username) {
         return Err("invalid username".into());
     }
     let port = match p.port {
@@ -103,10 +119,10 @@ mod tests {
 
     #[test]
     fn password_source_err_and_empty_ask() {
-        assert_eq!(password_source(Err("x".into())), PasswordSource::Ask);
-        assert_eq!(password_source(Ok(None)), PasswordSource::Ask);
-        assert_eq!(password_source(Ok(Some("".into()))), PasswordSource::Ask);
-        assert_eq!(password_source(Ok(Some("x".into()))), PasswordSource::Saved("x".into()));
+        assert!(matches!(password_source(Err("x".into())), PasswordSource::Ask));
+        assert!(matches!(password_source(Ok(None)), PasswordSource::Ask));
+        assert!(matches!(password_source(Ok(Some("".into()))), PasswordSource::Ask));
+        assert!(matches!(password_source(Ok(Some("x".into()))), PasswordSource::Saved(s) if s == "x"));
     }
 
     #[test]
@@ -207,6 +223,26 @@ mod tests {
         bad.username.clear();
         let all = [p("a", Some("b")), bad];
         assert_eq!(build(&all[0], &all, &Secrets::default()).unwrap_err(), "invalid username");
+    }
+
+    #[test]
+    fn build_rejects_hostile_host_and_username() {
+        for host in ["x\nevil.com ssh-ed25519 AAAA", "a b", "-oProxy", "h\u{7f}"] {
+            let mut a = p("a", None);
+            a.host = host.into();
+            let err = build(&a, std::slice::from_ref(&a), &Secrets::default()).unwrap_err();
+            assert_eq!(err, "invalid host", "{host:?}");
+        }
+        for user in ["u\nx", "a b", "-x"] {
+            let mut a = p("a", None);
+            a.username = user.into();
+            let err = build(&a, std::slice::from_ref(&a), &Secrets::default()).unwrap_err();
+            assert_eq!(err, "invalid username", "{user:?}");
+        }
+        let mut hop_b = p("b", None);
+        hop_b.host = "b\nx".into();
+        let all = [p("a", Some("b")), hop_b];
+        assert_eq!(build(&all[0], &all, &Secrets::default()).unwrap_err(), "invalid host");
     }
 
     #[test]
