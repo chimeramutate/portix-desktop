@@ -4601,6 +4601,7 @@ dependencies = [
 [[package]]
 name = "portix-ssh"
 version = "0.1.0"
+source = "git+https://github.com/chimeramutate/portix-ssh?rev=bd81e356be004fa475d78d6d7022d87ce273665b#bd81e356be004fa475d78d6d7022d87ce273665b"
 dependencies = [
  "anyhow",
  "base64",
@@ -4617,6 +4618,7 @@ dependencies = [
 [[package]]
 name = "portix-terminal"
 version = "0.26.0"
+source = "git+https://github.com/chimeramutate/portix-terminal?rev=a9495338d70c99a98b9e6d1a5fdfa4583e0f7560#a9495338d70c99a98b9e6d1a5fdfa4583e0f7560"
 dependencies = [
  "base64",
  "bitflags 2.13.2",

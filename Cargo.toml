@@ -11,9 +11,9 @@ path = "src/main.rs"
 [dependencies]
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
 portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "0879a2b355b9a3238e2e58eeb78a06e23cdf0439" }
-portix-terminal = { path = "../portix-terminal" } # temporary, until Task 8: Session::stream is not pushed yet
+portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "a9495338d70c99a98b9e6d1a5fdfa4583e0f7560" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-portix-ssh = { path = "../portix-ssh" } # temporary, until Task 8
+portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "bd81e356be004fa475d78d6d7022d87ce273665b" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 security-framework = "3"
