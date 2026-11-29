@@ -125,7 +125,7 @@ pub fn classify(err: &PortixError, target_id: &str) -> Outcome {
         PortixError::KeyPassphraseRequired(_) | PortixError::KeyPassphraseIncorrect(_) => {
             Outcome::Passphrase { profile_id: target_id.to_owned() }
         }
-        PortixError::AuthenticationFailed => Outcome::Failed("authentication failed".into()),
+        PortixError::AuthenticationFailed { .. } => Outcome::Failed("authentication failed".into()),
         other => Outcome::Failed(other.to_string()),
     }
 }
@@ -393,7 +393,10 @@ mod tests {
             classify(&PortixError::KeyPassphraseIncorrect("/k".into()), "t"),
             Outcome::Passphrase { profile_id: "t".into() }
         );
-        assert_eq!(classify(&PortixError::AuthenticationFailed, "t"), Outcome::Failed("authentication failed".into()));
+        assert_eq!(
+            classify(&PortixError::AuthenticationFailed { host: h(), port: 2222 }, "t"),
+            Outcome::Failed("authentication failed".into())
+        );
         assert_eq!(classify(&PortixError::ConnectionTimeout, "t"), Outcome::Failed("connection timed out".into()));
     }
 
@@ -409,7 +412,7 @@ mod tests {
         assert_eq!(passphrase_owner(&err("/home/u/.ssh/jump"), &chain, home), Some("j"));
         assert_eq!(passphrase_owner(&PortixError::KeyPassphraseIncorrect("/keys/t".into()), &chain, home), Some("t"));
         assert_eq!(passphrase_owner(&err("/other"), &chain, home), None);
-        assert_eq!(passphrase_owner(&PortixError::AuthenticationFailed, &chain, home), None);
+        assert_eq!(passphrase_owner(&PortixError::AuthenticationFailed { host: "j".into(), port: 22 }, &chain, home), None);
     }
 
     fn keys(v: &[(&str, u16)]) -> Vec<(String, u16)> {

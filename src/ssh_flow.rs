@@ -214,7 +214,7 @@ impl Workspace {
             Outcome::Failed(msg) => {
                 // A wrong Keychain password: drop it and ask, so the user can
                 // fix it instead of failing on the same entry every Enter.
-                if matches!(err, PortixError::AuthenticationFailed) {
+                if matches!(err, PortixError::AuthenticationFailed { .. }) {
                     let ids = connect::chain(&attempt.target, &attempt.all)
                         .map(|c| c.iter().map(|p| p.id.clone()).collect::<Vec<_>>())
                         .unwrap_or_default();
