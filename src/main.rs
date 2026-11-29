@@ -402,20 +402,22 @@ impl Render for Workspace {
                     )
                     .when(show_panel && !terminals, |row| row.child(self.side_panel(p, cx)))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
-                    .child(div().flex_1().min_w_0().child(match self.sessions.get(self.active_session) {
-                        Some(s) if terminals => div()
-                            .size_full()
-                            .key_context("Terminal")
-                            .child(s.view.clone())
-                            .into_any_element(),
-                        _ => div()
-                            .size_full()
+                    // The banner sits above either view: a Keychain error comes
+                    // after a connect, when Terminals is showing.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
-                            .child(div().flex_1().min_h_0().child(self.grid(p, window, cx)))
-                            .into_any_element(),
-                    })),
+                            .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
+                                Some(s) if terminals => {
+                                    div().size_full().key_context("Terminal").child(s.view.clone()).into_any_element()
+                                }
+                                _ => self.grid(p, window, cx).into_any_element(),
+                            })),
+                    ),
             )
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
