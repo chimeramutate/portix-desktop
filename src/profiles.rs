@@ -42,6 +42,7 @@ pub struct Profile {
     #[serde(default)]
     pub forward_agent: bool,
     #[serde(default)]
+    #[allow(dead_code)] // read again once Task 7 opens sessions
     pub terminal_font_size: Option<f32>,
 }
 
