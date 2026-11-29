@@ -165,7 +165,7 @@ impl Workspace {
                 let save = connect::secrets_to_save(true, &attempt.pending, true);
                 if !save.is_empty() {
                     let name = attempt.target.name.clone();
-                    let task = runtime().spawn_blocking(move || save.iter().all(|(id, s)| keychain::save_password(id, s).is_ok()));
+                    let task = runtime().spawn_blocking(move || connect::try_every(&save, |(id, s)| keychain::save_password(id, s).is_ok()));
                     cx.spawn_in(window, async move |this, cx| {
                         if !task.await.unwrap_or(false) {
                             // The session is open; say so without blocking it. No secret here.

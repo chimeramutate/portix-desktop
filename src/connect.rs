@@ -212,6 +212,12 @@ pub fn secrets_to_save(connected: bool, pending: &Secrets, save: bool) -> Vec<(S
     pending.passwords.iter().chain(&pending.passphrases).map(|(id, s)| (id.clone(), s.clone())).collect()
 }
 
+/// Runs `f` on every item, even after one fails; true if all succeeded.
+/// For Keychain writes, so one failed save does not skip the rest.
+pub fn try_every<T>(items: &[T], f: impl FnMut(&T) -> bool) -> bool {
+    items.iter().map(f).fold(true, |all, ok| all & ok)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum PassphraseStep {
     /// First passphrase error for this key in the attempt: try its Keychain slot.
@@ -527,6 +533,19 @@ mod tests {
         let mut got = secrets_to_save(true, &s, true);
         got.sort();
         assert_eq!(got, [("a".to_string(), "pw".to_string()), ("k".to_string(), "pp".to_string())]);
+    }
+
+    #[test]
+    fn every_write_is_tried_after_a_failure() {
+        let mut tried = Vec::new();
+        let ok = try_every(&["a", "b", "c"], |id| {
+            tried.push(*id);
+            *id != "a"
+        });
+        assert!(!ok);
+        assert_eq!(tried, ["a", "b", "c"]);
+        assert!(try_every(&["a", "b"], |_| true));
+        assert!(try_every::<&str>(&[], |_| false));
     }
 
     #[test]
