@@ -1,5 +1,6 @@
+mod connect;
+mod keychain;
 mod profiles;
-mod ssh;
 
 use std::path::PathBuf;
 
@@ -9,10 +10,8 @@ use gpui::{
     Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
     point, prelude::*, px, rgb, size,
 };
-use portix_terminal::portix::{session::Session, view::TerminalView};
+use portix_terminal::portix::view::TerminalView;
 use profiles::Profile;
-
-const SSH: &str = "/usr/bin/ssh";
 
 actions!(portix, [Left, Right, Up, Down, Open, Tab, TabPrev, Quit]);
 
@@ -116,32 +115,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.visible().get(self.selected).copied() else {
             return;
         };
-        let (name, size) = (profile.name.clone(), font_size(profile.terminal_font_size));
-        let command = ssh::ssh_command(profile, &self.profiles);
-        self.open_error = None;
-        let args = match command {
-            Ok(args) => args,
-            Err(e) => {
-                self.open_error = Some((format!("Can't open {name}"), e));
-                return cx.notify();
-            }
-        };
-        let (session, rx) = match Session::spawn(SSH, &args, 80, 24) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.open_error = Some((format!("Can't open {name}"), e.to_string()));
-                return cx.notify();
-            }
-        };
-        let view = cx.new(|cx| TerminalView::from_session(session, rx, size, window, cx));
-        window.focus(&view.focus_handle(cx));
-        self.sessions.push(TermSession { name, view });
-        self.active_session = self.sessions.len() - 1;
-        self.view = View::Terminals;
+        // Task 7 replaces this stub.
+        self.open_error = Some((format!("Can't open {}", profile.name), "not wired yet".into()));
         cx.notify();
     }
 
@@ -313,6 +292,7 @@ impl Workspace {
 
 /// Profile colors label profiles; they are never used for interaction.
 /// Terminal font size from profiles.json; 0, negative, NaN or huge sizes hang the UI.
+#[allow(dead_code)] // used again when Task 7 wires sessions
 fn font_size(size: Option<f32>) -> f32 {
     size.filter(|s| s.is_finite()).unwrap_or(13.).clamp(8., 48.)
 }

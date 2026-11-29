@@ -2,9 +2,19 @@ use std::{fs, io, path::Path};
 
 use serde::Deserialize;
 
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthMethod {
+    #[default]
+    Password,
+    /// The Flutter app writes `"key"`.
+    #[serde(alias = "key")]
+    SshKey,
+}
+
 /// The slice of a saved SSH profile the UI shows. The file is shared with the
 /// Flutter app (`~/.portix/profiles.json`), so unknown fields are ignored.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     #[serde(default)]
@@ -23,6 +33,10 @@ pub struct Profile {
     pub port: Option<u32>,
     #[serde(default)]
     pub username: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
+    #[serde(default)]
+    pub private_key_path: Option<String>,
     #[serde(default)]
     pub jump_profile_id: Option<String>,
     #[serde(default)]
@@ -65,6 +79,23 @@ mod tests {
         assert!(load(&path).is_err());
 
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn auth_method_defaults_to_password() {
+        let p: Profile = serde_json::from_str(r#"{"name":"n"}"#).unwrap();
+        assert_eq!(p.auth_method, AuthMethod::Password);
+        assert_eq!(p.private_key_path, None);
+    }
+
+    #[test]
+    fn reads_ssh_key_and_private_key_path() {
+        let p: Profile = serde_json::from_str(
+            r#"{"name":"n","authMethod":"sshKey","privateKeyPath":"~/.ssh/id_ed25519"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.auth_method, AuthMethod::SshKey);
+        assert_eq!(p.private_key_path.as_deref(), Some("~/.ssh/id_ed25519"));
     }
 
     #[test]
