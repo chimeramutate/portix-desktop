@@ -33,6 +33,8 @@ pub struct Attempt {
     pending: Secrets,
     /// Hops whose password in `secrets` came from Keychain this attempt.
     keychain_pw: HashSet<String>,
+    /// Hops whose Keychain password the server rejected this attempt.
+    rejected: HashSet<String>,
     /// (host, port, fingerprint) to trust before the next connect.
     trust: Option<(String, u16, String)>,
     /// Key hops whose Keychain passphrase slot was already read this attempt.
@@ -100,6 +102,7 @@ impl Workspace {
             secrets: Secrets::default(),
             pending: Secrets::default(),
             keychain_pw: HashSet::new(),
+            rejected: HashSet::new(),
             trust: None,
             tried_keychain: HashSet::new(),
         };
@@ -163,17 +166,26 @@ impl Workspace {
                 }
                 // `pending` holds only secrets whose dialog had Save ticked.
                 let save = connect::secrets_to_save(true, &attempt.pending, true);
-                if !save.is_empty() {
+                // Connected, so a rejected Keychain password that was not saved
+                // again is stale: delete it, or the next connect fails on it once more.
+                let stale = connect::stale_keychain_ids(&attempt.rejected, &attempt.pending);
+                if !save.is_empty() || !stale.is_empty() {
                     let name = attempt.target.name.clone();
-                    let task = runtime().spawn_blocking(move || connect::try_every(&save, |(id, s)| keychain::save_password(id, s).is_ok()));
+                    let task = runtime().spawn_blocking(move || {
+                        let saved = connect::try_every(&save, |(id, s)| keychain::save_password(id, s).is_ok());
+                        (saved, connect::try_every(&stale, |id| keychain::delete_password(id).is_ok()))
+                    });
                     cx.spawn_in(window, async move |this, cx| {
-                        if !task.await.unwrap_or(false) {
-                            // The session is open; say so without blocking it. No secret here.
-                            let _ = this.update(cx, |this, cx| {
-                                this.open_error = Some(("Could not save to Keychain".into(), format!("{name} is connected, but its secret was not saved.")));
-                                cx.notify();
-                            });
-                        }
+                        // The session is open; say so without blocking it. No secret here.
+                        let msg = match task.await.unwrap_or((false, false)) {
+                            (false, _) => ("Could not save to Keychain", format!("{name} is connected, but its secret was not saved.")),
+                            (true, false) => ("Could not update Keychain", format!("{name} is connected, but an old saved password was not removed.")),
+                            (true, true) => return,
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.open_error = Some((msg.0.into(), msg.1));
+                            cx.notify();
+                        });
                     })
                     .detach();
                 }
@@ -225,6 +237,7 @@ impl Workspace {
                         attempt.ids.iter().zip(&attempt.keys).map(|(id, (h, p))| (id.as_str(), h.as_str(), *p)).collect();
                     if let Some(id) = connect::reprompt_after_auth_failure(&attempt.keychain_pw, &hops, (host, *port), &attempt.target.id) {
                         attempt.keychain_pw.remove(&id);
+                        attempt.rejected.insert(id.clone());
                         attempt.secrets.passwords.remove(&id);
                         return self.advance(attempt, window, cx);
                     }

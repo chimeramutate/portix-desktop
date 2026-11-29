@@ -1,4 +1,4 @@
-use security_framework::passwords::{get_generic_password, set_generic_password};
+use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
 pub const SERVICE: &str = "Portix SSH Profile Password";
 
@@ -29,6 +29,15 @@ pub fn save_password(id: &str, secret: &str) -> Result<(), String> {
         .map_err(|e| format!("keychain write failed ({})", e.code()))
 }
 
+/// A missing item is `Ok`: there is nothing left to remove.
+pub fn delete_password(id: &str) -> Result<(), String> {
+    check(id)?;
+    match delete_generic_password(SERVICE, id) {
+        Err(e) if e.code() != NOT_FOUND => Err(format!("keychain delete failed ({})", e.code())),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,6 +50,12 @@ mod tests {
         assert!(valid_account("3f2b8c1e-9d4a-4b6e-8f10-1a2b3c4d5e6f"));
     }
 
+    #[test]
+    fn delete_refuses_invalid_account() {
+        assert_eq!(delete_password(""), Err("invalid keychain account".into()));
+        assert_eq!(delete_password("a\nb"), Err("invalid keychain account".into()));
+    }
+
     /// Touches the real Keychain; run by hand with `--ignored`.
     #[test]
     #[ignore]
@@ -50,7 +65,7 @@ mod tests {
         set_generic_password("Portix SSH Test", &id, b"s3cret").unwrap();
         let got = get_generic_password("Portix SSH Test", &id).unwrap();
         assert_eq!(got, b"s3cret");
-        security_framework::passwords::delete_generic_password("Portix SSH Test", &id).unwrap();
+        delete_generic_password("Portix SSH Test", &id).unwrap();
     }
 
     #[test]

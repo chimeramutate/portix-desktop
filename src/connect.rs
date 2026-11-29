@@ -218,6 +218,16 @@ pub fn try_every<T>(items: &[T], f: impl FnMut(&T) -> bool) -> bool {
     items.iter().map(f).fold(true, |all, ok| all & ok)
 }
 
+/// Keychain entries to delete after a successful connect: hops whose
+/// Keychain password was rejected this attempt and was not saved again.
+pub fn stale_keychain_ids(rejected: &HashSet<String>, pending: &Secrets) -> Vec<String> {
+    rejected
+        .iter()
+        .filter(|id| !pending.passwords.contains_key(*id) && !pending.passphrases.contains_key(*id))
+        .cloned()
+        .collect()
+}
+
 #[derive(Debug, PartialEq)]
 pub enum PassphraseStep {
     /// First passphrase error for this key in the attempt: try its Keychain slot.
@@ -546,6 +556,18 @@ mod tests {
         assert_eq!(tried, ["a", "b", "c"]);
         assert!(try_every(&["a", "b"], |_| true));
         assert!(try_every::<&str>(&[], |_| false));
+    }
+
+    #[test]
+    fn stale_ids_are_rejected_and_not_saved_again() {
+        let mut pending = Secrets::default();
+        pending.passwords.insert("j".into(), "new".into());
+        // One Keychain slot per id, so a passphrase saved again counts too.
+        pending.passphrases.insert("k".into(), "pp".into());
+        let mut got = stale_keychain_ids(&set(&["j", "k", "t"]), &pending);
+        got.sort();
+        assert_eq!(got, ["t"]);
+        assert!(stale_keychain_ids(&set(&[]), &pending).is_empty());
     }
 
     #[test]
