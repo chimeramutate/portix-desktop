@@ -45,7 +45,12 @@ pub fn display_text(content: &str, masked: bool) -> String {
 }
 
 /// A byte offset into `content` as a byte offset into its display text.
+/// A bad offset is clamped to a char boundary, so rendering never panics.
 fn to_display(content: &str, masked: bool, offset: usize) -> usize {
+    let mut offset = offset.min(content.len());
+    while !content.is_char_boundary(offset) {
+        offset -= 1;
+    }
     if masked {
         content[..offset].chars().count() * BULLET.len_utf8()
     } else {
@@ -62,12 +67,33 @@ fn from_display(content: &str, masked: bool, ix: usize) -> usize {
     }
 }
 
+/// The selection after the IME replaced `range` with `new_text`. `sel_utf16` is
+/// relative to `new_text`; the result is clamped inside it.
+fn marked_selection(range: &Range<usize>, new_text: &str, sel_utf16: Option<Range<usize>>) -> Range<usize> {
+    let byte = |utf16: usize| {
+        let mut count = 0;
+        new_text.char_indices().find_map(|(i, c)| {
+            let hit = (count >= utf16).then_some(i);
+            count += c.len_utf16();
+            hit
+        })
+        .unwrap_or(new_text.len())
+    };
+    let end = range.start + new_text.len();
+    sel_utf16.map_or(end..end, |r| range.start + byte(r.start)..range.start + byte(r.end))
+}
+
 /// Zeroes the whole buffer, spare capacity included, then empties it.
 fn wipe(s: &mut String) {
     // SAFETY: zero bytes are valid UTF-8, and `clear` follows at once.
     let v = unsafe { s.as_mut_vec() };
-    v.fill(0);
-    v.spare_capacity_mut().fill(std::mem::MaybeUninit::new(0));
+    let ptr = v.as_mut_ptr();
+    for i in 0..v.capacity() {
+        // SAFETY: `i` is within the allocation. Volatile, so the stores survive
+        // even when the buffer is freed right after (drop, grow in `splice`).
+        unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     v.clear();
 }
 
@@ -365,11 +391,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
         splice(&mut self.content, range.clone(), new_text);
         self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.end)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selected_range = marked_selection(&range, new_text, new_selected_range_utf16);
         cx.notify();
     }
 
@@ -613,8 +635,42 @@ mod tests {
         assert_eq!(s, "aXYZb");
         splice(&mut s, 0..5, "");
         assert_eq!(s, "");
-        let mut t = String::from("secret");
+    }
+
+    #[test]
+    fn wipe_zeroes_full_capacity() {
+        let mut t = String::with_capacity(32);
+        t.push_str("secret-secret");
+        t.truncate(6); // stale bytes now sit in spare capacity
+        let cap = t.capacity();
         wipe(&mut t);
         assert!(t.is_empty());
+        assert_eq!(t.capacity(), cap);
+        // SAFETY: wipe wrote every byte up to capacity, so all are initialized.
+        let bytes = unsafe { std::slice::from_raw_parts(t.as_ptr(), cap) };
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn marked_selection_stays_in_bounds() {
+        // Content "ab|xyz|c" with "xyz" marked at 2..5; IME replaces it with "é" and
+        // asks for the caret after it (UTF-16 1..1, relative to the new text).
+        let mut content = String::from("abxyzc");
+        let range = 2..5;
+        splice(&mut content, range.clone(), "é");
+        let sel = marked_selection(&range, "é", Some(1..1));
+        assert_eq!(sel, 4..4);
+        assert!(sel.end <= content.len());
+        assert_eq!(marked_selection(&range, "é", None), 4..4);
+        // An out-of-range request is clamped to the new text.
+        assert_eq!(marked_selection(&range, "é", Some(0..9)), 2..4);
+    }
+
+    #[test]
+    fn to_display_never_panics() {
+        let s = "aé";
+        assert_eq!(to_display(s, true, 99), 2 * BULLET.len_utf8());
+        assert_eq!(to_display(s, true, 2), BULLET.len_utf8()); // inside 'é'
+        assert_eq!(to_display(s, false, 99), s.len());
     }
 }
