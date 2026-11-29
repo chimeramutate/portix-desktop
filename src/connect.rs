@@ -180,6 +180,20 @@ pub fn secrets_to_save(connected: bool, pending: &Secrets, save: bool) -> Vec<(S
     pending.passwords.iter().chain(&pending.passphrases).map(|(id, s)| (id.clone(), s.clone())).collect()
 }
 
+#[derive(Debug, PartialEq)]
+pub enum PassphraseStep {
+    /// First passphrase error for this key in the attempt: try its Keychain slot.
+    TryKeychain,
+    /// Keychain was tried (or had nothing): open the dialog.
+    Ask,
+}
+
+/// Spec Decisions 3: key without passphrase first, then Keychain once, then
+/// the dialog. Unencrypted keys never get here, so never touch Keychain.
+pub fn passphrase_step(tried_keychain: &mut HashSet<String>, profile_id: &str) -> PassphraseStep {
+    if tried_keychain.insert(profile_id.to_owned()) { PassphraseStep::TryKeychain } else { PassphraseStep::Ask }
+}
+
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -411,6 +425,15 @@ mod tests {
         let mut got = secrets_to_save(true, &s, true);
         got.sort();
         assert_eq!(got, [("a".to_string(), "pw".to_string()), ("k".to_string(), "pp".to_string())]);
+    }
+
+    #[test]
+    fn passphrase_tries_keychain_once_per_key() {
+        let mut tried = HashSet::new();
+        assert_eq!(passphrase_step(&mut tried, "k"), PassphraseStep::TryKeychain);
+        assert_eq!(passphrase_step(&mut tried, "k"), PassphraseStep::Ask);
+        assert_eq!(passphrase_step(&mut tried, "j"), PassphraseStep::TryKeychain);
+        assert_eq!(passphrase_step(&mut tried, "k"), PassphraseStep::Ask);
     }
 
     #[test]

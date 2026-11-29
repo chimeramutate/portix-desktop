@@ -1,6 +1,7 @@
 //! The gpui side of the SSH connect flow: Keychain read, connect, dialogs,
 //! retry, and the terminal bridge. Pure decisions live in `connect`.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use portix_ssh::api::ssh;
@@ -13,7 +14,7 @@ use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui;
 use gpui::{AppContext, Context, Focusable, Window};
 
-use crate::connect::{self, Finish, Outcome, PasswordSource, Secrets, runtime};
+use crate::connect::{self, Finish, Outcome, PassphraseStep, PasswordSource, Secrets, runtime};
 use crate::dialogs::{self, Dialog, DialogEvent};
 use crate::profiles::{AuthMethod, Profile};
 use crate::text_input::TextInput;
@@ -32,6 +33,8 @@ pub struct Attempt {
     save: bool,
     /// (host, port, fingerprint) to trust before the next connect.
     trust: Option<(String, u16, String)>,
+    /// Key hops whose Keychain passphrase slot was already read this attempt.
+    tried_keychain: HashSet<String>,
 }
 
 /// An open dialog and the attempt waiting on it.
@@ -65,17 +68,26 @@ impl Workspace {
             return self.banner(&target.name, e);
         }
         let all = self.profiles.clone();
-        // Every hop that may hold a secret: Password hops (jump hosts too) and key files.
+        // Password hops only (jump hosts too). Key passphrases are read only
+        // after the key turns out to be encrypted, so plain keys never touch Keychain.
         let ids: Vec<String> = match connect::chain(&target, &all) {
             Ok(c) => c
                 .into_iter()
-                .filter(|p| p.auth_method == AuthMethod::Password || p.private_key_path.as_deref().is_some_and(|k| !k.is_empty()))
+                .filter(|p| p.auth_method == AuthMethod::Password)
                 .map(|p| p.id.clone())
                 .collect(),
             Err(_) => Vec::new(),
         };
-        let mut attempt =
-            Attempt { target, all, key, secrets: Secrets::default(), pending: Secrets::default(), save: true, trust: None };
+        let mut attempt = Attempt {
+            target,
+            all,
+            key,
+            secrets: Secrets::default(),
+            pending: Secrets::default(),
+            save: true,
+            trust: None,
+            tried_keychain: HashSet::new(),
+        };
         cx.spawn_in(window, async move |this, cx| {
             let reads = runtime()
                 .spawn_blocking(move || ids.into_iter().map(|id| (keychain::read_password(&id), id)).collect::<Vec<_>>())
@@ -85,10 +97,9 @@ impl Workspace {
                 cx.notify();
                 for (read, id) in reads {
                     // Denied or missing reads are `Ask`: the dialog asks later.
-                    let PasswordSource::Saved(secret) = connect::password_source(read) else { continue };
-                    let password = attempt.all.iter().any(|p| p.id == id && p.auth_method == AuthMethod::Password);
-                    let map = if password { &mut attempt.secrets.passwords } else { &mut attempt.secrets.passphrases };
-                    map.insert(id, secret);
+                    if let PasswordSource::Saved(secret) = connect::password_source(read) {
+                        attempt.secrets.passwords.insert(id, secret);
+                    }
                 }
                 this.advance(attempt, window, cx);
             });
@@ -126,7 +137,7 @@ impl Workspace {
         .detach();
     }
 
-    fn connected(&mut self, attempt: Attempt, result: ConnectResult, window: &mut Window, cx: &mut Context<Self>) {
+    fn connected(&mut self, mut attempt: Attempt, result: ConnectResult, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let err = match result {
             Ok(Ok((info, io))) => {
@@ -178,13 +189,39 @@ impl Workspace {
                 None => self.give_up(attempt, err.to_string()),
             },
             Outcome::Passphrase { profile_id } => {
-                let profile_name = attempt.all.iter().find(|p| p.id == profile_id).map_or_else(String::new, |p| p.name.clone());
-                let input = cx.new(|cx| TextInput::new(true, cx));
-                let dialog = Dialog::Passphrase { profile_name, input, save: true };
-                self.ask(Asking { dialog, attempt, host: String::new(), port: 0, profile_id }, window, cx)
+                if connect::passphrase_step(&mut attempt.tried_keychain, &profile_id) == PassphraseStep::TryKeychain {
+                    return self.try_keychain_passphrase(attempt, profile_id, window, cx);
+                }
+                self.ask_passphrase(attempt, profile_id, window, cx)
             }
             Outcome::Failed(msg) => self.give_up(attempt, msg),
         }
+    }
+
+    /// Reads the key's Keychain slot once; retries with it, or asks.
+    fn try_keychain_passphrase(&mut self, mut attempt: Attempt, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let read_id = id.clone();
+            let read = runtime()
+                .spawn_blocking(move || keychain::read_password(&read_id))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| match connect::password_source(read) {
+                PasswordSource::Saved(secret) => {
+                    attempt.secrets.passphrases.insert(id, secret);
+                    this.advance(attempt, window, cx);
+                }
+                PasswordSource::Ask => this.ask_passphrase(attempt, id, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn ask_passphrase(&mut self, attempt: Attempt, profile_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let profile_name = attempt.all.iter().find(|p| p.id == profile_id).map_or_else(String::new, |p| p.name.clone());
+        let input = cx.new(|cx| TextInput::new(true, cx));
+        let dialog = Dialog::Passphrase { profile_name, input, save: true };
+        self.ask(Asking { dialog, attempt, host: String::new(), port: 0, profile_id }, window, cx)
     }
 
     fn ask(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
