@@ -1,6 +1,8 @@
 mod connect;
+mod dialogs;
 mod keychain;
 mod profiles;
+mod text_input;
 
 use std::path::PathBuf;
 
@@ -417,6 +419,19 @@ fn main() {
             KeyBinding::new("tab", Tab, Some("!Terminal")),
             KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
             KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("backspace", text_input::Backspace, Some("TextInput")),
+            KeyBinding::new("delete", text_input::Delete, Some("TextInput")),
+            KeyBinding::new("left", text_input::Left, Some("TextInput")),
+            KeyBinding::new("right", text_input::Right, Some("TextInput")),
+            KeyBinding::new("shift-left", text_input::SelectLeft, Some("TextInput")),
+            KeyBinding::new("shift-right", text_input::SelectRight, Some("TextInput")),
+            KeyBinding::new("secondary-a", text_input::SelectAll, Some("TextInput")),
+            KeyBinding::new("secondary-v", text_input::Paste, Some("TextInput")),
+            KeyBinding::new("secondary-c", text_input::Copy, Some("TextInput")),
+            KeyBinding::new("secondary-x", text_input::Cut, Some("TextInput")),
+            KeyBinding::new("home", text_input::Home, Some("TextInput")),
+            KeyBinding::new("end", text_input::End, Some("TextInput")),
+            KeyBinding::new("ctrl-secondary-space", text_input::ShowCharacterPalette, Some("TextInput")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx| cx.quit()).detach();
