@@ -384,7 +384,7 @@ impl Workspace {
         let size = font_size(target.terminal_font_size);
         let view = cx.new(|cx| TerminalView::from_session(session, events, size, window, cx));
         window.focus(&view.focus_handle(cx));
-        self.sessions.push(TermSession { name: target.name.clone(), view, ssh_id: info.id });
+        self.sessions.push(TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None });
         self.active_session = self.sessions.len() - 1;
         self.view = View::Terminals;
         cx.notify();

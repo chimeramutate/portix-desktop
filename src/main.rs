@@ -1,5 +1,6 @@
 mod connect;
 mod dialogs;
+mod find_bar;
 mod form_widgets;
 mod keychain;
 mod profile_form;
@@ -29,7 +30,8 @@ actions!(
     portix,
     [
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
-        PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen
+        PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
+        FindNext, FindPrev, FindClose
     ]
 );
 
@@ -56,6 +58,9 @@ struct TermSession {
     view: Entity<TerminalView>,
     /// portix-ssh session id, disconnected when the tab closes.
     ssh_id: String,
+    /// Font size the profile asked for; zoom reset returns to it.
+    profile_font: f32,
+    find: Option<find_bar::FindBar>,
 }
 
 struct Workspace {
@@ -475,7 +480,7 @@ impl Render for Workspace {
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(s) if terminals => {
-                                    div().size_full().key_context("Terminal").child(s.view.clone()).into_any_element()
+                                    find_bar::terminal(s, p, cx)
                                 }
                                 _ => self.grid(p, window, cx).into_any_element(),
                             })),
@@ -515,6 +520,13 @@ fn main() {
             KeyBinding::new("enter", Open, Some("ProfileGrid")),
             KeyBinding::new("tab", Tab, Some("!Terminal")),
             KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
+            KeyBinding::new("secondary-f", Find, Some("Terminal")),
+            KeyBinding::new("secondary-=", ZoomIn, Some("Terminal")),
+            KeyBinding::new("secondary--", ZoomOut, Some("Terminal")),
+            KeyBinding::new("secondary-0", ZoomReset, Some("Terminal")),
+            KeyBinding::new("enter", FindNext, Some("FindBar")),
+            KeyBinding::new("shift-enter", FindPrev, Some("FindBar")),
+            KeyBinding::new("escape", FindClose, Some("FindBar")),
             KeyBinding::new("secondary-q", Quit, None),
             KeyBinding::new("secondary-h", Hide, None),
             KeyBinding::new("alt-secondary-h", HideOthers, None),
