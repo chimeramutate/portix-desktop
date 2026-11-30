@@ -70,6 +70,21 @@ pub fn replace_title(remote_target: bool, folder: bool) -> &'static str {
     }
 }
 
+/// Names that would overwrite something: already in the target folder, or
+/// headed there by a queued or running job of the same tab and direction.
+fn clashes(names: &[String], existing: &[Entry], jobs: &[transfers::Job], tab: u64, direction: Direction, target_dir: &str) -> Vec<String> {
+    let on_disk = transfers::conflicts(names, existing);
+    let queued = |n: &String| {
+        jobs.iter().any(|j| {
+            matches!(j.state, JobState::Queued | JobState::Running)
+                && (j.tab, j.direction) == (tab, direction)
+                && j.target_dir == target_dir
+                && j.name == *n
+        })
+    };
+    names.iter().filter(|n| on_disk.contains(n) || queued(n)).cloned().collect()
+}
+
 /// Bar fill and label: `file N of M` once a folder knows its total, else the byte percent.
 fn job_progress(bytes: (u64, u64), files: (usize, usize)) -> (f32, String) {
     if files.1 > 0 {
@@ -227,6 +242,7 @@ impl Workspace {
         }
         let tab = self.files.remove(ix);
         self.queue.cancel_tab(tab.id);
+        self.file_dialogs.retain(|d| !matches!(d, FileDialog::Replace { tab: t, .. } if *t == tab.id));
         disconnect_sftp(tab.sftp_id);
         self.pump_queue(window, cx);
         if self.files.is_empty() {
@@ -261,14 +277,22 @@ impl Workspace {
         let target_dir = target.dir.clone();
         let sources: Vec<Entry> = sources.into_iter().filter(|e| e.name != "..").collect();
         let names: Vec<String> = sources.iter().map(|e| e.name.clone()).collect();
-        let clash = transfers::conflicts(&names, &target.entries);
+        let clash = clashes(&names, &target.entries, &self.queue.jobs, tab, direction, &target_dir);
         let (pending, free): (Vec<Entry>, Vec<Entry>) = sources.into_iter().partition(|e| clash.contains(&e.name));
         for e in free {
             self.queue.push(tab, t.sftp_id.clone(), direction, e.path, target_dir.clone());
         }
-        // ponytail: the dialog is modal, so only a Finder drop finishing its stat under it lands here; its clashes are skipped.
-        if !pending.is_empty() && self.file_dialog.is_none() {
-            self.file_dialog = Some(FileDialog::Replace { tab, direction, target_dir, pending });
+        if !pending.is_empty() {
+            // Joins a waiting dialog for the same folder, else waits its turn.
+            let same = self.file_dialogs.iter_mut().find_map(|d| match d {
+                FileDialog::Replace { tab: t, direction: dir, target_dir: td, pending: p }
+                    if (*t, *dir) == (tab, direction) && *td == target_dir => Some(p),
+                _ => None,
+            });
+            match same {
+                Some(p) => p.extend(pending),
+                None => self.file_dialogs.push(FileDialog::Replace { tab, direction, target_dir, pending }),
+            }
             window.focus(&self.dialog_focus);
         }
         self.pump_queue(window, cx);
@@ -299,10 +323,10 @@ impl Workspace {
     }
 
     fn answer_replace(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FileDialog::Replace { tab, direction, target_dir, pending }) = &mut self.file_dialog else { return };
+        let Some(FileDialog::Replace { tab, direction, target_dir, pending }) = self.file_dialogs.first_mut() else { return };
         let (tab, direction, target_dir, entry) = (*tab, *direction, target_dir.clone(), pending.remove(0));
         if pending.is_empty() {
-            self.file_dialog = None;
+            self.file_dialogs.remove(0);
         }
         if replace && let Some(t) = self.files.iter().find(|t| t.id == tab) {
             self.queue.push(tab, t.sftp_id.clone(), direction, entry.path, target_dir);
@@ -385,7 +409,7 @@ impl Workspace {
         if self.asking.is_some() {
             return None;
         }
-        let FileDialog::Replace { direction, pending, .. } = self.file_dialog.as_ref()?;
+        let FileDialog::Replace { direction, pending, .. } = self.file_dialogs.first()?;
         let e = pending.first()?;
         let title = replace_title(*direction == Direction::Upload, e.is_dir);
         let body = div().text_sm().text_color(rgb(p.muted)).child(e.name.clone()).into_any_element();
@@ -753,6 +777,24 @@ mod tests {
         assert_eq!(replace_title(true, true), "Replace remote folder?");
         assert_eq!(replace_title(false, false), "Replace local file?");
         assert_eq!(replace_title(false, true), "Replace local folder?");
+    }
+
+    #[test]
+    fn clashes_include_queued_and_running_jobs() {
+        let mut q = transfers::Queue::default();
+        q.push(1, "s".into(), Direction::Upload, "/l/queued".into(), "/r".into());
+        q.push(1, "s".into(), Direction::Upload, "/l/running".into(), "/r".into());
+        q.start_next();
+        // Same name, but another tab, direction or folder: no clash.
+        q.push(2, "s".into(), Direction::Upload, "/l/other".into(), "/r".into());
+        q.push(1, "s".into(), Direction::Download, "/r2/other".into(), "/r".into());
+        q.push(1, "s".into(), Direction::Upload, "/l/other".into(), "/elsewhere".into());
+        // Ended jobs no longer count.
+        let done = q.push(1, "s".into(), Direction::Upload, "/l/done".into(), "/r".into());
+        q.cancel(done);
+        let names: Vec<String> = ["queued", "running", "on-disk", "other", "done", "new"].map(String::from).into();
+        let got = clashes(&names, &[e("on-disk")], &q.jobs, 1, Direction::Upload, "/r");
+        assert_eq!(got, ["queued", "running", "on-disk"]);
     }
 
     #[test]

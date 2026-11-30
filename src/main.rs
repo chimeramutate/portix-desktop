@@ -107,8 +107,8 @@ struct Workspace {
     active_files: usize,
     next_files_id: u64,
     queue: transfers::Queue,
-    /// The open Files view dialog, if any.
-    file_dialog: Option<sftp_view::FileDialog>,
+    /// Files view dialogs, first one shown; the rest wait their turn.
+    file_dialogs: Vec<sftp_view::FileDialog>,
     /// (title, detail) of the last failed open.
     open_error: Option<(String, String)>,
     attempts: Attempts,
@@ -153,7 +153,7 @@ impl Workspace {
             active_files: 0,
             next_files_id: 0,
             queue: transfers::Queue::default(),
-            file_dialog: None,
+            file_dialogs: Vec::new(),
             open_error: None,
             attempts: Attempts::default(),
             asking: None,
