@@ -59,9 +59,9 @@ impl Draft {
         if t.is_empty() { Some(22) } else { t.parse().ok().filter(|p| *p != 0) }
     }
 
-    fn font_num(&self) -> Option<f32> {
+    fn font_num(&self) -> Option<f64> {
         let t = self.font_size.trim();
-        if t.is_empty() { Some(14.0) } else { t.parse().ok().filter(|f| (8.0..=32.0).contains(f)) }
+        if t.is_empty() { Some(14.0) } else { t.parse::<f64>().ok().filter(|f| (8.0..=32.0).contains(f)) }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -242,6 +242,17 @@ mod tests {
         let k = Draft { key_path: "~/.ssh/k".into(), ..named("n", "h") };
         let c = k.changes(Some(&d), false, false);
         assert_eq!(c["credentialLabel"], "~/.ssh/k");
+    }
+
+    #[test]
+    fn font_size_serializes_as_typed() {
+        let font = |t: &str| {
+            let c = Draft { font_size: t.into(), ..named("n", "h") }.changes(None, false, false);
+            serde_json::to_string(&c["terminalFontSize"]).unwrap()
+        };
+        assert_eq!(font("13.1"), "13.1");
+        assert_eq!(font("14"), "14");
+        assert_eq!(font("13.5"), "13.5");
     }
 
     #[test]
