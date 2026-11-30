@@ -124,11 +124,13 @@ struct SaveJob {
     is_new: bool,
     auth: AuthMethod,
     changes: Fields,
+    /// Every field, for recreating a profile deleted elsewhere.
+    full: Fields,
     now_micros: u128,
 }
 
 /// Blocking: read, change the one object, Keychain, write, reload. The file is
-/// checked before Keychain is touched, and a Keychain error stops the write.
+/// checked before Keychain is touched, and a Keychain save error stops the write.
 fn save(job: SaveJob, password: Option<String>) -> Result<(Saved, Vec<Profile>), String> {
     let mut list = store::read_raw(&job.store)?;
     let saved = if job.is_new {
@@ -137,15 +139,18 @@ fn save(job: SaveJob, password: Option<String>) -> Result<(Saved, Vec<Profile>),
         }
         Saved::Updated
     } else {
-        store::upsert(&mut list, &job.id, job.changes)?
+        store::upsert(&mut list, &job.id, job.changes, job.full)?
     };
     match (job.auth, password) {
         (AuthMethod::Password, Some(pw)) => keychain::save_password(&job.id, &pw)?,
-        // A new id can have no Keychain entry.
-        (AuthMethod::SshKey, _) if !job.is_new => keychain::delete_password(&job.id)?,
         _ => {}
     }
     store::write_atomic(&job.store, &list)?;
+    // Only once the file says SshKey; a failed delete leaves a harmless stale entry.
+    // A new id can have no Keychain entry.
+    if job.auth == AuthMethod::SshKey && !job.is_new {
+        let _ = keychain::delete_password(&job.id);
+    }
     Ok((saved, profiles::load(&job.store)?))
 }
 
@@ -316,6 +321,7 @@ impl Workspace {
             is_new: panel.editing.is_none(),
             auth: draft.auth,
             changes: draft.changes(panel.original.as_ref(), password.is_some(), panel.had_saved),
+            full: draft.changes(None, password.is_some(), panel.had_saved),
             now_micros,
         };
         let id = job.id.clone();
@@ -821,6 +827,7 @@ mod tests {
             is_new: true,
             auth: AuthMethod::SshKey,
             changes: draft.changes(None, false, false),
+            full: Fields::new(),
             now_micros: 42,
         };
         let (saved, list) = save(job, None).unwrap();
@@ -829,6 +836,36 @@ mod tests {
         assert_eq!(saved, Saved::Updated);
         assert_eq!((list[0].id.as_str(), list[0].name.as_str(), list[1].id.as_str()), ("profile-42", "N", "a"));
         assert_eq!(raw[1], serde_json::json!({"id":"a","name":"A","extra":1}));
+    }
+
+    #[test]
+    fn recreate_writes_every_key_and_id_mismatch_is_refused() {
+        let dir = std::env::temp_dir().join(format!("portix-panel-re-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("profiles.json");
+        std::fs::write(&store, r#"[{"id":"a","name":"A"}]"#).unwrap();
+        let draft = Draft { name: "R".into(), host: "h.example".into(), ..Draft::new_profile() };
+        let job = |id: &str, is_new| SaveJob {
+            store: store.clone(),
+            id: id.into(),
+            is_new,
+            auth: AuthMethod::SshKey,
+            changes: draft.changes(None, false, false),
+            full: draft.changes(None, false, false),
+            now_micros: 42,
+        };
+        assert!(save(job("x", true), None).is_err());
+        let (saved, _) = save(job("gone", false), None).unwrap();
+        let raw = store::read_raw(&store).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved, Saved::Recreated);
+        assert_eq!(raw[0]["host"], "h.example");
+        assert_eq!(raw[0]["name"], "R");
+        for k in ["id", "name", "host", "port", "username", "group", "tags", "authMethod", "credentialLabel", "defaultPath", "status", "color", "startupCommand", "terminalFontSize", "lastUsedLabel", "osIconAsset", "jumpProfileId", "forwardAgent", "runsKubernetes"] {
+            assert!(raw[0].get(k).is_some(), "missing {k}");
+        }
+        assert_eq!(raw[0].as_object().unwrap().len(), 19);
     }
 
     #[test]

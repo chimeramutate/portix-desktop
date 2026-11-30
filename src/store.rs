@@ -2,6 +2,7 @@
 //! app does not edit survive untouched.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use serde_json::Value;
@@ -42,7 +43,18 @@ fn find(list: &[Value], id: &str) -> Result<Option<usize>, String> {
     Ok(first)
 }
 
-pub fn upsert(list: &mut Vec<Value>, id: &str, mut changes: Fields) -> Result<Saved, String> {
+/// A whole new object: Flutter's own load defaults fill what the caller left out.
+fn fresh(id: &str, mut fields: Fields) -> Value {
+    fields.insert("id".into(), id.into());
+    fields.insert("status".into(), "offline".into());
+    fields.insert("defaultPath".into(), "".into());
+    fields.entry("lastUsedLabel").or_insert("recently".into());
+    fields.entry("osIconAsset").or_insert("".into());
+    Value::Object(fields)
+}
+
+/// Edits the object `id` with `changes`; when it is gone, recreates it from `full`.
+pub fn upsert(list: &mut Vec<Value>, id: &str, changes: Fields, full: Fields) -> Result<Saved, String> {
     match find(list, id)? {
         Some(i) => {
             if let Some(obj) = list[i].as_object_mut() {
@@ -52,21 +64,15 @@ pub fn upsert(list: &mut Vec<Value>, id: &str, mut changes: Fields) -> Result<Sa
             Ok(Saved::Updated)
         }
         None => {
-            changes.insert("id".into(), id.into());
-            changes.insert("status".into(), "offline".into());
-            changes.insert("defaultPath".into(), "".into());
-            list.insert(0, Value::Object(changes));
+            list.insert(0, fresh(id, full));
             Ok(Saved::Recreated)
         }
     }
 }
 
-pub fn insert_new(list: &mut Vec<Value>, mut changes: Fields, now_micros: u128) -> String {
+pub fn insert_new(list: &mut Vec<Value>, changes: Fields, now_micros: u128) -> String {
     let id = format!("profile-{now_micros}");
-    changes.insert("id".into(), id.clone().into());
-    changes.insert("status".into(), "offline".into());
-    changes.insert("defaultPath".into(), "".into());
-    list.insert(0, Value::Object(changes));
+    list.insert(0, fresh(&id, changes));
     id
 }
 
@@ -85,7 +91,9 @@ pub fn write_atomic(path: &Path, list: &[Value]) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    let done = fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, path));
+    let done = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| fs::rename(&tmp, path));
     if let Err(e) = done {
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
@@ -125,7 +133,7 @@ mod tests {
             json!({"id":"a","name":"A","osIconAsset":"x","extra":{"k":[1]}}),
             json!({"id":"b","name":"B","weird":true}),
         ];
-        let r = upsert(&mut list, "a", fields(json!({"name":"A2"}))).unwrap();
+        let r = upsert(&mut list, "a", fields(json!({"name":"A2"})), Fields::new()).unwrap();
         assert_eq!(r, Saved::Updated);
         assert_eq!(list[0], json!({"id":"a","name":"A2","osIconAsset":"x","extra":{"k":[1]},"status":"offline"}));
         assert_eq!(list[1], json!({"id":"b","name":"B","weird":true}));
@@ -138,7 +146,7 @@ mod tests {
         write_atomic(&p, &[json!({"id":"a","name":"A"}), json!({"id":"b"})]).unwrap();
         write_atomic(&p, &[json!({"id":"a","name":"A"}), json!({"id":"b"}), json!({"id":"c"})]).unwrap();
         let mut list = read_raw(&p).unwrap();
-        upsert(&mut list, "a", fields(json!({"name":"A2"}))).unwrap();
+        upsert(&mut list, "a", fields(json!({"name":"A2"})), Fields::new()).unwrap();
         write_atomic(&p, &list).unwrap();
         let back = read_raw(&p).unwrap();
         assert_eq!(back.len(), 3);
@@ -149,12 +157,16 @@ mod tests {
     #[test]
     fn missing_id_is_recreated() {
         let mut list = vec![json!({"id":"a"})];
-        let r = upsert(&mut list, "z", fields(json!({"name":"Z"}))).unwrap();
+        let full = fields(json!({"name":"Z","host":"h","port":22}));
+        let r = upsert(&mut list, "z", fields(json!({"name":"Z"})), full).unwrap();
         assert_eq!(r, Saved::Recreated);
         assert_eq!(list[0]["id"], "z");
         assert_eq!(list[0]["name"], "Z");
         assert_eq!(list[0]["status"], "offline");
         assert_eq!(list[0]["defaultPath"], "");
+        assert_eq!(list[0]["host"], "h");
+        assert_eq!(list[0]["lastUsedLabel"], "recently");
+        assert_eq!(list[0]["osIconAsset"], "");
     }
 
     #[test]
@@ -162,7 +174,7 @@ mod tests {
         let msg = "This profile has no unique id, so it cannot be edited here.";
         let mut list = vec![json!({"id":""}), json!({"id":"d"}), json!({"id":"d"})];
         for id in ["", "d"] {
-            assert_eq!(upsert(&mut list, id, Fields::new()), Err(msg.into()));
+            assert_eq!(upsert(&mut list, id, Fields::new(), Fields::new()), Err(msg.into()));
             assert_eq!(remove(&mut list, id), Err(msg.into()));
         }
         assert_eq!(list.len(), 3);
@@ -184,6 +196,8 @@ mod tests {
         assert_eq!(list[0]["id"], "profile-1700");
         assert_eq!(list[0]["status"], "offline");
         assert_eq!(list[0]["defaultPath"], "");
+        assert_eq!(list[0]["lastUsedLabel"], "recently");
+        assert_eq!(list[0]["osIconAsset"], "");
         assert_eq!(list.len(), 2);
     }
 
