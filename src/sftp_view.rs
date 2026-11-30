@@ -24,12 +24,14 @@ pub struct Pane {
     pub loading: bool,
     pub error: Option<String>,
     pub path_input: Entity<TextInput>,
+    /// Bumped per request; only the newest listing is kept.
+    pub seq: u64,
 }
 
 impl Pane {
     fn new(cx: &mut Context<Workspace>) -> Self {
         let path_input = cx.new(|cx| TextInput::new(false, cx));
-        Pane { dir: String::new(), entries: Vec::new(), selected: Vec::new(), loading: false, error: None, path_input }
+        Pane { dir: String::new(), entries: Vec::new(), selected: Vec::new(), loading: false, error: None, path_input, seq: 0 }
     }
 }
 
@@ -45,6 +47,21 @@ pub fn select(selected: &mut Vec<String>, entry: &Entry, additive: bool) {
         selected.remove(i);
     } else {
         selected.push(entry.path.clone());
+    }
+}
+
+/// Keep a listing only if it answers the pane's newest request and, on
+/// remote, came from the tab's current session.
+fn accept(pane_seq: u64, seq: u64, remote: bool, tab_sftp: &str, req_sftp: &str) -> bool {
+    pane_seq == seq && (!remote || tab_sftp == req_sftp)
+}
+
+/// A typed local path with a leading `~` expanded to `home`.
+fn expand_home(typed: &str, home: &Path) -> std::path::PathBuf {
+    match typed.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
+        _ => typed.into(),
     }
 }
 
@@ -85,11 +102,12 @@ impl Workspace {
     }
 
     /// Lists `dir` off the gpui thread. Remote paths go through `sftp_resolve`, so `~` works.
-    // ponytail: no request counter, so a slow older listing can land after a newer one; add one if that shows up.
     pub(crate) fn load_pane(&mut self, tab: u64, remote: bool, dir: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.files.iter_mut().find(|t| t.id == tab) else { return };
         let sftp_id = t.sftp_id.clone();
         let pane = if remote { &mut t.remote } else { &mut t.local };
+        pane.seq += 1;
+        let seq = pane.seq;
         pane.loading = true;
         pane.error = None;
         cx.notify();
@@ -113,20 +131,24 @@ impl Workspace {
             })
         } else {
             runtime().spawn_blocking(move || {
-                files::list_local(Path::new(&dir)).map(|v| (dir, v)).map_err(|e| (e.to_string(), false))
+                let home = std::env::home_dir().unwrap_or_default();
+                std::fs::canonicalize(expand_home(&dir, &home))
+                    .and_then(|path| Ok((path.to_string_lossy().into_owned(), files::list_local(&path)?)))
+                    .map_err(|e| (e.to_string(), false))
             })
         };
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.unwrap_or_else(|e| Err((e.to_string(), false)));
-            let _ = this.update(cx, |this, cx| this.loaded(tab, remote, &sftp_id, result, cx));
+            let _ = this.update(cx, |this, cx| this.loaded(tab, remote, seq, &sftp_id, result, cx));
         })
         .detach();
     }
 
-    fn loaded(&mut self, tab: u64, remote: bool, sftp_id: &str, result: Listing, cx: &mut Context<Self>) {
-        // A closed tab, or a remote listing from the session a reconnect replaced.
+    fn loaded(&mut self, tab: u64, remote: bool, seq: u64, sftp_id: &str, result: Listing, cx: &mut Context<Self>) {
+        // A closed tab, a superseded request, or the session a reconnect replaced.
         let Some(t) = self.files.iter_mut().find(|t| t.id == tab) else { return };
-        if remote && t.sftp_id != sftp_id {
+        let pane_seq = if remote { t.remote.seq } else { t.local.seq };
+        if !accept(pane_seq, seq, remote, &t.sftp_id, sftp_id) {
             return;
         }
         let pane = if remote { &mut t.remote } else { &mut t.local };
@@ -256,7 +278,9 @@ fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &m
     let focused = tab.focused_remote == remote;
     let side = if remote { "remote" } else { "local" };
     let dir = pane.dir.clone();
-    let parent = if remote {
+    let parent = if dir.is_empty() {
+        String::new()
+    } else if remote {
         files::parent_remote(&dir)
     } else {
         Path::new(&dir).parent().map_or_else(|| dir.clone(), |p| p.to_string_lossy().into_owned())
@@ -285,7 +309,12 @@ fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &m
         )
         .child(div().flex_1().min_w_0().child(pane.path_input.clone()))
         .child(button(p, (side, 0usize), "\u{2191}", false).tooltip(ui::tooltip("Up".into())).on_click(cx.listener(
-            move |this, _, window, cx| this.load_pane(id, remote, parent.clone(), window, cx),
+            move |this, _, window, cx| {
+                // Nothing listed yet, so no parent to go to.
+                if !parent.is_empty() {
+                    this.load_pane(id, remote, parent.clone(), window, cx);
+                }
+            },
         )))
         .child(button(p, (side, 1usize), "\u{27f3}", false).tooltip(ui::tooltip("Reload".into())).on_click(cx.listener(
             move |this, _, window, cx| {
@@ -414,6 +443,24 @@ mod tests {
         assert_eq!(s, ["/d/b"]);
         select(&mut s, &e("c"), false);
         assert_eq!(s, ["/d/c"]);
+    }
+
+    #[test]
+    fn accept_keeps_only_newest_current_session() {
+        assert!(accept(3, 3, true, "s", "s"));
+        assert!(!accept(3, 2, true, "s", "s"));
+        assert!(!accept(3, 2, false, "s", "s"));
+        assert!(!accept(3, 3, true, "new", "old"));
+        assert!(accept(3, 3, false, "new", "old"));
+    }
+
+    #[test]
+    fn expand_home_only_leading_tilde() {
+        let h = Path::new("/home/u");
+        assert_eq!(expand_home("~", h), Path::new("/home/u"));
+        assert_eq!(expand_home("~/a/b", h), Path::new("/home/u/a/b"));
+        assert_eq!(expand_home("~x", h), Path::new("~x"));
+        assert_eq!(expand_home("/tmp/~", h), Path::new("/tmp/~"));
     }
 
     #[test]
