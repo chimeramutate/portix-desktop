@@ -89,6 +89,8 @@ fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
 
 struct Workspace {
     grid_focus: FocusHandle,
+    /// The Files view, focused when a file dialog closes so Tab and window keys keep working.
+    files_focus: FocusHandle,
     store: PathBuf,
     profiles: Vec<Profile>,
     load_error: Option<String>,
@@ -138,6 +140,7 @@ impl Workspace {
         window.focus(&grid_focus);
         Self {
             grid_focus,
+            files_focus: cx.focus_handle().tab_stop(true),
             store,
             profiles,
             load_error,

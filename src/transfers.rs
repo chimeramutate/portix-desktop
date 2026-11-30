@@ -50,6 +50,8 @@ pub struct Job {
     pub source: String,
     pub target_dir: String,
     pub sftp_id: String,
+    /// The user confirmed replacing what is at the target; otherwise an existing target fails the job.
+    pub replace: bool,
     pub state: JobState,
     pub bytes: (u64, u64),
     pub files: (usize, usize),
@@ -64,7 +66,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn push(&mut self, tab: u64, sftp_id: String, direction: Direction, source: String, target_dir: String) -> u64 {
+    pub fn push(&mut self, tab: u64, sftp_id: String, direction: Direction, source: String, target_dir: String, replace: bool) -> u64 {
         self.next_id += 1;
         let name = source.trim_end_matches('/').rsplit(['/', '\\']).next().unwrap_or_default().to_string();
         self.jobs.push(Job {
@@ -75,6 +77,7 @@ impl Queue {
             source,
             target_dir,
             sftp_id,
+            replace,
             state: JobState::Queued,
             bytes: (0, 0),
             files: (0, 0),
@@ -180,7 +183,33 @@ pub struct JobSpec {
     pub sftp_id: String,
     pub source: String,
     pub target_dir: String,
+    pub replace: bool,
     pub cancel: Arc<AtomicBool>,
+}
+
+/// Runs blocking file system work off the async workers.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> anyhow::Result<T> {
+    Ok(tokio::task::spawn_blocking(f).await??)
+}
+
+/// Asks the file system itself, so case-insensitive names and files made after the last listing count.
+async fn local_absent(dir: String, name: String) -> anyhow::Result<()> {
+    let path = Path::new(&dir).join(&name);
+    let taken = blocking(move || match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        r => r.map(|_| true),
+    });
+    if taken.await? {
+        anyhow::bail!("{name} already exists");
+    }
+    Ok(())
+}
+
+async fn remote_absent(id: String, dir: String, name: String) -> anyhow::Result<()> {
+    if sftp_list(id, dir).await?.iter().any(|e| e.name == name) {
+        anyhow::bail!("{name} already exists");
+    }
+    Ok(())
 }
 
 pub enum Progress {
@@ -223,11 +252,27 @@ async fn upload_file(job: &JobSpec, local: &Path, remote: String, progress: &mut
 
 async fn upload(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
     let src = PathBuf::from(&job.source);
-    let remote_root = join_remote(&job.target_dir, &base_name(&job.source));
-    if !std::fs::symlink_metadata(&src)?.is_dir() {
+    let name = base_name(&job.source);
+    let md = blocking({
+        let src = src.clone();
+        move || std::fs::symlink_metadata(src)
+    })
+    .await?;
+    if md.is_symlink() {
+        anyhow::bail!("{name} is a symlink");
+    }
+    if !job.replace {
+        remote_absent(job.sftp_id.clone(), job.target_dir.clone(), name.clone()).await?;
+    }
+    let remote_root = join_remote(&job.target_dir, &name);
+    if !md.is_dir() {
         return upload_file(job, &src, remote_root, progress).await;
     }
-    let tree = local_tree(&src)?;
+    let tree = blocking({
+        let src = src.clone();
+        move || local_tree(&src)
+    })
+    .await?;
     let total = tree.iter().filter(|(_, d)| !d).count();
     let mut done = 0;
     for dir in std::iter::once(None).chain(tree.iter().filter(|(_, d)| *d).map(|(p, _)| Some(p))) {
@@ -250,11 +295,16 @@ async fn upload(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -> 
 }
 
 async fn download(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
-    let local_root = PathBuf::from(&job.target_dir).join(base_name(&job.source));
+    let name = base_name(&job.source);
+    if !job.replace {
+        local_absent(job.target_dir.clone(), name.clone()).await?;
+    }
+    let local_root = PathBuf::from(&job.target_dir).join(name);
     let id = &job.sftp_id;
     // ponytail: a folder that cannot be listed (e.g. no permission) is treated as a file and fails on download.
     let Ok(top) = sftp_list(id.clone(), job.source.clone()).await else {
-        std::fs::create_dir_all(&job.target_dir)?;
+        let dir = job.target_dir.clone();
+        blocking(move || std::fs::create_dir_all(dir)).await?;
         return download_file(job, job.source.clone(), local_root, progress).await;
     };
     // Walk the whole remote tree first so the file total is fixed before any transfer starts.
@@ -281,9 +331,7 @@ async fn download(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -
         }
         dirs.push(local);
     }
-    for d in &dirs {
-        std::fs::create_dir_all(d)?;
-    }
+    blocking(move || dirs.iter().try_for_each(std::fs::create_dir_all)).await?;
     progress(Progress::File(0, files.len()));
     for (i, (r, l)) in files.iter().enumerate() {
         download_file(job, r.clone(), l.clone(), progress).await?;
@@ -311,7 +359,7 @@ mod tests {
     }
 
     fn push(q: &mut Queue, tab: u64, sid: &str) -> u64 {
-        q.push(tab, sid.into(), Direction::Upload, "/s".into(), "/t".into())
+        q.push(tab, sid.into(), Direction::Upload, "/s".into(), "/t".into(), false)
     }
 
     fn state(q: &Queue, id: u64) -> JobState {
@@ -378,6 +426,43 @@ mod tests {
         let names = vec!["a".to_string(), "c".into(), "b".into()];
         assert_eq!(conflicts(&names, &existing), ["a", "b"]);
         assert!(conflicts(&["..".to_string()], &existing).is_empty());
+    }
+
+    #[test]
+    fn local_target_must_be_absent() {
+        let r = std::env::temp_dir().join(format!("portix-transfers-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(r.join("a.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(r.join("nowhere"), r.join("dangling")).unwrap();
+        let dir = r.to_string_lossy().into_owned();
+        let rt = crate::connect::runtime();
+        let taken = rt.block_on(local_absent(dir.clone(), "a.txt".into()));
+        let dangling = rt.block_on(local_absent(dir.clone(), "dangling".into()));
+        let free = rt.block_on(local_absent(dir, "b.txt".into()));
+        std::fs::remove_dir_all(&r).unwrap();
+        assert_eq!(taken.unwrap_err().to_string(), "a.txt already exists");
+        assert!(dangling.is_err());
+        assert!(free.is_ok());
+    }
+
+    #[test]
+    fn upload_refuses_top_level_symlink() {
+        let r = std::env::temp_dir().join(format!("portix-transfers-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("d")).unwrap();
+        std::os::unix::fs::symlink(r.join("d"), r.join("ln")).unwrap();
+        let job = JobSpec {
+            direction: Direction::Upload,
+            sftp_id: "none".into(),
+            source: r.join("ln").to_string_lossy().into_owned(),
+            target_dir: "/r".into(),
+            replace: true,
+            cancel: Arc::default(),
+        };
+        let got = crate::connect::runtime().block_on(run(job, |_| {}));
+        std::fs::remove_dir_all(&r).unwrap();
+        assert_eq!(got, Err("ln is a symlink".into()));
     }
 
     #[test]

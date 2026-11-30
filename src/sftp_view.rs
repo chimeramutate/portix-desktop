@@ -363,7 +363,7 @@ impl Workspace {
         let clash = clashes(&names, &target.entries, &self.queue.jobs, tab, direction, &target_dir);
         let (pending, free): (Vec<Entry>, Vec<Entry>) = sources.into_iter().partition(|e| clash.contains(&e.name));
         for e in free {
-            self.queue.push(tab, t.sftp_id.clone(), direction, e.path, target_dir.clone());
+            self.queue.push(tab, t.sftp_id.clone(), direction, e.path, target_dir.clone(), false);
         }
         if !pending.is_empty() {
             // Joins a waiting dialog for the same folder, else waits its turn.
@@ -413,7 +413,7 @@ impl Workspace {
             self.focus_file_dialog(window, cx);
         }
         if replace && let Some(t) = self.files.iter().find(|t| t.id == tab) {
-            self.queue.push(tab, t.sftp_id.clone(), direction, entry.path, target_dir);
+            self.queue.push(tab, t.sftp_id.clone(), direction, entry.path, target_dir, true);
         }
         self.pump_queue(window, cx);
         cx.notify();
@@ -428,6 +428,7 @@ impl Workspace {
             sftp_id: job.sftp_id.clone(),
             source: job.source.clone(),
             target_dir: job.target_dir.clone(),
+            replace: job.replace,
             cancel: job.cancel.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -464,12 +465,32 @@ impl Workspace {
         self.queue.finish(id, result, Instant::now());
         if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
             let (tab, remote, dir) = (j.tab, j.direction == Direction::Upload, j.target_dir.clone());
+            if matches!(j.state, JobState::Failed(_)) {
+                self.check_alive(tab, j.sftp_id.clone(), window, cx);
+            }
             if self.pane_mut(tab, remote).is_some_and(|p| p.dir == dir) {
                 self.load_pane(tab, remote, dir, window, cx);
             }
         }
         self.pump_queue(window, cx);
         cx.notify();
+    }
+
+    /// Marks `tab` lost when its session `sftp_id` is gone (and the tab still uses it).
+    fn check_alive(&mut self, tab: u64, sftp_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let task = runtime().spawn(sftp::sftp_is_alive(sftp_id.clone()));
+        cx.spawn_in(window, async move |this, cx| {
+            if task.await.unwrap_or(true) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(t) = this.files.iter_mut().find(|t| t.id == tab && t.sftp_id == sftp_id) {
+                    t.lost = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn schedule_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,12 +576,17 @@ impl Workspace {
         )
     }
 
-    /// Focuses the shown dialog: its input, else the dialog itself.
-    fn focus_file_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Focuses the shown file dialog (its input, else the dialog itself); with none left, the current view.
+    /// An open connect dialog keeps focus; it calls this again when it ends.
+    pub(crate) fn focus_file_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.is_some() {
+            return;
+        }
         match self.file_dialogs.first().and_then(FileDialog::input) {
             Some(input) => window.focus(&input.focus_handle(cx)),
             None if !self.file_dialogs.is_empty() => window.focus(&self.dialog_focus),
-            None => {}
+            None if self.view == View::Files => window.focus(&self.files_focus),
+            None => window.focus(&self.grid_focus),
         }
     }
 
@@ -882,6 +908,7 @@ impl Workspace {
     pub(crate) fn files_view(&self, tab: &FilesTab, p: &'static Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         div()
+            .track_focus(&self.files_focus)
             .size_full()
             .flex()
             .flex_col()
@@ -1196,15 +1223,15 @@ mod tests {
     #[test]
     fn clashes_include_queued_and_running_jobs() {
         let mut q = transfers::Queue::default();
-        q.push(1, "s".into(), Direction::Upload, "/l/queued".into(), "/r".into());
-        q.push(1, "s".into(), Direction::Upload, "/l/running".into(), "/r".into());
+        q.push(1, "s".into(), Direction::Upload, "/l/queued".into(), "/r".into(), false);
+        q.push(1, "s".into(), Direction::Upload, "/l/running".into(), "/r".into(), false);
         q.start_next();
         // Same name, but another tab, direction or folder: no clash.
-        q.push(2, "s".into(), Direction::Upload, "/l/other".into(), "/r".into());
-        q.push(1, "s".into(), Direction::Download, "/r2/other".into(), "/r".into());
-        q.push(1, "s".into(), Direction::Upload, "/l/other".into(), "/elsewhere".into());
+        q.push(2, "s".into(), Direction::Upload, "/l/other".into(), "/r".into(), false);
+        q.push(1, "s".into(), Direction::Download, "/r2/other".into(), "/r".into(), false);
+        q.push(1, "s".into(), Direction::Upload, "/l/other".into(), "/elsewhere".into(), false);
         // Ended jobs no longer count.
-        let done = q.push(1, "s".into(), Direction::Upload, "/l/done".into(), "/r".into());
+        let done = q.push(1, "s".into(), Direction::Upload, "/l/done".into(), "/r".into(), false);
         q.cancel(done);
         let names: Vec<String> = ["queued", "running", "on-disk", "other", "done", "new"].map(String::from).into();
         let got = clashes(&names, &[e("on-disk")], &q.jobs, 1, Direction::Upload, "/r");

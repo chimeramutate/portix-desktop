@@ -344,7 +344,8 @@ impl Workspace {
             self.asking = Some(asking);
             return;
         }
-        window.focus(&self.grid_focus);
+        // A file dialog that waited behind this one, else the current view.
+        self.focus_file_dialog(window, cx);
         let Asking { dialog, mut attempt, host, port, profile_id } = asking;
         if cancel {
             clear_inputs(&dialog, cx);

@@ -172,8 +172,13 @@ pub fn copy_local(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// `/`, `home`, and every folder that contains `home` (e.g. `/Users`).
+pub fn is_protected(path: &Path, home: &Path) -> bool {
+    path == Path::new("/") || home.starts_with(path)
+}
+
 pub fn remove_local(path: &Path) -> io::Result<()> {
-    if path == Path::new("/") || std::env::home_dir().is_some_and(|h| h == path) {
+    if is_protected(path, &std::env::home_dir().unwrap_or_default()) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to delete this folder"));
     }
     if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
@@ -315,10 +320,13 @@ mod tests {
     }
 
     #[test]
-    fn remove_local_refuses_root() {
-        assert!(remove_local(Path::new("/")).is_err());
-        if let Some(h) = std::env::home_dir() {
-            assert!(remove_local(&h).is_err());
+    fn protects_root_home_and_its_ancestors() {
+        let home = Path::new("/Users/someone");
+        for p in ["/", "/Users", "/Users/", "/Users/someone", "/Users/someone/"] {
+            assert!(is_protected(Path::new(p), home), "{p}");
+        }
+        for p in ["/Users/someone/docs", "/Users/other", "/tmp/x", "/Users/some"] {
+            assert!(!is_protected(Path::new(p), home), "{p}");
         }
     }
 }
