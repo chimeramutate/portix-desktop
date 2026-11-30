@@ -7,6 +7,7 @@ mod profile_form;
 mod profile_panel;
 mod profiles;
 mod ssh_flow;
+mod status_footer;
 mod store;
 mod text_input;
 
@@ -88,6 +89,10 @@ struct Workspace {
     dialog_focus: FocusHandle,
     /// The profile side panel; kept across view and group switches.
     panel: Option<ProfilePanel>,
+    footer: status_footer::Footer,
+    /// ssh id the footer poll is for.
+    polled: Option<String>,
+    poll: Option<gpui::Task<()>>,
     _appearance: Subscription,
     _dialog_events: Subscription,
 }
@@ -120,6 +125,9 @@ impl Workspace {
             asking: None,
             dialog_focus: cx.focus_handle(),
             panel: None,
+            footer: status_footer::Footer::Loading,
+            polled: None,
+            poll: None,
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             _dialog_events: cx.subscribe_in(&cx.entity(), window, |this, _, e: &DialogEvent, window, cx| {
                 this.on_dialog(e, window, cx)
@@ -370,6 +378,7 @@ fn font_size(size: Option<f32>) -> f32 {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_footer(window, cx);
         let p = ui::palette(window);
         let width = f32::from(window.viewport_size().width);
         let terminals = self.view == View::Terminals;
@@ -480,7 +489,7 @@ impl Render for Workspace {
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(s) if terminals => {
-                                    find_bar::terminal(s, p, cx)
+                                    find_bar::terminal(s, p, &self.footer, cx)
                                 }
                                 _ => self.grid(p, window, cx).into_any_element(),
                             })),
