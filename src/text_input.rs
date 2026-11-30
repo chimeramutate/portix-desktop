@@ -139,7 +139,6 @@ impl TextInput {
     }
 
     /// Replaces the content and puts the cursor at the end.
-    #[allow(dead_code)]
     pub fn set_text(&mut self, text: &str) {
         replace(&mut self.content, text);
         self.selected_range = text.len()..text.len();

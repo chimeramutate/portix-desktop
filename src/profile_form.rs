@@ -150,6 +150,16 @@ pub fn jump_dependents(id: &str, all: &[Profile]) -> Vec<String> {
     all.iter().filter(|p| p.jump_profile_id.as_deref() == Some(id)).map(|p| p.name.clone()).collect()
 }
 
+/// Whether switching away would lose work. `original` None = a new profile.
+pub fn is_dirty(current: &Draft, original: Option<&Draft>, password_typed: bool) -> bool {
+    password_typed || original.map_or(*current != Draft::new_profile(), |o| current != o)
+}
+
+/// Why Delete is refused, or None when nothing jumps through this profile.
+pub fn dependents_notice(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| format!("Used as jump host by: {}.", names.join(", ")))
+}
+
 /// A plain file name: not empty, no '/', not starting with '.'.
 pub fn valid_key_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('/') && !name.starts_with('.')
@@ -253,6 +263,22 @@ mod tests {
         assert_eq!(font("13.1"), "13.1");
         assert_eq!(font("14"), "14");
         assert_eq!(font("13.5"), "13.5");
+    }
+
+    #[test]
+    fn dirty_when_changed_or_password_typed() {
+        let d = named("n", "h");
+        assert!(!is_dirty(&d, Some(&d), false));
+        assert!(is_dirty(&d, Some(&d), true));
+        assert!(is_dirty(&named("m", "h"), Some(&d), false));
+        assert!(!is_dirty(&Draft::new_profile(), None, false));
+        assert!(is_dirty(&d, None, false));
+    }
+
+    #[test]
+    fn dependents_notice_names_them() {
+        assert_eq!(dependents_notice(&[]), None);
+        assert_eq!(dependents_notice(&["A".into(), "B".into()]).unwrap(), "Used as jump host by: A, B.");
     }
 
     #[test]

@@ -1,14 +1,11 @@
 mod connect;
 mod dialogs;
-#[allow(dead_code)]
 mod form_widgets;
 mod keychain;
-#[allow(dead_code)]
 mod profile_form;
+mod profile_panel;
 mod profiles;
 mod ssh_flow;
-// used from Task 5
-#[allow(dead_code)]
 mod store;
 mod text_input;
 
@@ -23,11 +20,15 @@ use gpui::{
 use portix_terminal::portix::view::TerminalView;
 use connect::Attempts;
 use dialogs::DialogEvent;
-use form_widgets::profile_color;
+use form_widgets::{button, profile_color};
+use profile_panel::{PANEL_WIDTH, ProfilePanel};
 use profiles::Profile;
 use ssh_flow::Asking;
 
-actions!(portix, [Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel]);
+actions!(
+    portix,
+    [Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile, PanelCancel]
+);
 
 const TITLE: &str = "SSH profiles";
 
@@ -77,6 +78,8 @@ struct Workspace {
     asking: Option<Asking>,
     /// Focused by dialogs without an input, so Enter and Escape still work.
     dialog_focus: FocusHandle,
+    /// The profile side panel; kept across view and group switches.
+    panel: Option<ProfilePanel>,
     _appearance: Subscription,
     _dialog_events: Subscription,
 }
@@ -108,6 +111,7 @@ impl Workspace {
             attempts: Attempts::default(),
             asking: None,
             dialog_focus: cx.focus_handle(),
+            panel: None,
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             _dialog_events: cx.subscribe_in(&cx.entity(), window, |this, _, e: &DialogEvent, window, cx| {
                 this.on_dialog(e, window, cx)
@@ -252,12 +256,17 @@ impl Workspace {
         }
         let visible = self.visible();
         if visible.is_empty() {
-            return ui::message(
-                p,
-                "No SSH profiles yet",
-                format!("Profiles saved to {} show up here.", self.store.display()),
-            )
-            .into_any_element();
+            return div()
+                .key_context("ProfileGrid")
+                .track_focus(&self.grid_focus)
+                .on_action(cx.listener(|this, _: &NewProfile, window, cx| this.request_panel(None, window, cx)))
+                .size_full()
+                .child(ui::message(
+                    p,
+                    "No SSH profiles yet",
+                    format!("Profiles saved to {} show up here.", self.store.display()),
+                ))
+                .into_any_element();
         }
 
         let focused = self.grid_focus.is_focused(window);
@@ -270,6 +279,13 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-(this.cols as isize), cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(this.cols as isize, cx)))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &NewProfile, window, cx| this.request_panel(None, window, cx)))
+            .on_action(cx.listener(|this, _: &EditProfile, window, cx| {
+                let id = this.visible().get(this.selected).map(|p| p.id.clone());
+                if id.is_some() {
+                    this.request_panel(id, window, cx);
+                }
+            }))
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -280,6 +296,13 @@ impl Workspace {
             .content_start()
             .children(visible.into_iter().enumerate().map(|(ix, profile)| {
                 let selected = ix == self.selected;
+                // The card being edited shows the draft.
+                let live = self.panel.as_ref().filter(|pl| pl.editing.as_ref() == Some(&profile.id)).map(|pl| pl.current(cx));
+                let (name, group, color) = match &live {
+                    Some(d) => (d.name.clone(), if d.group.is_empty() { "Production".into() } else { d.group.clone() }, d.color.clone()),
+                    None => (profile.name.clone(), profile.group.clone(), profile.color.clone()),
+                };
+                let id = profile.id.clone();
                 ui::card(p, ("profile", ix), selected)
                     .h(px(108.))
                     .flex()
@@ -293,22 +316,37 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(ui::server_icon(profile_color(p, &profile.color), 32.))
+                            .child(ui::server_icon(profile_color(p, &color), 32.))
                             .child(
                                 div()
                                     .flex_1()
                                     .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(profile.name.clone()),
-                            ),
+                                    .child(name),
+                            )
+                            .when(selected, |row| {
+                                let id = id.clone();
+                                row.child(button(p, ("edit", ix), "Edit", false).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.request_panel(Some(id.clone()), window, cx);
+                                    },
+                                )))
+                            }),
                     )
-                    .child(div().flex().child(ui::pill(p.muted, profile.group.clone())))
+                    .child(div().flex().child(ui::pill(p.muted, group)))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         window.focus(&this.grid_focus);
-                        this.selected = ix;
+                        // Double-click connects the saved profile, panel or not.
                         if event.click_count() == 2 {
-                            this.open_selected(window, cx);
+                            if let Some(profile) = this.profiles.iter().find(|p| p.id == id).cloned() {
+                                this.connect_profile(profile, window, cx);
+                            }
+                        } else if this.panel.is_some() {
+                            this.request_panel(Some(id.clone()), window, cx);
+                        } else {
+                            this.selected = ix;
                         }
                         cx.notify();
                     }))
@@ -328,7 +366,10 @@ impl Render for Workspace {
         let width = f32::from(window.viewport_size().width);
         let terminals = self.view == View::Terminals;
         let show_panel = !self.panel_collapsed && width >= ui::SIDE_PANEL_MIN_WINDOW_WIDTH;
-        let content_width = width - ui::RAIL_WIDTH - if show_panel { ui::SIDE_PANEL_WIDTH } else { 0. } - 32.;
+        let form = self.panel.is_some() && !terminals;
+        let content_width = width - ui::RAIL_WIDTH - if show_panel { ui::SIDE_PANEL_WIDTH } else { 0. }
+            - if form { PANEL_WIDTH } else { 0. }
+            - 32.;
         // Cards stay roughly 300-400px wide, as in the Flutter gallery.
         self.cols = ((content_width / 320.) as usize).clamp(1, 6);
 
@@ -408,13 +449,23 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
+                            .when(!terminals && self.load_error.is_none(), |col| {
+                                col.child(
+                                    div().flex().justify_end().px_4().pt_3().child(
+                                        button(p, "new-profile", "New profile", true).on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| this.request_panel(None, window, cx),
+                                        )),
+                                    ),
+                                )
+                            })
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(s) if terminals => {
                                     div().size_full().key_context("Terminal").child(s.view.clone()).into_any_element()
                                 }
                                 _ => self.grid(p, window, cx).into_any_element(),
                             })),
-                    ),
+                    )
+                    .when(form, |row| row.children(self.render_panel(p, cx))),
             )
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
@@ -452,6 +503,9 @@ fn main() {
             KeyBinding::new("secondary-q", Quit, None),
             KeyBinding::new("enter", DialogConfirm, Some("Dialog")),
             KeyBinding::new("escape", DialogCancel, Some("Dialog")),
+            KeyBinding::new("secondary-n", NewProfile, Some("ProfileGrid")),
+            KeyBinding::new("secondary-e", EditProfile, Some("ProfileGrid")),
+            KeyBinding::new("escape", PanelCancel, Some("ProfilePanel")),
             KeyBinding::new("backspace", text_input::Backspace, Some("TextInput")),
             KeyBinding::new("delete", text_input::Delete, Some("TextInput")),
             KeyBinding::new("left", text_input::Left, Some("TextInput")),

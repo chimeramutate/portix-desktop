@@ -4,6 +4,7 @@
 use portix_ui::{Palette, gpui};
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb,
+    transparent_black,
 };
 
 /// Profile colors label profiles; they are never used for interaction.
@@ -59,7 +60,10 @@ pub fn segmented(
             .font_weight(FontWeight::MEDIUM)
             .when(on, |b| b.bg(rgb(p.accent)).text_color(rgb(p.bg)))
             .when(!on, |b| b.text_color(rgb(p.text)))
-            .focus(|f| f.bg(rgb(p.selected)))
+            // A ring, not a fill, so the selected segment stays visible under focus.
+            .border_1()
+            .border_color(transparent_black())
+            .focus(|f| f.border_color(rgb(p.text)))
             .child(label.to_owned())
             .on_click(move |_: &ClickEvent, w, cx| on_pick(ix, w, cx))
     });
@@ -71,6 +75,23 @@ pub fn segmented(
         .border_1()
         .border_color(rgb(p.border))
         .children(items)
+}
+
+pub fn button(p: &Palette, id: impl Into<ElementId>, label: &str, primary: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .px_3()
+        .py(px(6.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .border_color(rgb(if primary { p.accent } else { p.border }))
+        .when(primary, |b| b.bg(rgb(p.accent)).text_color(rgb(p.bg)))
+        .focus(|f| f.border_color(rgb(p.text)))
+        .child(label.to_owned())
 }
 
 pub fn checkbox(
@@ -116,10 +137,15 @@ pub fn swatches(p: &Palette, selected: &str, on_pick: impl Fn(&'static str, &mut
             .size(px(24.))
             .rounded_full()
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
             .bg(rgb(profile_color(p, name)))
+            // Selection is the check mark; the border is focus only.
             .border_2()
-            .border_color(rgb(if name == selected { p.text } else { p.surface }))
+            .border_color(rgb(p.surface))
             .focus(|f| f.border_color(rgb(p.text)))
+            .when(name == selected, |s| s.text_xs().text_color(rgb(p.bg)).child("\u{2713}"))
             .on_click(move |_: &ClickEvent, w, cx| on_pick(name, w, cx))
     });
     div().flex().gap_2().children(items)
