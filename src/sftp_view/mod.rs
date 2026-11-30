@@ -18,12 +18,12 @@ use gpui::{
 };
 
 use crate::connect::runtime;
-use crate::files::{self, Entry};
+use crate::files::{self, Entry, base_name};
 use crate::form_widgets::{button, checkbox, field};
 use crate::profiles::Profile;
 use crate::ssh_flow::{ConnectKind, disconnect_sftp, sftp_error};
 use crate::text_input::TextInput;
-use crate::transfers::{self, Direction, JobSpec, JobState, Progress};
+use crate::transfers::{self, Direction, JobState, Progress};
 use crate::{DialogCancel, DialogConfirm, FilesTab, PathGo, View, Workspace, dialogs, profile_for};
 
 pub struct Pane {
@@ -119,10 +119,6 @@ pub fn toggle_bit(mode: u32, who: usize, bit: u32) -> u32 {
     mode ^ (bit << (3 * (2 - who)))
 }
 
-/// Last path component, for local and remote paths alike.
-fn base_name(path: &str) -> String {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
-}
 
 /// `Err((message, connection lost))`.
 type OpResult = Result<(), (String, bool)>;

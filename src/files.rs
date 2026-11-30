@@ -94,6 +94,11 @@ pub fn valid_name(s: &str) -> Result<&str, &'static str> {
     }
 }
 
+/// Last path component, for local and remote paths alike.
+pub fn base_name(path: &str) -> String {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
+}
+
 pub fn join_remote(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }

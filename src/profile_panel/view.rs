@@ -61,7 +61,7 @@ impl Workspace {
             .child(field(
                 p,
                 "Color",
-                swatches(p, &draft.color, on_name(cx)).into_any_element(),
+                swatches(p, &draft.color, on_arg(cx, |this, name: &'static str, _, cx| this.edit_panel(cx, |p| p.draft.color = name.into()))).into_any_element(),
             ));
 
         let endpoint = section(p, "Endpoint", "Where to connect.")
@@ -77,7 +77,7 @@ impl Workspace {
             "auth",
             &["SSH Key", "Password"],
             is_pw as usize,
-            on_ix(cx, |this, ix, _, cx| {
+            on_arg(cx, |this, ix: usize, _, cx| {
                 this.edit_panel(cx, |p| {
                     p.draft.auth = if ix == 1 { AuthMethod::Password } else { AuthMethod::SshKey };
                     p.open_dropdown = None;
@@ -116,7 +116,7 @@ impl Workspace {
                 panel.open_dropdown == Some("key"),
                 keys.iter().map(|k| label(k)).collect(),
                 on(cx, |this, _, cx| this.toggle_dropdown("key", cx)),
-                on_ix(cx, move |this, ix, _, cx| {
+                on_arg(cx, move |this, ix: usize, _, cx| {
                     let k = keys[ix].clone();
                     this.edit_panel(cx, |p| {
                         p.draft.key_path = k;
@@ -183,7 +183,7 @@ impl Workspace {
                 panel.open_dropdown == Some("jump"),
                 jump_names,
                 on(cx, |this, _, cx| this.toggle_dropdown("jump", cx)),
-                on_ix(cx, move |this, ix, _, cx| {
+                on_arg(cx, move |this, ix: usize, _, cx| {
                     let id = if ix == 0 { String::new() } else { jumps[ix - 1].0.clone() };
                     this.edit_panel(cx, |p| {
                         p.draft.jump_id = id;
@@ -329,12 +329,3 @@ impl Workspace {
         )
     }
 }
-
-fn on_name(cx: &mut Context<Workspace>) -> impl Fn(&'static str, &mut Window, &mut App) + 'static {
-    let l = cx.listener(|this, name: &&'static str, _, cx| {
-        let name = *name;
-        this.edit_panel(cx, |p| p.draft.color = name.into())
-    });
-    move |name, w, cx| l(&name, w, cx)
-}
-

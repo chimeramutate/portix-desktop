@@ -14,7 +14,7 @@ use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui;
 use gpui::{AppContext, Context, Focusable, Window};
 
-use crate::connect::{self, Finish, Outcome, PassphraseStep, PasswordSource, Secrets, runtime};
+use crate::connect::{self, Outcome, Secrets, runtime};
 use crate::dialogs::{self, Dialog, DialogEvent};
 use crate::profiles::{AuthMethod, Profile};
 use crate::text_input::TextInput;
@@ -139,8 +139,8 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 cx.notify();
                 for (read, id) in reads {
-                    // Denied or missing reads are `Ask`: the dialog asks later.
-                    if let PasswordSource::Saved(secret) = connect::password_source(read) {
+                    // Denied or missing reads are skipped: the dialog asks later.
+                    if let Some(secret) = connect::saved_secret(read) {
                         attempt.keychain_pw.insert(id.clone());
                         attempt.secrets.passwords.insert(id, secret);
                     }
@@ -189,7 +189,7 @@ impl Workspace {
         cx.notify();
         let err = match result {
             Ok(Ok(opened)) => {
-                if self.attempts.finish(&attempt.keys) == Finish::Drop {
+                if self.attempts.finish(&attempt.keys) {
                     match opened {
                         Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
                         Opened::Sftp(id) => drop(runtime().spawn(sftp::sftp_disconnect(id))),
@@ -259,7 +259,8 @@ impl Workspace {
                 None => self.give_up(attempt, err.to_string()),
             },
             Outcome::Passphrase { profile_id } => {
-                if connect::passphrase_step(&mut attempt.tried_keychain, &profile_id) == PassphraseStep::TryKeychain {
+                // Key without passphrase first, then its Keychain slot once, then the dialog.
+                if attempt.tried_keychain.insert(profile_id.clone()) {
                     return self.try_keychain_passphrase(attempt, profile_id, window, cx);
                 }
                 self.ask_passphrase(attempt, profile_id, window, cx)
@@ -290,12 +291,12 @@ impl Workspace {
                 .spawn_blocking(move || keychain::read_password(&read_id))
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
-            let _ = this.update_in(cx, |this, window, cx| match connect::password_source(read) {
-                PasswordSource::Saved(secret) => {
+            let _ = this.update_in(cx, |this, window, cx| match connect::saved_secret(read) {
+                Some(secret) => {
                     attempt.secrets.passphrases.insert(id, secret);
                     this.advance(attempt, window, cx);
                 }
-                PasswordSource::Ask => this.ask_passphrase(attempt, id, window, cx),
+                None => this.ask_passphrase(attempt, id, window, cx),
             });
         })
         .detach();

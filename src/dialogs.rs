@@ -7,6 +7,7 @@ use portix_ssh::infrastructure::keyboard_interactive::PendingPrompts;
 use portix_ui::{self as ui, Palette, gpui};
 use gpui::{ClickEvent, Context, Entity, EventEmitter, FontWeight, SharedString, div, prelude::*, px, rgb};
 
+use crate::form_widgets;
 use crate::text_input::TextInput;
 
 /// No Debug: the inputs hold secrets.
@@ -71,29 +72,8 @@ fn mono(p: &Palette, s: impl Into<SharedString>) -> gpui::Div {
 }
 
 fn checkbox<T: EventEmitter<DialogEvent>>(p: &Palette, checked: bool, cx: &mut Context<T>) -> impl IntoElement {
-    div()
-        .id("dialog-save")
-        .tab_index(0)
-        .flex()
-        .items_center()
-        .gap_2()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .text_sm()
-        .focus(|f| f.bg(rgb(p.surface_dark)))
-        .child(
-            div()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(if checked { p.accent } else { p.border }))
-                .when(checked, |b| b.bg(rgb(p.accent)).text_color(rgb(p.bg)).text_xs().child("\u{2713}")),
-        )
-        .child(SAVE_LABEL)
-        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DialogEvent::ToggleSave)))
+    let toggle = cx.listener(|_, _: &(), _, cx| cx.emit(DialogEvent::ToggleSave));
+    form_widgets::checkbox(p, "dialog-save", SAVE_LABEL, checked, move |w, cx| toggle(&(), w, cx))
 }
 
 fn labeled(p: &Palette, label: impl Into<SharedString>, input: &Entity<TextInput>) -> gpui::Div {
@@ -149,20 +129,7 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
     let buttons = actions(d).iter().enumerate().map(|(ix, &label)| {
         let primary = !matches!(label, "Cancel" | "Close");
         let enter = enter_label(d, Some(ix));
-        div()
-            .id(("dialog-action", ix))
-            .tab_index(0)
-            .px_3()
-            .py(px(6.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .border_1()
-            .border_color(rgb(if primary { p.accent } else { p.border }))
-            .when(primary, |b| b.bg(rgb(p.accent)).text_color(rgb(p.bg)))
-            .focus(|f| f.border_color(rgb(p.text)))
-            .child(label)
+        form_widgets::button(p, ("dialog-action", ix), label, primary)
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(DialogEvent::Action(label))))
             // Handled here, before the dialog's own Enter (primary) handler:
             // Enter on a focused Cancel must never trust a host key.

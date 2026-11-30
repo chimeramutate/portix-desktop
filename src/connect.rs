@@ -7,16 +7,9 @@ use portix_ssh::domain::profile::SshProfile;
 
 use crate::profiles::{AuthMethod, Profile};
 
-pub enum PasswordSource {
-    Saved(String),
-    Ask,
-}
-
-pub fn password_source(read: Result<Option<String>, String>) -> PasswordSource {
-    match read {
-        Ok(Some(pw)) if !pw.is_empty() => PasswordSource::Saved(pw),
-        _ => PasswordSource::Ask,
-    }
+/// A usable Keychain secret; a failed, missing or empty read means ask instead.
+pub fn saved_secret(read: Result<Option<String>, String>) -> Option<String> {
+    read.ok().flatten().filter(|s| !s.is_empty())
 }
 
 /// Holds secrets: deliberately no `Debug`.
@@ -153,13 +146,6 @@ pub struct Attempts {
     shut_down: bool,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Finish {
-    Keep,
-    /// The app is quitting: disconnect the new session at once.
-    Drop,
-}
-
 impl Attempts {
     /// Takes every hop's (host, port), or none of them.
     pub fn begin(&mut self, keys: &[(String, u16)]) -> Result<(), String> {
@@ -170,11 +156,12 @@ impl Attempts {
         Ok(())
     }
 
-    pub fn finish(&mut self, keys: &[(String, u16)]) -> Finish {
+    /// True when the app is quitting: disconnect the new session at once.
+    pub fn finish(&mut self, keys: &[(String, u16)]) -> bool {
         for k in keys {
             self.live.remove(k);
         }
-        if self.shut_down { Finish::Drop } else { Finish::Keep }
+        self.shut_down
     }
 
     pub fn shutdown(&mut self) {
@@ -228,20 +215,6 @@ pub fn stale_keychain_ids(rejected: &HashSet<String>, pending: &Secrets) -> Vec<
         .collect()
 }
 
-#[derive(Debug, PartialEq)]
-pub enum PassphraseStep {
-    /// First passphrase error for this key in the attempt: try its Keychain slot.
-    TryKeychain,
-    /// Keychain was tried (or had nothing): open the dialog.
-    Ask,
-}
-
-/// Spec Decisions 3: key without passphrase first, then Keychain once, then
-/// the dialog. Unencrypted keys never get here, so never touch Keychain.
-pub fn passphrase_step(tried_keychain: &mut HashSet<String>, profile_id: &str) -> PassphraseStep {
-    if tried_keychain.insert(profile_id.to_owned()) { PassphraseStep::TryKeychain } else { PassphraseStep::Ask }
-}
-
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -269,11 +242,11 @@ mod tests {
     }
 
     #[test]
-    fn password_source_err_and_empty_ask() {
-        assert!(matches!(password_source(Err("x".into())), PasswordSource::Ask));
-        assert!(matches!(password_source(Ok(None)), PasswordSource::Ask));
-        assert!(matches!(password_source(Ok(Some("".into()))), PasswordSource::Ask));
-        assert!(matches!(password_source(Ok(Some("x".into()))), PasswordSource::Saved(s) if s == "x"));
+    fn saved_secret_err_and_empty_ask() {
+        assert_eq!(saved_secret(Err("x".into())), None);
+        assert_eq!(saved_secret(Ok(None)), None);
+        assert_eq!(saved_secret(Ok(Some("".into()))), None);
+        assert_eq!(saved_secret(Ok(Some("x".into()))).as_deref(), Some("x"));
     }
 
     #[test]
@@ -454,7 +427,7 @@ mod tests {
         let h = keys(&[("h", 22)]);
         assert_eq!(a.begin(&h), Ok(()));
         assert_eq!(a.begin(&h), Err("already connecting".into()));
-        assert_eq!(a.finish(&h), Finish::Keep);
+        assert!(!a.finish(&h));
         assert_eq!(a.begin(&h), Ok(()));
     }
 
@@ -475,7 +448,7 @@ mod tests {
         // The refused attempt took nothing: t2 alone is still free.
         assert_eq!(a.begin(&keys(&[("t2", 22)])), Ok(()));
         a.finish(&keys(&[("t2", 22)]));
-        assert_eq!(a.finish(&first), Finish::Keep);
+        assert!(!a.finish(&first));
         assert_eq!(a.begin(&second), Ok(()));
         a.finish(&second);
         assert_eq!(a.begin(&first), Ok(()));
@@ -493,7 +466,7 @@ mod tests {
         let h = keys(&[("h", 22)]);
         a.begin(&h).unwrap();
         a.shutdown();
-        assert_eq!(a.finish(&h), Finish::Drop);
+        assert!(a.finish(&h));
     }
 
     fn set(v: &[&str]) -> HashSet<String> {
@@ -570,15 +543,6 @@ mod tests {
         got.sort();
         assert_eq!(got, ["t"]);
         assert!(stale_keychain_ids(&set(&[]), &pending).is_empty());
-    }
-
-    #[test]
-    fn passphrase_tries_keychain_once_per_key() {
-        let mut tried = HashSet::new();
-        assert_eq!(passphrase_step(&mut tried, "k"), PassphraseStep::TryKeychain);
-        assert_eq!(passphrase_step(&mut tried, "k"), PassphraseStep::Ask);
-        assert_eq!(passphrase_step(&mut tried, "j"), PassphraseStep::TryKeychain);
-        assert_eq!(passphrase_step(&mut tried, "k"), PassphraseStep::Ask);
     }
 
     #[test]

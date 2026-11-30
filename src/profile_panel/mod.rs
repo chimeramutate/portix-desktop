@@ -174,12 +174,13 @@ fn on(
     move |w, cx| l(&(), w, cx)
 }
 
-fn on_ix(
+/// The same for callbacks that pass a value (an index, a color name).
+fn on_arg<A: Copy + 'static>(
     cx: &mut Context<Workspace>,
-    f: impl Fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>) + 'static,
-) -> impl Fn(usize, &mut Window, &mut App) + 'static {
-    let l = cx.listener(move |this, ix: &usize, w, cx| f(this, *ix, w, cx));
-    move |ix, w, cx| l(&ix, w, cx)
+    f: impl Fn(&mut Workspace, A, &mut Window, &mut Context<Workspace>) + 'static,
+) -> impl Fn(A, &mut Window, &mut App) + 'static {
+    let l = cx.listener(move |this, a: &A, w, cx| f(this, *a, w, cx));
+    move |a, w, cx| l(&a, w, cx)
 }
 
 impl Workspace {

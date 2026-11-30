@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use portix_ssh::api::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
 use portix_ssh::domain::errors::PortixError;
 
-use crate::files::{Entry, join_remote};
+use crate::files::{Entry, base_name, join_remote};
 
 /// How long finished jobs stay in the list once nothing is left to do.
 pub const CLEAR_AFTER: Duration = Duration::from_secs(20);
@@ -42,6 +42,7 @@ impl JobState {
     }
 }
 
+#[derive(Clone)]
 pub struct Job {
     pub id: u64,
     pub tab: u64,
@@ -68,7 +69,7 @@ pub struct Queue {
 impl Queue {
     pub fn push(&mut self, tab: u64, sftp_id: String, direction: Direction, source: String, target_dir: String, replace: bool) -> u64 {
         self.next_id += 1;
-        let name = source.trim_end_matches('/').rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+        let name = base_name(&source);
         self.jobs.push(Job {
             id: self.next_id,
             tab,
@@ -178,15 +179,6 @@ pub fn local_tree(root: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
     Ok(out)
 }
 
-pub struct JobSpec {
-    pub direction: Direction,
-    pub sftp_id: String,
-    pub source: String,
-    pub target_dir: String,
-    pub replace: bool,
-    pub cancel: Arc<AtomicBool>,
-}
-
 /// Runs blocking file system work off the async workers.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> anyhow::Result<T> {
     Ok(tokio::task::spawn_blocking(f).await??)
@@ -224,12 +216,9 @@ fn err_text(e: anyhow::Error) -> String {
     }
 }
 
-fn base_name(p: &str) -> String {
-    p.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
-}
 
 // ponytail: no server in tests; covered by the manual check
-pub async fn run(job: JobSpec, mut progress: impl FnMut(Progress) + Send) -> Result<(), String> {
+pub async fn run(job: Job, mut progress: impl FnMut(Progress) + Send) -> Result<(), String> {
     match job.direction {
         Direction::Upload => upload(&job, &mut progress).await,
         Direction::Download => download(&job, &mut progress).await,
@@ -241,7 +230,7 @@ fn check(cancel: &AtomicBool) -> anyhow::Result<()> {
     if cancel.load(Ordering::Relaxed) { Err(PortixError::TransferCancelled.into()) } else { Ok(()) }
 }
 
-async fn upload_file(job: &JobSpec, local: &Path, remote: String, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
+async fn upload_file(job: &Job, local: &Path, remote: String, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
     check(&job.cancel)?;
     sftp_upload(job.sftp_id.clone(), local.to_string_lossy().into_owned(), remote, |p| {
         progress(Progress::Bytes(p.done, p.total));
@@ -250,7 +239,7 @@ async fn upload_file(job: &JobSpec, local: &Path, remote: String, progress: &mut
     .await
 }
 
-async fn upload(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
+async fn upload(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
     let src = PathBuf::from(&job.source);
     let name = base_name(&job.source);
     let md = blocking({
@@ -294,7 +283,7 @@ async fn upload(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -> 
     Ok(())
 }
 
-async fn download(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
+async fn download(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
     let name = base_name(&job.source);
     if !job.replace {
         local_absent(job.target_dir.clone(), name.clone()).await?;
@@ -340,7 +329,7 @@ async fn download(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -
     Ok(())
 }
 
-async fn download_file(job: &JobSpec, remote: String, local: PathBuf, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
+async fn download_file(job: &Job, remote: String, local: PathBuf, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
     check(&job.cancel)?;
     sftp_download(job.sftp_id.clone(), remote, local.to_string_lossy().into_owned(), |p| {
         progress(Progress::Bytes(p.done, p.total));
@@ -452,14 +441,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
         std::fs::create_dir_all(r.join("d")).unwrap();
         std::os::unix::fs::symlink(r.join("d"), r.join("ln")).unwrap();
-        let job = JobSpec {
-            direction: Direction::Upload,
-            sftp_id: "none".into(),
-            source: r.join("ln").to_string_lossy().into_owned(),
-            target_dir: "/r".into(),
-            replace: true,
-            cancel: Arc::default(),
-        };
+        let mut q = Queue::default();
+        q.push(0, "none".into(), Direction::Upload, r.join("ln").to_string_lossy().into_owned(), "/r".into(), true);
+        let job = q.jobs[0].clone();
         let got = crate::connect::runtime().block_on(run(job, |_| {}));
         std::fs::remove_dir_all(&r).unwrap();
         assert_eq!(got, Err("ln is a symlink".into()));

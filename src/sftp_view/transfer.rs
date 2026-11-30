@@ -75,14 +75,7 @@ impl Workspace {
     pub(super) fn pump_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.queue.start_next() else { return self.schedule_clear(window, cx) };
         let id = job.id;
-        let spec = JobSpec {
-            direction: job.direction,
-            sftp_id: job.sftp_id.clone(),
-            source: job.source.clone(),
-            target_dir: job.target_dir.clone(),
-            replace: job.replace,
-            cancel: job.cancel.clone(),
-        };
+        let spec = job.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = runtime().spawn(transfers::run(spec, move |p| {
             let _ = tx.send(p);
