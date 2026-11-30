@@ -850,7 +850,8 @@ mod tests {
             store: store.clone(),
             id: id.into(),
             is_new,
-            auth: AuthMethod::SshKey,
+            // Password with no typed password never reaches the Keychain.
+            auth: AuthMethod::Password,
             changes: draft.changes(None, false, false),
             full: draft.changes(None, false, false),
             now_micros: 42,
