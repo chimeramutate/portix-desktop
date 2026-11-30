@@ -7,12 +7,13 @@ use portix_ssh::api::sftp;
 use portix_ssh::domain::errors::PortixError;
 use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{
-    ClickEvent, Context, Entity, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px, relative, rgb,
+    ClickEvent, Context, Entity, EntityId, ExternalPaths, Focusable, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*,
+    px, relative, rgb,
 };
 
 use crate::connect::runtime;
 use crate::files::{self, Entry};
-use crate::form_widgets::button;
+use crate::form_widgets::{button, checkbox, field};
 use crate::profiles::Profile;
 use crate::ssh_flow::{ConnectKind, disconnect_sftp, sftp_error};
 use crate::text_input::TextInput;
@@ -57,8 +58,69 @@ impl Render for DragPreview {
 
 /// Modal dialogs of the Files view.
 pub enum FileDialog {
+    /// Asks for a name in `dir`; `original` is the row for Rename and Duplicate.
+    Name { op: NameOp, remote: bool, tab: u64, dir: String, original: Option<Entry>, input: Entity<TextInput>, error: Option<String> },
+    /// Asks for a folder in the same pane to move `sources` into.
+    Move { remote: bool, tab: u64, sources: Vec<String>, input: Entity<TextInput>, error: Option<String> },
+    /// Deletes `paths`, captured when the dialog opened, never the selection at confirm time.
+    Delete { remote: bool, tab: u64, paths: Vec<String> },
+    /// Remote only. `mode` is the last value the checkboxes set; the input wins when it parses.
+    Permissions { tab: u64, path: String, mode: u32, input: Entity<TextInput>, error: Option<String> },
     /// Asks about `pending[0]`; the rest wait their turn. Never empty.
     Replace { tab: u64, direction: Direction, target_dir: String, pending: Vec<Entry> },
+}
+
+impl FileDialog {
+    fn tab(&self) -> u64 {
+        match self {
+            FileDialog::Name { tab, .. }
+            | FileDialog::Move { tab, .. }
+            | FileDialog::Delete { tab, .. }
+            | FileDialog::Permissions { tab, .. }
+            | FileDialog::Replace { tab, .. } => *tab,
+        }
+    }
+
+    fn input(&self) -> Option<&Entity<TextInput>> {
+        match self {
+            FileDialog::Name { input, .. } | FileDialog::Move { input, .. } | FileDialog::Permissions { input, .. } => Some(input),
+            FileDialog::Delete { .. } | FileDialog::Replace { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum NameOp {
+    Rename,
+    Duplicate,
+    NewFolder,
+    NewFile,
+}
+
+/// Flips one permission bit. `who`: 0 owner, 1 group, 2 other; `bit`: 4 r, 2 w, 1 x.
+pub fn toggle_bit(mode: u32, who: usize, bit: u32) -> u32 {
+    mode ^ (bit << (3 * (2 - who)))
+}
+
+/// Last path component, for local and remote paths alike.
+fn base_name(path: &str) -> String {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
+}
+
+/// `Err((message, connection lost))`.
+type OpResult = Result<(), (String, bool)>;
+
+fn remote_op(id: String, f: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> tokio::task::JoinHandle<OpResult> {
+    runtime().spawn(async move {
+        let Err(e) = f.await else { return Ok(()) };
+        let e = sftp_error(e);
+        let lost = matches!(e, PortixError::SessionNotFound(_)) || !sftp::sftp_is_alive(id).await;
+        Err((e.to_string(), lost))
+    })
+}
+
+fn local_op(f: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> tokio::task::JoinHandle<OpResult> {
+    runtime().spawn_blocking(move || f().map_err(|e| (e.to_string(), false)))
 }
 
 pub fn replace_title(remote_target: bool, folder: bool) -> &'static str {
@@ -242,7 +304,7 @@ impl Workspace {
         }
         let tab = self.files.remove(ix);
         self.queue.cancel_tab(tab.id);
-        self.file_dialogs.retain(|d| !matches!(d, FileDialog::Replace { tab: t, .. } if *t == tab.id));
+        self.file_dialogs.retain(|d| d.tab() != tab.id);
         disconnect_sftp(tab.sftp_id);
         self.pump_queue(window, cx);
         if self.files.is_empty() {
@@ -293,7 +355,7 @@ impl Workspace {
                 Some(p) => p.extend(pending),
                 None => self.file_dialogs.push(FileDialog::Replace { tab, direction, target_dir, pending }),
             }
-            window.focus(&self.dialog_focus);
+            self.focus_file_dialog(window, cx);
         }
         self.pump_queue(window, cx);
         cx.notify();
@@ -327,6 +389,7 @@ impl Workspace {
         let (tab, direction, target_dir, entry) = (*tab, *direction, target_dir.clone(), pending.remove(0));
         if pending.is_empty() {
             self.file_dialogs.remove(0);
+            self.focus_file_dialog(window, cx);
         }
         if replace && let Some(t) = self.files.iter().find(|t| t.id == tab) {
             self.queue.push(tab, t.sftp_id.clone(), direction, entry.path, target_dir);
@@ -409,26 +472,320 @@ impl Workspace {
         if self.asking.is_some() {
             return None;
         }
-        let FileDialog::Replace { direction, pending, .. } = self.file_dialogs.first()?;
-        let e = pending.first()?;
-        let title = replace_title(*direction == Direction::Upload, e.is_dir);
-        let body = div().text_sm().text_color(rgb(p.muted)).child(e.name.clone()).into_any_element();
-        let buttons = [("Cancel", false), ("Replace", true)].into_iter().enumerate().map(|(ix, (label, replace))| {
-            button(p, ("file-dialog", ix), label, replace)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.answer_replace(replace, window, cx)))
-                // Enter on a focused button runs that button, not Replace.
-                .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| this.answer_replace(replace, window, cx)))
+        let muted = |s: String| div().text_sm().text_color(rgb(p.muted)).child(s).into_any_element();
+        let error = |e: &Option<String>| e.clone().map(|e| div().text_sm().text_color(rgb(p.danger)).child(e).into_any_element());
+        let (title, body, primary): (String, Vec<gpui::AnyElement>, &str) = match self.file_dialogs.first()? {
+            FileDialog::Replace { direction, pending, .. } => {
+                let e = pending.first()?;
+                (replace_title(*direction == Direction::Upload, e.is_dir).into(), vec![muted(e.name.clone())], "Replace")
+            }
+            FileDialog::Name { op, original, input, error: e, .. } => {
+                let name = original.as_ref().map(|o| o.name.clone()).unwrap_or_default();
+                let (title, primary) = match op {
+                    NameOp::Rename => (format!("Rename {name}"), "Rename"),
+                    NameOp::Duplicate => (format!("Duplicate {name}"), "Duplicate"),
+                    NameOp::NewFolder => ("New folder".into(), "Create"),
+                    NameOp::NewFile => ("New file".into(), "Create"),
+                };
+                (title, [Some(field(p, "Name", input.clone().into_any_element()).into_any_element()), error(e)].into_iter().flatten().collect(), primary)
+            }
+            FileDialog::Move { sources, input, error: e, .. } => {
+                let title = if let [one] = sources.as_slice() { format!("Move {}", base_name(one)) } else { format!("Move {} items", sources.len()) };
+                (title, [Some(field(p, "Target folder", input.clone().into_any_element()).into_any_element()), error(e)].into_iter().flatten().collect(), "Move")
+            }
+            FileDialog::Delete { remote, paths, .. } => {
+                let title = if let [one] = paths.as_slice() { format!("Delete {}?", base_name(one)) } else { format!("Delete {} items?", paths.len()) };
+                let text = if *remote { "This will delete the remote item permanently." } else { "This will delete the local item permanently." };
+                (title, vec![muted(text.into())], "Delete")
+            }
+            FileDialog::Permissions { path, mode, input, error: e, .. } => {
+                let mode = files::parse_mode(&input.read(cx).text()).unwrap_or(*mode);
+                let ws = cx.entity();
+                let rows = ["Owner", "Group", "Other"].into_iter().enumerate().map(|(who, label)| {
+                    let boxes = [(4, "r"), (2, "w"), (1, "x")].map(|(bit, l)| {
+                        let ws = ws.clone();
+                        checkbox(p, &format!("perm-{who}-{bit}"), l, mode & (bit << (3 * (2 - who))) != 0, move |_, cx| {
+                            ws.update(cx, |this, cx| this.toggle_perm(who, bit, cx))
+                        })
+                    });
+                    div().flex().items_center().gap_4().child(div().w(px(56.)).text_sm().child(label)).children(boxes).into_any_element()
+                });
+                let mut body: Vec<_> = rows.collect();
+                body.push(field(p, "Numeric mode", input.clone().into_any_element()).into_any_element());
+                body.extend(error(e));
+                (format!("Permissions of {}", base_name(path)), body, "Apply")
+            }
+        };
+        let buttons = [("Cancel", false), (primary, true)].into_iter().enumerate().map(|(ix, (label, confirm))| {
+            button(p, ("file-dialog", ix), label, confirm)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.answer_file_dialog(confirm, window, cx)))
+                // Enter on a focused button runs that button, not the primary one.
+                .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| this.answer_file_dialog(confirm, window, cx)))
         });
         Some(
             div()
                 .key_context("FileDialog")
                 .track_focus(&self.dialog_focus)
-                .on_action(cx.listener(|this, _: &DialogCancel, window, cx| this.answer_replace(false, window, cx)))
-                .on_action(cx.listener(|this, _: &DialogConfirm, window, cx| this.answer_replace(true, window, cx)))
+                .on_action(cx.listener(|this, _: &DialogCancel, window, cx| this.answer_file_dialog(false, window, cx)))
+                .on_action(cx.listener(|this, _: &DialogConfirm, window, cx| this.answer_file_dialog(true, window, cx)))
                 .absolute()
                 .inset_0()
-                .child(dialogs::overlay(p, title, [body], buttons.collect::<Vec<_>>())),
+                .child(dialogs::overlay(p, title, body, buttons.collect::<Vec<_>>())),
         )
+    }
+
+    /// Focuses the shown dialog: its input, else the dialog itself.
+    fn focus_file_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.file_dialogs.first().and_then(FileDialog::input) {
+            Some(input) => window.focus(&input.focus_handle(cx)),
+            None if !self.file_dialogs.is_empty() => window.focus(&self.dialog_focus),
+            None => {}
+        }
+    }
+
+    fn push_file_dialog(&mut self, d: FileDialog, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_dialogs.push(d);
+        self.focus_file_dialog(window, cx);
+        cx.notify();
+    }
+
+    fn close_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_dialogs.is_empty() {
+            self.file_dialogs.remove(0);
+        }
+        self.focus_file_dialog(window, cx);
+        cx.notify();
+    }
+
+    fn answer_file_dialog(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.file_dialogs.first() {
+            Some(FileDialog::Replace { .. }) => self.answer_replace(confirm, window, cx),
+            Some(_) if !confirm => self.close_file_dialog(window, cx),
+            Some(_) => self.confirm_file_dialog(window, cx),
+            None => {}
+        }
+    }
+
+    /// The focused pane of `tab`, if it has a listing to act on.
+    fn focused_pane(&self, tab: u64) -> Option<(bool, &Pane, String)> {
+        let t = self.files.iter().find(|t| t.id == tab)?;
+        let pane = if t.focused_remote { &t.remote } else { &t.local };
+        (!pane.dir.is_empty()).then(|| (t.focused_remote, pane, t.sftp_id.clone()))
+    }
+
+    fn open_name(&mut self, tab: u64, op: NameOp, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
+        let original = match op {
+            NameOp::Rename | NameOp::Duplicate => {
+                let [path] = pane.selected.as_slice() else { return };
+                let Some(e) = pane.entries.iter().find(|e| e.path == *path) else { return };
+                Some(e.clone())
+            }
+            NameOp::NewFolder | NameOp::NewFile => None,
+        };
+        let dir = pane.dir.clone();
+        let input = cx.new(|cx| TextInput::new(false, cx));
+        if let Some(e) = &original {
+            input.update(cx, |i, _| i.set_text(&e.name));
+        }
+        self.push_file_dialog(FileDialog::Name { op, remote, tab, dir, original, input, error: None }, window, cx);
+    }
+
+    fn open_move(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
+        if pane.selected.is_empty() {
+            return;
+        }
+        let (sources, dir) = (pane.selected.clone(), pane.dir.clone());
+        let input = cx.new(|cx| TextInput::new(false, cx));
+        input.update(cx, |i, _| i.set_text(&dir));
+        self.push_file_dialog(FileDialog::Move { remote, tab, sources, input, error: None }, window, cx);
+    }
+
+    fn open_delete(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
+        if pane.selected.is_empty() {
+            return;
+        }
+        let paths = pane.selected.clone();
+        self.push_file_dialog(FileDialog::Delete { remote, tab, paths }, window, cx);
+    }
+
+    fn open_permissions(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
+        let [path] = pane.selected.as_slice() else { return };
+        if !remote {
+            if let Some(pane) = self.pane_mut(tab, false) {
+                pane.error = Some("Changing local permissions is not available here yet.".into());
+            }
+            return cx.notify();
+        }
+        let Some(mode) = pane.entries.iter().find(|e| e.path == *path).and_then(|e| e.mode) else { return };
+        let (path, mode) = (path.clone(), mode & 0o7777);
+        let input = cx.new(|cx| TextInput::new(false, cx));
+        input.update(cx, |i, _| i.set_text(&format!("{mode:03o}")));
+        // Typing in the field redraws the checkboxes.
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        self.push_file_dialog(FileDialog::Permissions { tab, path, mode, input, error: None }, window, cx);
+    }
+
+    fn toggle_perm(&mut self, who: usize, bit: u32, cx: &mut Context<Self>) {
+        let Some(FileDialog::Permissions { mode, input, .. }) = self.file_dialogs.first_mut() else { return };
+        *mode = toggle_bit(files::parse_mode(&input.read(cx).text()).unwrap_or(*mode), who, bit);
+        let text = format!("{:03o}", *mode);
+        input.update(cx, |i, cx| {
+            i.set_text(&text);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_dialog_error(&mut self, msg: &str, cx: &mut Context<Self>) {
+        if let Some(FileDialog::Name { error, .. } | FileDialog::Move { error, .. } | FileDialog::Permissions { error, .. }) =
+            self.file_dialogs.first_mut()
+        {
+            *error = Some(msg.into());
+        }
+        cx.notify();
+    }
+
+    /// Runs the shown dialog's operation off the gpui thread.
+    fn confirm_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.file_dialogs.first() else { return };
+        let Some(t) = self.files.iter().find(|t| t.id == d.tab()) else { return };
+        let (tab, id) = (t.id, t.sftp_id.clone());
+        let key = d.input().map(|i| i.entity_id());
+        let text = d.input().map(|i| i.read(cx).text()).unwrap_or_default();
+        let (remote, task) = match d {
+            FileDialog::Replace { .. } => return,
+            FileDialog::Name { op, remote, dir, original, .. } => {
+                let name = match files::valid_name(&text) {
+                    Ok(n) => n.to_string(),
+                    Err(e) => return self.set_dialog_error(e, cx),
+                };
+                let from = original.as_ref().map(|o| o.path.clone()).unwrap_or_default();
+                if *op == NameOp::Rename && original.as_ref().is_some_and(|o| o.name == name) {
+                    return self.close_file_dialog(window, cx);
+                }
+                let pane = if *remote { &t.remote } else { &t.local };
+                if pane.entries.iter().any(|e| e.name == name) {
+                    return self.set_dialog_error(&format!("{name} already exists"), cx);
+                }
+                let (op, dir) = (*op, dir.clone());
+                let task = if *remote {
+                    let to = files::join_remote(&dir, &name);
+                    remote_op(id.clone(), async move {
+                        match op {
+                            NameOp::Rename => sftp::sftp_rename(id, from, to).await,
+                            NameOp::Duplicate => sftp::sftp_copy(id, from, to).await,
+                            NameOp::NewFolder => sftp::sftp_create_dir(id, to).await,
+                            NameOp::NewFile => sftp::sftp_create_file(id, to).await,
+                        }
+                    })
+                } else {
+                    local_op(move || {
+                        let dir = PathBuf::from(dir);
+                        match op {
+                            NameOp::Rename => files::rename_local(Path::new(&from), &dir.join(&name)),
+                            NameOp::Duplicate => files::copy_local(Path::new(&from), &dir.join(&name)),
+                            NameOp::NewFolder => files::create_local(&dir, &name, true),
+                            NameOp::NewFile => files::create_local(&dir, &name, false),
+                        }
+                    })
+                };
+                (*remote, task)
+            }
+            FileDialog::Move { remote, sources, .. } => {
+                let target = text.trim().to_string();
+                if target.is_empty() {
+                    return self.set_dialog_error("Enter a folder path", cx);
+                }
+                let sources = sources.clone();
+                let task = if *remote {
+                    remote_op(id.clone(), async move {
+                        let target = sftp::sftp_resolve(id.clone(), target).await?;
+                        // SFTP rename may replace an existing entry; never without asking.
+                        let there = sftp::sftp_list(id.clone(), target.clone()).await?;
+                        if let Some(n) = sources.iter().map(|s| base_name(s)).find(|n| there.iter().any(|e| e.name == *n)) {
+                            anyhow::bail!("{n} already exists in {target}");
+                        }
+                        for s in sources {
+                            let to = files::join_remote(&target, &base_name(&s));
+                            sftp::sftp_rename(id.clone(), s, to).await?;
+                        }
+                        Ok(())
+                    })
+                } else {
+                    local_op(move || {
+                        let target = expand_home(&target, &std::env::home_dir().unwrap_or_default());
+                        sources.iter().try_for_each(|s| files::rename_local(Path::new(s), &target.join(base_name(s))))
+                    })
+                };
+                (*remote, task)
+            }
+            FileDialog::Delete { remote, paths, .. } => {
+                let paths = paths.clone();
+                let task = if *remote {
+                    remote_op(id.clone(), async move {
+                        for p in paths {
+                            sftp::sftp_remove(id.clone(), p).await?;
+                        }
+                        Ok(())
+                    })
+                } else {
+                    local_op(move || paths.iter().try_for_each(|p| files::remove_local(Path::new(p))))
+                };
+                let remote = *remote;
+                // Errors go to the pane banner, so the dialog closes now.
+                self.close_file_dialog(window, cx);
+                (remote, task)
+            }
+            FileDialog::Permissions { path, .. } => {
+                let Some(mode) = files::parse_mode(text.trim()) else {
+                    return self.set_dialog_error("Enter an octal mode, like 644", cx);
+                };
+                let path = path.clone();
+                (true, remote_op(id.clone(), async move { sftp::sftp_chmod(id, path, mode).await }))
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.unwrap_or_else(|e| Err((e.to_string(), false)));
+            let _ = this.update_in(cx, |this, window, cx| this.op_done(tab, remote, key, result, window, cx));
+        })
+        .detach();
+    }
+
+    /// Reloads the pane; an error goes to the dialog `key` names if it is still open, else to the pane banner.
+    fn op_done(&mut self, tab: u64, remote: bool, key: Option<EntityId>, result: OpResult, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.files.iter_mut().find(|t| t.id == tab) else { return };
+        let lost = matches!(result, Err((_, true)));
+        t.lost |= lost;
+        let dir = if remote { t.remote.dir.clone() } else { t.local.dir.clone() };
+        if !lost && !dir.is_empty() {
+            // Also after an error: a Move or Delete may have done part of its work.
+            self.load_pane(tab, remote, dir, window, cx);
+        }
+        let ix = key.and_then(|k| self.file_dialogs.iter().position(|d| d.input().is_some_and(|i| i.entity_id() == k)));
+        match (result, ix) {
+            (Ok(()), Some(ix)) => {
+                self.file_dialogs.remove(ix);
+                self.focus_file_dialog(window, cx);
+            }
+            (Ok(()), None) => {}
+            (Err((msg, _)), Some(ix)) => {
+                if let FileDialog::Name { error, .. } | FileDialog::Move { error, .. } | FileDialog::Permissions { error, .. } =
+                    &mut self.file_dialogs[ix]
+                {
+                    *error = Some(msg);
+                }
+            }
+            (Err((msg, _)), None) => {
+                if let Some(pane) = self.pane_mut(tab, remote) {
+                    pane.error = Some(msg);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn queue_panel(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -501,7 +858,7 @@ impl Workspace {
                     .child(div().w(px(1.)).bg(rgb(p.border)))
                     .child(pane_view(tab, true, p, now, cx)),
             )
-            .child(actions_row(tab.id, p, cx))
+            .child(actions_row(tab, p, cx))
             .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))
             .into_any_element()
     }
@@ -550,16 +907,36 @@ impl Workspace {
     }
 }
 
-fn actions_row(id: u64, p: &'static Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
+type Action = fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>);
+
+fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let id = tab.id;
+    let n = if tab.focused_remote { &tab.remote } else { &tab.local }.selected.len();
+    let actions: [(&str, bool, Action); 9] = [
+        ("Upload", true, |this, id, w, cx| this.send_selection(id, false, w, cx)),
+        ("Download", true, |this, id, w, cx| this.send_selection(id, true, w, cx)),
+        ("Rename", n == 1, |this, id, w, cx| this.open_name(id, NameOp::Rename, w, cx)),
+        ("Duplicate", n == 1, |this, id, w, cx| this.open_name(id, NameOp::Duplicate, w, cx)),
+        ("Move", n >= 1, |this, id, w, cx| this.open_move(id, w, cx)),
+        ("Delete", n >= 1, |this, id, w, cx| this.open_delete(id, w, cx)),
+        ("New folder", true, |this, id, w, cx| this.open_name(id, NameOp::NewFolder, w, cx)),
+        ("New file", true, |this, id, w, cx| this.open_name(id, NameOp::NewFile, w, cx)),
+        ("Permissions", n == 1, |this, id, w, cx| this.open_permissions(id, w, cx)),
+    ];
     div()
         .flex()
         .flex_none()
+        .flex_wrap()
+        .items_center()
         .gap_2()
         .p_2()
         .border_t_1()
         .border_color(rgb(p.border))
-        .child(button(p, ("upload", id as usize), "Upload", false).on_click(cx.listener(move |this, _, window, cx| this.send_selection(id, false, window, cx))))
-        .child(button(p, ("download", id as usize), "Download", false).on_click(cx.listener(move |this, _, window, cx| this.send_selection(id, true, window, cx))))
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child("Actions"))
+        .children(actions.into_iter().enumerate().map(|(ix, (label, enabled, f))| {
+            let b = button(p, ("file-op", id as usize * 16 + ix), label, false);
+            if enabled { b.on_click(cx.listener(move |this, _, w, cx| f(this, id, w, cx))) } else { b.opacity(0.4).cursor_default() }
+        }))
 }
 
 fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -803,6 +1180,12 @@ mod tests {
         assert_eq!(job_progress((42, 100), (0, 0)), (0.42, "42%".into()));
         assert_eq!(job_progress((1, 3), (0, 0)).1, "33%");
         assert_eq!(job_progress((50, 100), (1, 4)), (0.25, "file 1 of 4".into()));
+    }
+
+    #[test]
+    fn toggle_bits() {
+        assert_eq!(toggle_bit(0o644, 0, 1), 0o744);
+        assert_eq!(toggle_bit(0o744, 2, 4), 0o740);
     }
 
     #[test]

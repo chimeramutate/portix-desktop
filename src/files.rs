@@ -1,5 +1,3 @@
-// Used by the Files view (later tasks).
-#![allow(dead_code)]
 
 use std::io;
 use std::path::Path;
