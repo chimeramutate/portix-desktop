@@ -109,6 +109,12 @@ fn splice(s: &mut String, range: Range<usize>, new_text: &str) {
     s.replace_range(range, new_text);
 }
 
+/// Swaps the whole content for `text`, wiping the old buffer first.
+fn replace(content: &mut String, text: &str) {
+    wipe(content);
+    content.push_str(text);
+}
+
 impl TextInput {
     pub fn new(masked: bool, cx: &mut Context<Self>) -> Self {
         Self {
@@ -130,6 +136,18 @@ impl TextInput {
 
     pub fn is_empty(&self) -> bool {
         self.content.is_empty()
+    }
+
+    /// Replaces the content and puts the cursor at the end.
+    #[allow(dead_code)]
+    pub fn set_text(&mut self, text: &str) {
+        replace(&mut self.content, text);
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.is_selecting = false;
     }
 
     pub fn clear(&mut self) {
@@ -637,6 +655,13 @@ mod tests {
         assert_eq!(s, "aXYZb");
         splice(&mut s, 0..5, "");
         assert_eq!(s, "");
+    }
+
+    #[test]
+    fn set_text_replaces_content() {
+        let mut c = String::from("old value");
+        replace(&mut c, "new");
+        assert_eq!(c, "new");
     }
 
     #[test]

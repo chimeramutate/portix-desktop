@@ -1,5 +1,7 @@
 mod connect;
 mod dialogs;
+#[allow(dead_code)]
+mod form_widgets;
 mod keychain;
 #[allow(dead_code)]
 mod profile_form;
@@ -21,6 +23,7 @@ use gpui::{
 use portix_terminal::portix::view::TerminalView;
 use connect::Attempts;
 use dialogs::DialogEvent;
+use form_widgets::profile_color;
 use profiles::Profile;
 use ssh_flow::Asking;
 
@@ -314,20 +317,9 @@ impl Workspace {
     }
 }
 
-/// Profile colors label profiles; they are never used for interaction.
 /// Terminal font size from profiles.json; 0, negative, NaN or huge sizes hang the UI.
 fn font_size(size: Option<f32>) -> f32 {
     size.filter(|s| s.is_finite()).unwrap_or(13.).clamp(8., 48.)
-}
-
-fn profile_color(p: &Palette, name: &str) -> u32 {
-    match name {
-        "cyan" => p.cyan,
-        "blue" => p.muted,
-        "pink" => p.danger,
-        "amber" => p.amber,
-        _ => p.green,
-    }
 }
 
 impl Render for Workspace {
