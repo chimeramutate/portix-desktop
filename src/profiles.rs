@@ -5,10 +5,10 @@ use serde::Deserialize;
 #[derive(Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum AuthMethod {
-    #[default]
     Password,
     /// The Flutter app writes `"key"`.
     #[serde(alias = "key")]
+    #[default]
     SshKey,
 }
 
@@ -35,14 +35,45 @@ pub struct Profile {
     pub username: String,
     #[serde(default)]
     pub auth_method: AuthMethod,
+    /// SshKey: the key path (empty = ssh-agent). Password: `SAVED_PASSWORD` or empty.
     #[serde(default)]
-    pub private_key_path: Option<String>,
+    pub credential_label: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    #[allow(dead_code)] // read by the profile form (later task)
+    pub tags: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // read by the profile form (later task)
+    pub startup_command: String,
+    #[serde(default)]
+    #[allow(dead_code)] // read by the profile form (later task)
+    pub runs_kubernetes: bool,
     #[serde(default)]
     pub jump_profile_id: Option<String>,
     #[serde(default)]
     pub forward_agent: bool,
     #[serde(default)]
     pub terminal_font_size: Option<f32>,
+}
+
+#[allow(dead_code)] // used by the profile form (later task)
+pub const SAVED_PASSWORD: &str = "Saved password";
+
+impl Profile {
+    /// The key path for SshKey (empty credentialLabel = agent); None for Password.
+    pub fn key_path(&self) -> Option<&str> {
+        (self.auth_method == AuthMethod::SshKey && !self.credential_label.is_empty())
+            .then_some(self.credential_label.as_str())
+    }
+
+    #[allow(dead_code)] // used by the profile form (later task)
+    pub fn has_saved_password(&self) -> bool {
+        self.credential_label == SAVED_PASSWORD
+    }
+}
+
+/// Flutter writes `"tags": null` for some profiles.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 /// The Flutter app's default group.
@@ -81,21 +112,33 @@ mod tests {
         fs::remove_file(&path).unwrap();
     }
 
-    #[test]
-    fn auth_method_defaults_to_password() {
-        let p: Profile = serde_json::from_str(r#"{"name":"n"}"#).unwrap();
-        assert_eq!(p.auth_method, AuthMethod::Password);
-        assert_eq!(p.private_key_path, None);
+    fn parse(json: &str) -> Profile {
+        serde_json::from_str(json).unwrap()
     }
 
     #[test]
-    fn reads_ssh_key_and_private_key_path() {
-        let p: Profile = serde_json::from_str(
-            r#"{"name":"n","authMethod":"sshKey","privateKeyPath":"~/.ssh/id_ed25519"}"#,
-        )
-        .unwrap();
+    fn auth_method_defaults_to_ssh_key() {
+        let p = parse(r#"{"name":"n"}"#);
         assert_eq!(p.auth_method, AuthMethod::SshKey);
-        assert_eq!(p.private_key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(p.key_path(), None);
+    }
+
+    #[test]
+    fn key_path_comes_from_credential_label() {
+        let p = parse(r#"{"name":"n","authMethod":"sshKey","credentialLabel":"~/.ssh/id_ed25519"}"#);
+        assert_eq!(p.key_path(), Some("~/.ssh/id_ed25519"));
+        let p = parse(r#"{"name":"n","authMethod":"sshKey","credentialLabel":""}"#);
+        assert_eq!(p.key_path(), None);
+        let p = parse(r#"{"name":"n","authMethod":"password","credentialLabel":"Saved password"}"#);
+        assert_eq!(p.key_path(), None);
+        assert!(p.has_saved_password());
+    }
+
+    #[test]
+    fn tags_null_or_missing_is_empty() {
+        assert_eq!(parse(r#"{"name":"n","tags":null}"#).tags, Vec::<String>::new());
+        assert_eq!(parse(r#"{"name":"n"}"#).tags, Vec::<String>::new());
+        assert_eq!(parse(r#"{"name":"n","tags":["a"]}"#).tags, vec!["a"]);
     }
 
     #[test]
@@ -114,6 +157,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].port, Some(22));
+        assert_eq!(p[0].key_path(), Some("x"));
         assert_eq!(p[0].terminal_font_size, Some(13.5));
         assert_eq!(p[1].jump_profile_id.as_deref(), Some("a"));
     }

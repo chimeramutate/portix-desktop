@@ -75,7 +75,7 @@ fn hop(p: &Profile, secrets: &Secrets, jump: Option<Box<SshProfile>>) -> Result<
         None => 22,
         Some(n) => u16::try_from(n).ok().filter(|&n| n != 0).ok_or("invalid port")?,
     };
-    let (password, private_key_path, key_passphrase) = match (p.auth_method, p.private_key_path.as_deref()) {
+    let (password, private_key_path, key_passphrase) = match (p.auth_method, p.key_path()) {
         (AuthMethod::Password, _) => (secrets.passwords.get(&p.id).cloned(), None, None),
         // ssh-agent: portix-ssh falls back to it when both are None.
         (AuthMethod::SshKey, None | Some("")) => (None, None, None),
@@ -137,7 +137,7 @@ pub fn passphrase_owner<'a>(err: &PortixError, chain: &[&'a Profile], home: &Pat
         return None;
     };
     chain.iter().find_map(|p| {
-        let path = p.private_key_path.as_deref()?;
+        let path = p.key_path()?;
         let path = match path.strip_prefix("~/") {
             Some(rest) => home.join(rest),
             None => path.into(),
@@ -260,7 +260,7 @@ mod tests {
     fn p(id: &str, jump: Option<&str>) -> Profile {
         serde_json::from_value(serde_json::json!({
             "id": id, "name": id, "host": format!("{id}.example"), "username": "u",
-            "port": 22, "jumpProfileId": jump
+            "port": 22, "jumpProfileId": jump, "authMethod": "password"
         }))
         .unwrap()
     }
@@ -327,7 +327,7 @@ mod tests {
     fn build_ssh_key_uses_path_and_passphrase() {
         let k: Profile = serde_json::from_value(serde_json::json!({
             "id": "k", "name": "k", "host": "h", "username": "u",
-            "authMethod": "sshKey", "privateKeyPath": "~/.ssh/id"
+            "authMethod": "sshKey", "credentialLabel": "~/.ssh/id"
         }))
         .unwrap();
         let mut s = Secrets::default();
@@ -430,9 +430,11 @@ mod tests {
     #[test]
     fn passphrase_owner_finds_jump_hop() {
         let mut j = p("j", None);
-        j.private_key_path = Some("~/.ssh/jump".into());
+        j.auth_method = AuthMethod::SshKey;
+        j.credential_label = "~/.ssh/jump".into();
         let mut t = p("t", Some("j"));
-        t.private_key_path = Some("/keys/t".into());
+        t.auth_method = AuthMethod::SshKey;
+        t.credential_label = "/keys/t".into();
         let chain = [&j, &t];
         let home = Path::new("/home/u");
         let err = |path: &str| PortixError::KeyPassphraseRequired(path.into());
