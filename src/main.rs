@@ -7,6 +7,7 @@ mod keychain;
 mod profile_form;
 mod profile_panel;
 mod profiles;
+mod sftp_view;
 mod ssh_flow;
 mod status_footer;
 mod store;
@@ -34,7 +35,7 @@ actions!(
     [
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
         PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
-        FindNext, FindPrev, FindClose
+        FindNext, FindPrev, FindClose, PathGo
     ]
 );
 
@@ -42,9 +43,8 @@ const TITLE: &str = "SSH profiles";
 
 /// Views that exist in the Flutter app but not in this build yet: shown on the
 /// rail so the layout matches, disabled so they never open an empty screen.
-const NOT_PORTED: [(Icon, &str); 4] = [
+const NOT_PORTED: [(Icon, &str); 3] = [
     (Icon::Computer, "RDP (not in this build yet)"),
-    (Icon::Cable, "SFTP (not in this build yet)"),
     (Icon::Cube, "Kubernetes (not in this build yet)"),
     (Icon::ManageSearch, "Kibana (not in this build yet)"),
 ];
@@ -69,12 +69,18 @@ struct TermSession {
     profile_id: String,
 }
 
-/// One SFTP connection's tab. Panes are added with the Files view.
+/// One SFTP connection's tab.
 pub struct FilesTab {
     pub id: u64,
     pub name: String,
     pub profile_id: String,
     pub sftp_id: String,
+    pub local: sftp_view::Pane,
+    pub remote: sftp_view::Pane,
+    /// The pane clicked last; file actions work on its selection.
+    pub focused_remote: bool,
+    /// The remote session is gone: the remote pane offers Reconnect.
+    pub lost: bool,
 }
 
 fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
@@ -394,11 +400,20 @@ impl Workspace {
                                     .child(name),
                             )
                             .when(selected, |row| {
-                                let id = id.clone();
+                                let (id, sftp_id) = (id.clone(), id.clone());
                                 row.child(button(p, ("edit", ix), "Edit", false).on_click(cx.listener(
                                     move |this, _: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         this.request_panel(Some(id.clone()), window, cx);
+                                    },
+                                )))
+                                .child(button(p, ("sftp", ix), "Open SFTP", false).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
+                                            let kind = ssh_flow::ConnectKind::Sftp { reconnect: None };
+                                            this.connect_profile_as(profile, kind, window, cx);
+                                        }
                                     },
                                 )))
                             }),
@@ -434,8 +449,9 @@ impl Render for Workspace {
         let p = ui::palette(window);
         let width = f32::from(window.viewport_size().width);
         let terminals = self.view == View::Terminals;
+        let profiles_view = self.view == View::Profiles;
         let show_panel = !self.panel_collapsed && width >= ui::SIDE_PANEL_MIN_WINDOW_WIDTH;
-        let form = self.panel.is_some() && !terminals;
+        let form = self.panel.is_some() && profiles_view;
         let content_width = width - ui::RAIL_WIDTH - if show_panel { ui::SIDE_PANEL_WIDTH } else { 0. }
             - if form { PANEL_WIDTH } else { 0. }
             - 32.;
@@ -464,7 +480,7 @@ impl Render for Workspace {
                 ui::top_bar(p, TITLE)
                     .relative()
                     .window_control_area(WindowControlArea::Drag)
-                    .when(!terminals && self.load_error.is_none(), |bar| {
+                    .when(profiles_view && self.load_error.is_none(), |bar| {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
                             div().absolute().right_2().top_0().h_full().flex().items_center().child(
@@ -487,7 +503,7 @@ impl Render for Workspace {
                     .child(
                         ui::rail(p)
                             .child(
-                                ui::rail_item(p, "rail-profiles", Icon::List, TITLE, !terminals, true)
+                                ui::rail_item(p, "rail-profiles", Icon::List, TITLE, profiles_view, true)
                                     // Reselecting the active view toggles its side panel.
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.view == View::Profiles {
@@ -524,11 +540,20 @@ impl Render for Workspace {
                                     cx.notify();
                                 })),
                             )
+                            .child(
+                                ui::rail_item(p, "rail-files", Icon::Cable, "Files", self.view == View::Files, !self.files.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.files.is_empty() {
+                                            this.view = View::Files;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
                             .children(NOT_PORTED.iter().enumerate().map(|(ix, (icon, label))| {
                                 ui::rail_item(p, ("rail", ix), *icon, *label, false, false)
                             })),
                     )
-                    .when(show_panel && !terminals, |row| row.child(self.side_panel(p, cx)))
+                    .when(show_panel && profiles_view, |row| row.child(self.side_panel(p, cx)))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
                     // The banner sits above either view: a Keychain error comes
                     // after a connect, when Terminals is showing.
@@ -542,6 +567,9 @@ impl Render for Workspace {
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(s) if terminals => {
                                     find_bar::terminal(s, p, &self.footer, cx)
+                                }
+                                _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
+                                    self.files_view(&self.files[self.active_files], p, cx)
                                 }
                                 _ => self.grid(p, window, cx).into_any_element(),
                             })),
@@ -588,6 +616,7 @@ fn main() {
             KeyBinding::new("enter", FindNext, Some("FindBar")),
             KeyBinding::new("shift-enter", FindPrev, Some("FindBar")),
             KeyBinding::new("escape", FindClose, Some("FindBar")),
+            KeyBinding::new("enter", PathGo, Some("PathBar")),
             KeyBinding::new("secondary-q", Quit, None),
             KeyBinding::new("secondary-h", Hide, None),
             KeyBinding::new("alt-secondary-h", HideOthers, None),

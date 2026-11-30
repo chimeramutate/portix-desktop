@@ -18,13 +18,12 @@ use crate::connect::{self, Finish, Outcome, PassphraseStep, PasswordSource, Secr
 use crate::dialogs::{self, Dialog, DialogEvent};
 use crate::profiles::{AuthMethod, Profile};
 use crate::text_input::TextInput;
-use crate::{FilesTab, TermSession, View, Workspace, font_size, keychain};
+use crate::{TermSession, View, Workspace, font_size, keychain};
 
 /// What a connect opens once it succeeds.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ConnectKind {
     Terminal,
-    #[allow(dead_code)] // constructed once the Open SFTP button lands
     /// `reconnect` is the `FilesTab.id` whose session this one replaces.
     Sftp { reconnect: Option<u64> },
 }
@@ -430,25 +429,6 @@ impl Workspace {
         });
         self.active_session = self.sessions.len() - 1;
         self.view = View::Terminals;
-        cx.notify();
-    }
-
-    /// Adds a Files tab for a new SFTP session, or swaps the session of the tab being reconnected.
-    #[allow(dead_code)] // no UI opens SFTP until the Open SFTP button lands
-    fn open_files(&mut self, target: &Profile, sftp_id: String, kind: ConnectKind, _window: &mut Window, cx: &mut Context<Self>) {
-        if let ConnectKind::Sftp { reconnect: Some(tab_id) } = kind {
-            match self.files.iter_mut().find(|t| t.id == tab_id) {
-                Some(tab) => disconnect_sftp(std::mem::replace(&mut tab.sftp_id, sftp_id)),
-                None => disconnect_sftp(sftp_id),
-            }
-            cx.notify();
-            return;
-        }
-        let id = self.next_files_id;
-        self.next_files_id += 1;
-        self.files.push(FilesTab { id, name: target.name.clone(), profile_id: target.id.clone(), sftp_id });
-        self.active_files = self.files.len() - 1;
-        self.view = View::Files;
         cx.notify();
     }
 

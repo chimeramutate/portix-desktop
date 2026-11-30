@@ -50,6 +50,9 @@ pub struct Profile {
     pub forward_agent: bool,
     #[serde(default)]
     pub terminal_font_size: Option<f32>,
+    /// Where the remote Files pane starts; empty means the login folder.
+    #[serde(default, rename = "defaultPath")]
+    pub default_path: String,
 }
 
 pub const SAVED_PASSWORD: &str = "Saved password";
