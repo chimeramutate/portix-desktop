@@ -243,12 +243,15 @@ impl Workspace {
                             .tooltip(ui::tooltip("Duplicate".into()))
                             .child("\u{29c9}")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let found = profile_for(&this.sessions[ix].profile_id, &this.profiles).cloned();
-                                match found {
+                                // A tab to the left may have closed since this rendered.
+                                let Some(s) = this.sessions.get(ix) else { return };
+                                match profile_for(&s.profile_id, &this.profiles).cloned() {
                                     Some(profile) => this.connect_profile(profile, window, cx),
                                     None => {
-                                        this.open_error =
-                                            Some(("Cannot duplicate".into(), "The profile no longer exists.".into()));
+                                        this.open_error = Some((
+                                            "Cannot duplicate".into(),
+                                            "The profile no longer exists.".into(),
+                                        ));
                                         cx.notify();
                                     }
                                 }

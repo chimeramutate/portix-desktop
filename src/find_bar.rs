@@ -1,12 +1,14 @@
 //! Find bar and zoom for the active terminal session.
 
-use portix_terminal::portix::view::FindStatus;
+use portix_terminal::portix::view::{FindStatus, TerminalView};
 use portix_ui::{Palette, gpui};
 use gpui::{Context, Entity, Focusable, Subscription, div, prelude::*, px, rgb};
 
 use crate::form_widgets::button;
 use crate::text_input::TextInput;
-use crate::{Find, FindClose, FindNext, FindPrev, TermSession, Workspace, ZoomIn, ZoomOut, ZoomReset};
+use crate::{
+    Find, FindClose, FindNext, FindPrev, TermSession, Workspace, ZoomIn, ZoomOut, ZoomReset,
+};
 
 pub struct FindBar {
     pub input: Entity<TextInput>,
@@ -14,6 +16,8 @@ pub struct FindBar {
     /// Last query sent to the terminal, so focus-only notifies do not re-search.
     last: String,
     _observe: Subscription,
+    /// Output and resizes refresh the view's matches; mirrors its status here.
+    _observe_view: Subscription,
 }
 
 pub fn status_label(s: FindStatus) -> String {
@@ -36,12 +40,19 @@ impl Workspace {
     }
 
     fn open_find(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let ix = self.active_session;
-        let Some(s) = self.sessions.get_mut(ix) else { return };
+        let Some(s) = self.sessions.get_mut(self.active_session) else { return };
         if s.find.is_none() {
             let input = cx.new(|cx| TextInput::new(false, cx));
-            let observe = cx.observe(&input, move |this, input, cx| this.query_changed(ix, &input, cx));
-            s.find = Some(FindBar { input, status: FindStatus::default(), last: String::new(), _observe: observe });
+            // Sessions are looked up by entity: closing a tab shifts indices.
+            let observe = cx.observe(&input, |this, input, cx| this.query_changed(&input, cx));
+            let observe_view = cx.observe(&s.view, |this, view, cx| this.sync_status(&view, cx));
+            s.find = Some(FindBar {
+                input,
+                status: FindStatus::default(),
+                last: String::new(),
+                _observe: observe,
+                _observe_view: observe_view,
+            });
         }
         if let Some(f) = &s.find {
             window.focus(&f.input.focus_handle(cx));
@@ -49,9 +60,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn query_changed(&mut self, ix: usize, input: &Entity<TextInput>, cx: &mut Context<Self>) {
-        let Some(s) = self.sessions.get_mut(ix) else { return };
-        let Some(bar) = s.find.as_mut().filter(|f| &f.input == input) else { return };
+    fn query_changed(&mut self, input: &Entity<TextInput>, cx: &mut Context<Self>) {
+        let found = self.sessions.iter_mut().find(|s| s.find.as_ref().is_some_and(|f| &f.input == input));
+        let Some(s) = found else { return };
+        let Some(bar) = s.find.as_mut() else { return };
         let text = input.read(cx).text();
         if text == bar.last {
             return;
@@ -66,10 +78,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Re-renders the label only when the view's refreshed status differs.
+    fn sync_status(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.iter_mut().find(|s| &s.view == view) else { return };
+        let Some(bar) = s.find.as_mut() else { return };
+        let status = view.read(cx).find_status();
+        if status != bar.status {
+            bar.status = status;
+            cx.notify();
+        }
+    }
+
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(s) = self.sessions.get_mut(self.active_session) else { return };
         let Some(bar) = s.find.as_mut() else { return };
-        bar.status = s.view.update(cx, |v, cx| if forward { v.find_next(cx) } else { v.find_prev(cx) });
+        bar.status =
+            s.view.update(cx, |v, cx| if forward { v.find_next(cx) } else { v.find_prev(cx) });
         cx.notify();
     }
 
@@ -121,7 +145,8 @@ fn bar(f: &FindBar, p: &Palette, cx: &mut Context<Workspace>) -> impl IntoElemen
         .border_b_1()
         .border_color(rgb(p.border))
         .child(
-            // The placeholder is drawn over the empty input and has no hitbox, so clicks reach the input.
+            // The placeholder is drawn over the empty input and has no hitbox,
+            // so clicks reach the input.
             div().relative().w(px(260.)).child(f.input.clone()).when(empty, |d| {
                 d.child(
                     div()
@@ -137,9 +162,18 @@ fn bar(f: &FindBar, p: &Palette, cx: &mut Context<Workspace>) -> impl IntoElemen
             }),
         )
         .child(div().text_sm().text_color(rgb(p.muted)).child(status_label(f.status)))
-        .child(button(p, "find-prev", "Up", false).on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))))
-        .child(button(p, "find-next", "Down", false).on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))))
-        .child(button(p, "find-close", "Close", false).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
+        .child(
+            button(p, "find-prev", "Up", false)
+                .on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))),
+        )
+        .child(
+            button(p, "find-next", "Down", false)
+                .on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))),
+        )
+        .child(
+            button(p, "find-close", "Close", false)
+                .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+        )
 }
 
 #[cfg(test)]

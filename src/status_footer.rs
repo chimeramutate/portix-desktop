@@ -163,7 +163,13 @@ fn meter(p: &Palette, label: &'static str, used: u64, total: u64) -> impl IntoEl
                     .h(px(4.))
                     .rounded_sm()
                     .bg(rgb(p.border))
-                    .child(div().h_full().w(px(48. * ratio as f32)).rounded_sm().bg(rgb(if level == p.text { p.muted } else { level }))),
+                    .child(
+                        div()
+                            .h_full()
+                            .w(px(48. * ratio as f32))
+                            .rounded_sm()
+                            .bg(rgb(if level == p.text { p.muted } else { level })),
+                    ),
             )
             .child(div().text_color(rgb(level)).child(format!("{}%", (ratio * 100.).round())))
         })
@@ -210,7 +216,8 @@ mod tests {
     fn timeout_maps_to_unavailable() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let hung = rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(1), std::future::pending::<Result<RemoteSystemSnapshot, ()>>()).await
+            let never = std::future::pending::<Result<RemoteSystemSnapshot, ()>>();
+            tokio::time::timeout(Duration::from_millis(1), never).await
         });
         assert!(matches!(footer_from(Ok(hung)), Footer::Unavailable));
     }
