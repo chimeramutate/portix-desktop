@@ -1,12 +1,14 @@
 //! The Files view: a tab per SFTP session, each with a local and a remote pane.
 
-use std::path::Path;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use portix_ssh::api::sftp;
 use portix_ssh::domain::errors::PortixError;
 use portix_ui::{self as ui, Icon, Palette, gpui};
-use gpui::{ClickEvent, Context, Entity, MouseButton, MouseDownEvent, Window, div, prelude::*, px, rgb};
+use gpui::{
+    ClickEvent, Context, Entity, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*, px, relative, rgb,
+};
 
 use crate::connect::runtime;
 use crate::files::{self, Entry};
@@ -14,7 +16,8 @@ use crate::form_widgets::button;
 use crate::profiles::Profile;
 use crate::ssh_flow::{ConnectKind, disconnect_sftp, sftp_error};
 use crate::text_input::TextInput;
-use crate::{FilesTab, PathGo, View, Workspace, profile_for};
+use crate::transfers::{self, Direction, JobSpec, JobState, Progress};
+use crate::{DialogCancel, DialogConfirm, FilesTab, PathGo, View, Workspace, dialogs, profile_for};
 
 pub struct Pane {
     pub dir: String,
@@ -33,6 +36,47 @@ impl Pane {
         let path_input = cx.new(|cx| TextInput::new(false, cx));
         Pane { dir: String::new(), entries: Vec::new(), selected: Vec::new(), loading: false, error: None, path_input, seq: 0 }
     }
+}
+
+/// Rows being dragged to the other pane.
+#[derive(Clone)]
+pub struct DraggedEntries {
+    pub tab: u64,
+    pub remote: bool,
+    pub paths: Vec<String>,
+}
+
+struct DragPreview(String);
+
+impl Render for DragPreview {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = ui::palette(window);
+        div().px_2().py_1().rounded(px(6.)).bg(rgb(p.selected)).text_sm().text_color(rgb(p.text)).child(self.0.clone())
+    }
+}
+
+/// Modal dialogs of the Files view.
+pub enum FileDialog {
+    /// Asks about `pending[0]`; the rest wait their turn. Never empty.
+    Replace { tab: u64, direction: Direction, target_dir: String, pending: Vec<Entry> },
+}
+
+pub fn replace_title(remote_target: bool, folder: bool) -> &'static str {
+    match (remote_target, folder) {
+        (true, false) => "Replace remote file?",
+        (true, true) => "Replace remote folder?",
+        (false, false) => "Replace local file?",
+        (false, true) => "Replace local folder?",
+    }
+}
+
+/// Bar fill and label: `file N of M` once a folder knows its total, else the byte percent.
+fn job_progress(bytes: (u64, u64), files: (usize, usize)) -> (f32, String) {
+    if files.1 > 0 {
+        return (files.0 as f32 / files.1 as f32, format!("file {} of {}", files.0, files.1));
+    }
+    let pct = if bytes.1 == 0 { 0 } else { (bytes.0.min(bytes.1) * 100 / bytes.1) as u32 };
+    (pct as f32 / 100., format!("{pct}%"))
 }
 
 /// A plain click selects only `entry`; an additive (cmd) click toggles it. `..` is never selected.
@@ -79,6 +123,7 @@ impl Workspace {
             let dir = if tab.remote.dir.is_empty() { start } else { tab.remote.dir.clone() };
             self.queue.fail_session(&old, "Connection lost");
             disconnect_sftp(old);
+            self.pump_queue(window, cx);
             return self.load_pane(tab_id, true, dir, window, cx);
         }
         let id = self.next_files_id;
@@ -183,6 +228,7 @@ impl Workspace {
         let tab = self.files.remove(ix);
         self.queue.cancel_tab(tab.id);
         disconnect_sftp(tab.sftp_id);
+        self.pump_queue(window, cx);
         if self.files.is_empty() {
             return self.show_profiles(window, cx);
         }
@@ -202,6 +248,212 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    /// Queues `sources` into the target pane's folder; names already there ask first.
+    pub(crate) fn request_transfer(&mut self, tab: u64, direction: Direction, sources: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.files.iter().find(|t| t.id == tab) else { return };
+        let target = if direction == Direction::Upload { &t.remote } else { &t.local };
+        // Nothing listed yet: no folder to send to.
+        if target.dir.is_empty() {
+            return;
+        }
+        let target_dir = target.dir.clone();
+        let sources: Vec<Entry> = sources.into_iter().filter(|e| e.name != "..").collect();
+        let names: Vec<String> = sources.iter().map(|e| e.name.clone()).collect();
+        let clash = transfers::conflicts(&names, &target.entries);
+        let (pending, free): (Vec<Entry>, Vec<Entry>) = sources.into_iter().partition(|e| clash.contains(&e.name));
+        for e in free {
+            self.queue.push(tab, t.sftp_id.clone(), direction, e.path, target_dir.clone());
+        }
+        // ponytail: the dialog is modal, so only a Finder drop finishing its stat under it lands here; its clashes are skipped.
+        if !pending.is_empty() && self.file_dialog.is_none() {
+            self.file_dialog = Some(FileDialog::Replace { tab, direction, target_dir, pending });
+            window.focus(&self.dialog_focus);
+        }
+        self.pump_queue(window, cx);
+        cx.notify();
+    }
+
+    /// Sends `paths` of one pane to the other pane's folder.
+    fn send(&mut self, tab: u64, from_remote: bool, paths: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(src) = self.pane_mut(tab, from_remote) else { return };
+        let sources = src.entries.iter().filter(|e| paths.contains(&e.path)).cloned().collect();
+        let direction = if from_remote { Direction::Download } else { Direction::Upload };
+        self.request_transfer(tab, direction, sources, window, cx);
+    }
+
+    fn send_selection(&mut self, tab: u64, from_remote: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.pane_mut(tab, from_remote).map(|p| p.selected.clone()).unwrap_or_default();
+        self.send(tab, from_remote, &paths, window, cx);
+    }
+
+    /// Finder drops: stat off the gpui thread, then upload.
+    fn upload_paths(&mut self, tab: u64, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let task = runtime().spawn_blocking(move || paths.iter().filter_map(|p| files::local_entry(p).ok()).collect::<Vec<_>>());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(entries) = task.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| this.request_transfer(tab, Direction::Upload, entries, window, cx));
+        })
+        .detach();
+    }
+
+    fn answer_replace(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FileDialog::Replace { tab, direction, target_dir, pending }) = &mut self.file_dialog else { return };
+        let (tab, direction, target_dir, entry) = (*tab, *direction, target_dir.clone(), pending.remove(0));
+        if pending.is_empty() {
+            self.file_dialog = None;
+        }
+        if replace && let Some(t) = self.files.iter().find(|t| t.id == tab) {
+            self.queue.push(tab, t.sftp_id.clone(), direction, entry.path, target_dir);
+        }
+        self.pump_queue(window, cx);
+        cx.notify();
+    }
+
+    /// Starts the next job if none is running; when all have ended, clears the list after `CLEAR_AFTER`.
+    fn pump_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.queue.start_next() else { return self.schedule_clear(window, cx) };
+        let id = job.id;
+        let spec = JobSpec {
+            direction: job.direction,
+            sftp_id: job.sftp_id.clone(),
+            source: job.source.clone(),
+            target_dir: job.target_dir.clone(),
+            cancel: job.cancel.clone(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = runtime().spawn(transfers::run(spec, move |p| {
+            let _ = tx.send(p);
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            // Ends when `run` returns and drops the sender.
+            while let Some(p) = rx.recv().await {
+                if this.update(cx, |this, cx| this.progress(id, p, cx)).is_err() {
+                    return;
+                }
+            }
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| this.transfer_done(id, result, window, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn progress(&mut self, id: u64, p: Progress, cx: &mut Context<Self>) {
+        let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) else { return };
+        let before = job_progress(j.bytes, j.files).1;
+        match p {
+            Progress::Bytes(done, total) => j.bytes = (done, total),
+            Progress::File(n, m) => j.files = (n, m),
+        }
+        if job_progress(j.bytes, j.files).1 != before {
+            cx.notify();
+        }
+    }
+
+    fn transfer_done(&mut self, id: u64, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue.finish(id, result, Instant::now());
+        if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
+            let (tab, remote, dir) = (j.tab, j.direction == Direction::Upload, j.target_dir.clone());
+            if self.pane_mut(tab, remote).is_some_and(|p| p.dir == dir) {
+                self.load_pane(tab, remote, dir, window, cx);
+            }
+        }
+        self.pump_queue(window, cx);
+        cx.notify();
+    }
+
+    fn schedule_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Also starts the idle clock when the last job ended by Cancel instead of `finish`.
+        if self.queue.jobs.is_empty() || self.queue.clear_if_idle(Instant::now()) || self.queue.idle_since.is_none() {
+            return cx.notify();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(transfers::CLEAR_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.queue.clear_if_idle(Instant::now()) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_file_dialog(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        // Both overlays track `dialog_focus`; the connect dialog goes first.
+        if self.asking.is_some() {
+            return None;
+        }
+        let FileDialog::Replace { direction, pending, .. } = self.file_dialog.as_ref()?;
+        let e = pending.first()?;
+        let title = replace_title(*direction == Direction::Upload, e.is_dir);
+        let body = div().text_sm().text_color(rgb(p.muted)).child(e.name.clone()).into_any_element();
+        let buttons = [("Cancel", false), ("Replace", true)].into_iter().enumerate().map(|(ix, (label, replace))| {
+            button(p, ("file-dialog", ix), label, replace)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.answer_replace(replace, window, cx)))
+                // Enter on a focused button runs that button, not Replace.
+                .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| this.answer_replace(replace, window, cx)))
+        });
+        Some(
+            div()
+                .key_context("FileDialog")
+                .track_focus(&self.dialog_focus)
+                .on_action(cx.listener(|this, _: &DialogCancel, window, cx| this.answer_replace(false, window, cx)))
+                .on_action(cx.listener(|this, _: &DialogConfirm, window, cx| this.answer_replace(true, window, cx)))
+                .absolute()
+                .inset_0()
+                .child(dialogs::overlay(p, title, [body], buttons.collect::<Vec<_>>())),
+        )
+    }
+
+    fn queue_panel(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.queue.jobs.iter().map(|j| {
+            let (fill, label) = job_progress(j.bytes, j.files);
+            let (fill, status, color) = match &j.state {
+                JobState::Queued | JobState::Running => (fill, label, p.muted),
+                JobState::Done => (1., "Done".into(), p.muted),
+                JobState::Failed(e) => (fill, e.clone(), p.danger),
+                JobState::Cancelled => (fill, "Cancelled".into(), p.muted),
+            };
+            let active = matches!(j.state, JobState::Queued | JobState::Running);
+            let jid = j.id;
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_sm()
+                .child(div().w(px(180.)).flex_none().truncate().child(j.name.clone()))
+                .child(div().w(px(120.)).flex_none().text_color(rgb(p.muted)).child(j.direction.label()))
+                .child(
+                    div()
+                        .w(px(160.))
+                        .flex_none()
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(p.surface_dark))
+                        .child(div().h_full().rounded(px(3.)).bg(rgb(p.accent)).w(relative(fill))),
+                )
+                .child(div().flex_1().min_w_0().truncate().text_color(rgb(color)).child(status))
+                .when(active, |d| {
+                    d.child(button(p, ("cancel-job", jid as usize), "Cancel", false).py(px(2.)).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.queue.cancel(jid);
+                            this.pump_queue(window, cx);
+                        },
+                    )))
+                })
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Transfer Queue"))
+            .child(div().id("transfer-queue").max_h(px(140.)).overflow_y_scroll().flex().flex_col().gap_1().children(rows))
     }
 
     fn pane_mut(&mut self, tab: u64, remote: bool) -> Option<&mut Pane> {
@@ -225,6 +477,8 @@ impl Workspace {
                     .child(div().w(px(1.)).bg(rgb(p.border)))
                     .child(pane_view(tab, true, p, now, cx)),
             )
+            .child(actions_row(tab.id, p, cx))
+            .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))
             .into_any_element()
     }
 
@@ -270,6 +524,18 @@ impl Workspace {
             }),
         )
     }
+}
+
+fn actions_row(id: u64, p: &'static Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .gap_2()
+        .p_2()
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .child(button(p, ("upload", id as usize), "Upload", false).on_click(cx.listener(move |this, _, window, cx| this.send_selection(id, false, window, cx))))
+        .child(button(p, ("download", id as usize), "Download", false).on_click(cx.listener(move |this, _, window, cx| this.send_selection(id, true, window, cx))))
 }
 
 fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -379,6 +645,10 @@ fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &m
                 };
                 let name = div().flex().items_center().gap_2().child(icon).child(div().truncate().child(e.name.clone()));
                 let entry = e.clone();
+                // A selected row drags the whole selection.
+                let paths = if selected { pane.selected.clone() } else { vec![e.path.clone()] };
+                let preview = if paths.len() == 1 { e.name.clone() } else { format!("{} items", paths.len()) };
+                let dragged = DraggedEntries { tab: id, remote, paths };
                 cols(
                     name.into_any_element(),
                     files::size_label(e),
@@ -390,6 +660,9 @@ fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &m
                 .cursor_pointer()
                 .when(selected, |d| d.bg(rgb(p.selected)))
                 .when(!selected, |d| d.hover(|h| h.bg(rgb(p.selected_soft))))
+                .when(e.name != "..", |d| {
+                    d.on_drag(dragged, move |_, _, _, cx| cx.new(|_| DragPreview(preview.clone())))
+                })
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() == 2 && entry.is_dir {
                         return this.load_pane(id, remote, entry.path.clone(), window, cx);
@@ -419,6 +692,17 @@ fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &m
                 }
             }),
         )
+        .drag_over::<DraggedEntries>(move |s, d, _, _| if d.remote != remote { s.bg(rgb(p.selected_soft)) } else { s })
+        .on_drop(cx.listener(move |this, d: &DraggedEntries, window, cx| {
+            if d.tab == id && d.remote != remote {
+                this.send(id, d.remote, &d.paths, window, cx);
+            }
+        }))
+        .when(remote, |d| {
+            d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(p.selected_soft))).on_drop(cx.listener(
+                move |this, ext: &ExternalPaths, window, cx| this.upload_paths(id, ext.paths().to_vec(), window, cx),
+            ))
+        })
         .child(header)
         .child(column_heads)
         .child(body)
@@ -461,6 +745,22 @@ mod tests {
         assert_eq!(expand_home("~/a/b", h), Path::new("/home/u/a/b"));
         assert_eq!(expand_home("~x", h), Path::new("~x"));
         assert_eq!(expand_home("/tmp/~", h), Path::new("/tmp/~"));
+    }
+
+    #[test]
+    fn replace_titles() {
+        assert_eq!(replace_title(true, false), "Replace remote file?");
+        assert_eq!(replace_title(true, true), "Replace remote folder?");
+        assert_eq!(replace_title(false, false), "Replace local file?");
+        assert_eq!(replace_title(false, true), "Replace local folder?");
+    }
+
+    #[test]
+    fn job_progress_labels() {
+        assert_eq!(job_progress((0, 0), (0, 0)), (0., "0%".into()));
+        assert_eq!(job_progress((42, 100), (0, 0)), (0.42, "42%".into()));
+        assert_eq!(job_progress((1, 3), (0, 0)).1, "33%");
+        assert_eq!(job_progress((50, 100), (1, 4)), (0.25, "file 1 of 4".into()));
     }
 
     #[test]

@@ -111,23 +111,29 @@ pub fn parent_remote(path: &str) -> String {
 pub fn list_local(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for ent in std::fs::read_dir(dir)? {
-        let ent = ent?;
-        let Ok(md) = std::fs::symlink_metadata(ent.path()) else { continue };
-        let modified = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs() as i64);
-        out.push(Entry {
-            name: ent.file_name().to_string_lossy().into_owned(),
-            path: ent.path().to_string_lossy().into_owned(),
-            is_dir: md.is_dir(),
-            size: md.len(),
-            modified,
-            mode: None,
-        });
+        if let Ok(e) = local_entry(&ent?.path()) {
+            out.push(e);
+        }
     }
     Ok(out)
+}
+
+/// One local file or folder; symlinks are not followed.
+pub fn local_entry(path: &Path) -> io::Result<Entry> {
+    let md = std::fs::symlink_metadata(path)?;
+    let modified = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+    Ok(Entry {
+        name: path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
+        path: path.to_string_lossy().into_owned(),
+        is_dir: md.is_dir(),
+        size: md.len(),
+        modified,
+        mode: None,
+    })
 }
 
 fn exists(p: &Path) -> bool {

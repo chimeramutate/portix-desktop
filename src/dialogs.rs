@@ -169,6 +169,16 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
             .on_action(cx.listener(move |_, _: &crate::DialogConfirm, _, cx| cx.emit(DialogEvent::Action(enter))))
     });
 
+    overlay(p, title, body, buttons)
+}
+
+/// The modal frame: a dimmed full-window overlay with a centred card.
+pub fn overlay(
+    p: &Palette,
+    title: impl Into<SharedString>,
+    body: impl IntoIterator<Item = gpui::AnyElement>,
+    buttons: impl IntoIterator<Item = impl IntoElement>,
+) -> impl IntoElement {
     div()
         .id("dialog-overlay")
         .absolute()
@@ -191,7 +201,7 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
                 .bg(rgb(p.surface))
                 .text_color(rgb(p.text))
                 .shadow_lg()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title.into()))
                 .children(body)
                 .child(div().flex().justify_end().gap_2().children(buttons)),
         )

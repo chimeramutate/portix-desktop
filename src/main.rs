@@ -107,6 +107,8 @@ struct Workspace {
     active_files: usize,
     next_files_id: u64,
     queue: transfers::Queue,
+    /// The open Files view dialog, if any.
+    file_dialog: Option<sftp_view::FileDialog>,
     /// (title, detail) of the last failed open.
     open_error: Option<(String, String)>,
     attempts: Attempts,
@@ -151,6 +153,7 @@ impl Workspace {
             active_files: 0,
             next_files_id: 0,
             queue: transfers::Queue::default(),
+            file_dialog: None,
             open_error: None,
             attempts: Attempts::default(),
             asking: None,
@@ -576,6 +579,7 @@ impl Render for Workspace {
                     )
                     .when(form, |row| row.children(self.render_panel(p, cx))),
             )
+            .children(self.render_file_dialog(p, cx))
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
                 let (cancel, primary) = ssh_flow::dialog_keys(asking);
@@ -624,6 +628,8 @@ fn main() {
             KeyBinding::new("ctrl-secondary-f", ToggleFullScreen, None),
             KeyBinding::new("enter", DialogConfirm, Some("Dialog")),
             KeyBinding::new("escape", DialogCancel, Some("Dialog")),
+            KeyBinding::new("enter", DialogConfirm, Some("FileDialog")),
+            KeyBinding::new("escape", DialogCancel, Some("FileDialog")),
             KeyBinding::new("secondary-n", NewProfile, Some("ProfileGrid")),
             KeyBinding::new("secondary-e", EditProfile, Some("ProfileGrid")),
             KeyBinding::new("escape", PanelCancel, Some("ProfilePanel")),
