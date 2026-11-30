@@ -11,6 +11,7 @@ mod ssh_flow;
 mod status_footer;
 mod store;
 mod text_input;
+mod transfers;
 
 use std::path::PathBuf;
 

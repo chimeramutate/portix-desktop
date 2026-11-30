@@ -18,3 +18,4 @@ portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "8bd87
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 security-framework = "3"
 libc = "0.2"
+anyhow = "1"
