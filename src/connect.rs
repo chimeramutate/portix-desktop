@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn no_secret_logging() {
-        for src in [include_str!("connect.rs"), include_str!("keychain.rs"), include_str!("ssh_flow.rs")] {
+        for src in [include_str!("connect.rs"), include_str!("keychain.rs"), include_str!("ssh_flow.rs"), include_str!("store.rs")] {
             for needle in [concat!("print", "ln!"), concat!("eprint", "ln!"), concat!("db", "g!"), concat!("lo", "g::")] {
                 // At a word start only, so a path like `Dialog::X` is no hit.
                 let hit = src

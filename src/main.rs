@@ -3,6 +3,9 @@ mod dialogs;
 mod keychain;
 mod profiles;
 mod ssh_flow;
+// used from Task 5
+#[allow(dead_code)]
+mod store;
 mod text_input;
 
 use std::path::PathBuf;
