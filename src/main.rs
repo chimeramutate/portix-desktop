@@ -388,7 +388,25 @@ impl Render for Workspace {
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
-            .child(ui::top_bar(p, TITLE).window_control_area(WindowControlArea::Drag))
+            .child(
+                ui::top_bar(p, TITLE)
+                    .relative()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(!terminals && self.load_error.is_none(), |bar| {
+                        // Occludes the drag area under it, so the click is not a window drag.
+                        bar.child(
+                            div().absolute().right_2().top_0().h_full().flex().items_center().child(
+                                button(p, "new-profile", "New profile", true)
+                                    .occlude()
+                                    .py(px(2.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.request_panel(None, window, cx)
+                                    })),
+                            ),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -449,15 +467,6 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
-                            .when(!terminals && self.load_error.is_none(), |col| {
-                                col.child(
-                                    div().flex().justify_end().px_4().pt_3().child(
-                                        button(p, "new-profile", "New profile", true).on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| this.request_panel(None, window, cx),
-                                        )),
-                                    ),
-                                )
-                            })
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(s) if terminals => {
                                     div().size_full().key_context("Terminal").child(s.view.clone()).into_any_element()

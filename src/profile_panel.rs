@@ -321,6 +321,8 @@ impl Workspace {
         let id = job.id.clone();
         panel.busy = true;
         panel.notice = None;
+        // A Discard or Delete bar must not run against a save in flight.
+        panel.confirm = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = runtime().spawn_blocking(move || save(job, password)).await.unwrap_or_else(|e| Err(e.to_string()));
@@ -359,6 +361,9 @@ impl Workspace {
     fn panel_delete_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.panel else { return };
         let Some(id) = panel.editing.clone() else { return };
+        if panel.busy {
+            return;
+        }
         panel.confirm = None;
         panel.busy = true;
         cx.notify();
@@ -707,7 +712,8 @@ impl Workspace {
                 .bg(rgb(p.surface_dark))
                 .child(div().flex_1().text_sm().child(text))
                 .child(button(p, "confirm-yes", yes, true).on_click(cx.listener(|this, _, w, cx| {
-                    match this.panel.as_mut().and_then(|p| p.confirm.take()) {
+                    let Some(panel) = this.panel.as_mut().filter(|p| !p.busy) else { return };
+                    match panel.confirm.take() {
                         Some(Confirm::Discard { then }) => this.open_panel(then, w, cx),
                         Some(Confirm::Delete) => this.panel_delete_confirmed(w, cx),
                         None => {}
