@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use portix_ssh::api::ssh;
+use portix_ssh::api::{sftp, ssh};
 use portix_ssh::application::session_manager::SessionIo;
 use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::session::SessionInfo;
@@ -18,11 +18,32 @@ use crate::connect::{self, Finish, Outcome, PassphraseStep, PasswordSource, Secr
 use crate::dialogs::{self, Dialog, DialogEvent};
 use crate::profiles::{AuthMethod, Profile};
 use crate::text_input::TextInput;
-use crate::{TermSession, View, Workspace, font_size, keychain};
+use crate::{FilesTab, TermSession, View, Workspace, font_size, keychain};
+
+/// What a connect opens once it succeeds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ConnectKind {
+    Terminal,
+    #[allow(dead_code)] // constructed once the Open SFTP button lands
+    /// `reconnect` is the `FilesTab.id` whose session this one replaces.
+    Sftp { reconnect: Option<u64> },
+}
+
+/// A connected session, before it has a tab.
+pub enum Opened {
+    Terminal(SessionInfo, SessionIo),
+    Sftp(String),
+}
+
+/// Keeps the engine's error variant so `connect::classify` still sees it.
+pub fn sftp_error(e: anyhow::Error) -> PortixError {
+    e.downcast::<PortixError>().unwrap_or_else(PortixError::Anyhow)
+}
 
 /// One connect, from Enter to an open tab or a give-up. No Debug: holds secrets.
 pub struct Attempt {
     target: Profile,
+    kind: ConnectKind,
     all: Vec<Profile>,
     /// The `Attempts` keys: every hop's host and port, outermost first.
     keys: Vec<(String, u16)>,
@@ -57,10 +78,14 @@ enum Cmd {
     Resize(u16, u16),
 }
 
-type ConnectResult = Result<Result<(SessionInfo, SessionIo), PortixError>, tokio::task::JoinError>;
+type ConnectResult = Result<Result<Opened, PortixError>, tokio::task::JoinError>;
 
 impl Workspace {
     pub(crate) fn connect_profile(&mut self, target: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_profile_as(target, ConnectKind::Terminal, window, cx)
+    }
+
+    pub(crate) fn connect_profile_as(&mut self, target: Profile, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         self.open_error = None;
         cx.notify();
         // Validates every hop before anything else, and gives every hop's (host, port).
@@ -96,6 +121,7 @@ impl Workspace {
         };
         let mut attempt = Attempt {
             target,
+            kind,
             all,
             keys,
             ids: hop_ids,
@@ -143,11 +169,15 @@ impl Workspace {
             Err(e) => return self.give_up(attempt, e),
         };
         let trust = attempt.trust.take();
+        let kind = attempt.kind;
         let task = runtime().spawn(async move {
             if let Some((host, port, fingerprint)) = trust {
                 ssh::trust_host_key(host, port, fingerprint)?;
             }
-            ssh::connect(profile, 80, 24).await
+            match kind {
+                ConnectKind::Terminal => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
+                ConnectKind::Sftp { .. } => sftp::sftp_connect(profile).await.map(Opened::Sftp).map_err(sftp_error),
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -159,9 +189,12 @@ impl Workspace {
     fn connected(&mut self, mut attempt: Attempt, result: ConnectResult, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let err = match result {
-            Ok(Ok((info, io))) => {
+            Ok(Ok(opened)) => {
                 if self.attempts.finish(&attempt.keys) == Finish::Drop {
-                    runtime().spawn(ssh::disconnect(info.id));
+                    match opened {
+                        Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
+                        Opened::Sftp(id) => drop(runtime().spawn(sftp::sftp_disconnect(id))),
+                    }
                     return;
                 }
                 // `pending` holds only secrets whose dialog had Save ticked.
@@ -189,7 +222,10 @@ impl Workspace {
                     })
                     .detach();
                 }
-                return self.open_terminal(&attempt.target, info, io, window, cx);
+                return match opened {
+                    Opened::Terminal(info, io) => self.open_terminal(&attempt.target, info, io, window, cx),
+                    Opened::Sftp(id) => self.open_files(&attempt.target, id, attempt.kind, window, cx),
+                };
             }
             Ok(Err(e)) => e,
             Err(e) => return self.give_up(attempt, e.to_string()),
@@ -397,12 +433,39 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Adds a Files tab for a new SFTP session, or swaps the session of the tab being reconnected.
+    #[allow(dead_code)] // no UI opens SFTP until the Open SFTP button lands
+    fn open_files(&mut self, target: &Profile, sftp_id: String, kind: ConnectKind, _window: &mut Window, cx: &mut Context<Self>) {
+        if let ConnectKind::Sftp { reconnect: Some(tab_id) } = kind {
+            match self.files.iter_mut().find(|t| t.id == tab_id) {
+                Some(tab) => disconnect_sftp(std::mem::replace(&mut tab.sftp_id, sftp_id)),
+                None => disconnect_sftp(sftp_id),
+            }
+            cx.notify();
+            return;
+        }
+        let id = self.next_files_id;
+        self.next_files_id += 1;
+        self.files.push(FilesTab { id, name: target.name.clone(), profile_id: target.id.clone(), sftp_id });
+        self.active_files = self.files.len() - 1;
+        self.view = View::Files;
+        cx.notify();
+    }
+
     /// Cmd-Q: later connects are dropped, open sessions get 2 s to disconnect.
     pub(crate) fn shutdown(&mut self) {
         self.attempts.shutdown();
         let ids: Vec<String> = self.sessions.drain(..).map(|s| s.ssh_id).collect();
+        let sftp_ids: Vec<String> = self.files.drain(..).map(|t| {
+            self.queue.cancel_tab(t.id);
+            t.sftp_id
+        }).collect();
         runtime().block_on(async {
-            let tasks: Vec<_> = ids.into_iter().map(|id| runtime().spawn(ssh::disconnect(id))).collect();
+            let tasks: Vec<_> = ids
+                .into_iter()
+                .map(|id| runtime().spawn(async move { drop(ssh::disconnect(id).await) }))
+                .chain(sftp_ids.into_iter().map(|id| runtime().spawn(sftp::sftp_disconnect(id))))
+                .collect();
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
                 for t in tasks {
                     let _ = t.await;
@@ -417,6 +480,11 @@ impl Workspace {
 /// SessionNotFound is expected and ignored.
 pub(crate) fn disconnect(ssh_id: String) {
     runtime().spawn(async move { drop(ssh::disconnect(ssh_id).await) });
+}
+
+/// Closes an SFTP session; unknown ids are a no-op.
+pub(crate) fn disconnect_sftp(sftp_id: String) {
+    runtime().spawn(sftp::sftp_disconnect(sftp_id));
 }
 
 /// Moves the typed secret into the attempt; into `pending` too when it may be saved.
@@ -445,4 +513,16 @@ fn clear_inputs(dialog: &Dialog, cx: &mut Context<Workspace>) {
 /// The dialog's (cancel, primary) labels, for Escape and Enter.
 pub(crate) fn dialog_keys(asking: &Asking) -> (&'static str, &'static str) {
     (dialogs::actions(&asking.dialog)[0], dialogs::enter_label(&asking.dialog, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sftp_error_keeps_portix_error() {
+        let e = PortixError::HostKeyUnknown { host: "h".into(), port: 22, fingerprint: "f".into() };
+        assert!(matches!(sftp_error(anyhow::Error::from(e)), PortixError::HostKeyUnknown { .. }));
+        assert!(matches!(sftp_error(anyhow::anyhow!("x")), PortixError::Anyhow(_)));
+    }
 }

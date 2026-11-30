@@ -53,6 +53,7 @@ const NOT_PORTED: [(Icon, &str); 4] = [
 enum View {
     Profiles,
     Terminals,
+    Files,
 }
 
 /// `name` is the profile name only: the remote title is never shown.
@@ -66,6 +67,14 @@ struct TermSession {
     find: Option<find_bar::FindBar>,
     /// Profile this tab was opened from; Duplicate reconnects to it.
     profile_id: String,
+}
+
+/// One SFTP connection's tab. Panes are added with the Files view.
+pub struct FilesTab {
+    pub id: u64,
+    pub name: String,
+    pub profile_id: String,
+    pub sftp_id: String,
 }
 
 fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
@@ -88,6 +97,10 @@ struct Workspace {
     view: View,
     sessions: Vec<TermSession>,
     active_session: usize,
+    files: Vec<FilesTab>,
+    active_files: usize,
+    next_files_id: u64,
+    queue: transfers::Queue,
     /// (title, detail) of the last failed open.
     open_error: Option<(String, String)>,
     attempts: Attempts,
@@ -128,6 +141,10 @@ impl Workspace {
             view: View::Profiles,
             sessions: Vec::new(),
             active_session: 0,
+            files: Vec::new(),
+            active_files: 0,
+            next_files_id: 0,
+            queue: transfers::Queue::default(),
             open_error: None,
             attempts: Attempts::default(),
             asking: None,
