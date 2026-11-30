@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use portix_ssh::api::{sftp, ssh};
+use crate::demo::{sftp, ssh};
 use portix_ssh::application::session_manager::SessionIo;
 use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::session::SessionInfo;
@@ -229,7 +229,7 @@ impl Workspace {
             Ok(Err(e)) => e,
             Err(e) => return self.give_up(attempt, e.to_string()),
         };
-        let home = std::env::home_dir().unwrap_or_default();
+        let home = crate::demo::home().unwrap_or_default();
         let owner = connect::chain(&attempt.target, &attempt.all)
             .ok()
             .and_then(|c| connect::passphrase_owner(&err, &c, &home).map(str::to_owned))

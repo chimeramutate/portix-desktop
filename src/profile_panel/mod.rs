@@ -112,7 +112,7 @@ impl ProfilePanel {
 }
 
 fn ssh_dir() -> PathBuf {
-    std::env::home_dir().unwrap_or_default().join(".ssh")
+    crate::demo::home().unwrap_or_default().join(".ssh")
 }
 
 fn now_micros() -> u128 {

@@ -183,7 +183,7 @@ pub fn is_protected(path: &Path, home: &Path) -> bool {
 }
 
 pub fn remove_local(path: &Path) -> io::Result<()> {
-    if is_protected(path, &std::env::home_dir().unwrap_or_default()) {
+    if is_protected(path, &crate::demo::home().unwrap_or_default()) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to delete this folder"));
     }
     if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }

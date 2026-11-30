@@ -9,7 +9,7 @@ use pane::{actions_row, pane_view};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use portix_ssh::api::sftp;
+use crate::demo::sftp;
 use portix_ssh::domain::errors::PortixError;
 use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{
@@ -241,7 +241,7 @@ impl Workspace {
         });
         self.active_files = self.files.len() - 1;
         self.view = View::Files;
-        let home = std::env::home_dir().unwrap_or_default().to_string_lossy().into_owned();
+        let home = crate::demo::home().unwrap_or_default().to_string_lossy().into_owned();
         self.load_pane(id, false, home, window, cx);
         self.load_pane(id, true, start, window, cx);
     }
@@ -276,7 +276,7 @@ impl Workspace {
             })
         } else {
             runtime().spawn_blocking(move || {
-                let home = std::env::home_dir().unwrap_or_default();
+                let home = crate::demo::home().unwrap_or_default();
                 std::fs::canonicalize(expand_home(&dir, &home))
                     .and_then(|path| Ok((path.to_string_lossy().into_owned(), files::list_local(&path)?)))
                     .map_err(|e| (e.to_string(), false))

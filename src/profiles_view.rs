@@ -44,7 +44,7 @@ impl Workspace {
             ui::side_panel_tile(p, ("group", id), icon, label, Some(count), selected)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_group(group.clone(), cx)))
         };
-        ui::side_panel(p, TITLE).child(
+        ui::side_panel(p, title()).child(
             div()
                 .flex()
                 .flex_col()

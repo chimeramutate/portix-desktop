@@ -16,6 +16,9 @@ fn check(id: &str) -> Result<(), String> {
 /// Errors never carry the secret; a missing item is `Ok(None)`.
 pub fn read_password(id: &str) -> Result<Option<String>, String> {
     check(id)?;
+    if crate::demo::on() {
+        return Ok(crate::demo::secret(id));
+    }
     match get_generic_password(SERVICE, id) {
         Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "saved password is not UTF-8".into()),
         Err(e) if e.code() == NOT_FOUND => Ok(None),
@@ -25,6 +28,9 @@ pub fn read_password(id: &str) -> Result<Option<String>, String> {
 
 pub fn save_password(id: &str, secret: &str) -> Result<(), String> {
     check(id)?;
+    if crate::demo::on() {
+        return Ok(crate::demo::save_secret(id, secret));
+    }
     set_generic_password(SERVICE, id, secret.as_bytes())
         .map_err(|e| format!("keychain write failed ({})", e.code()))
 }
@@ -32,6 +38,9 @@ pub fn save_password(id: &str, secret: &str) -> Result<(), String> {
 /// A missing item is `Ok`: there is nothing left to remove.
 pub fn delete_password(id: &str) -> Result<(), String> {
     check(id)?;
+    if crate::demo::on() {
+        return Ok(crate::demo::forget_secret(id));
+    }
     match delete_generic_password(SERVICE, id) {
         Err(e) if e.code() != NOT_FOUND => Err(format!("keychain delete failed ({})", e.code())),
         _ => Ok(()),

@@ -1,4 +1,5 @@
 mod connect;
+mod demo;
 mod dialogs;
 mod files;
 mod find_bar;
@@ -41,6 +42,11 @@ actions!(
 );
 
 const TITLE: &str = "SSH profiles";
+
+/// The visible title says when nothing on screen is real.
+fn title() -> &'static str {
+    if demo::on() { "SSH profiles (demo)" } else { TITLE }
+}
 
 /// Views that exist in the Flutter app but not in this build yet: shown on the
 /// rail so the layout matches, disabled so they never open an empty screen.
@@ -314,7 +320,7 @@ impl Render for Workspace {
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .child(
-                ui::top_bar(p, TITLE)
+                ui::top_bar(p, title())
                     .relative()
                     .window_control_area(WindowControlArea::Drag)
                     .when(profiles_view && self.load_error.is_none(), |bar| {
@@ -434,7 +440,10 @@ impl Render for Workspace {
 }
 
 fn main() {
-    let store = std::env::home_dir()
+    if std::env::args().any(|a| a == "--demo") {
+        demo::enable().expect("could not create the demo folder");
+    }
+    let store = demo::home()
         .unwrap_or_default()
         .join(".portix/profiles.json");
 
@@ -511,7 +520,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(TITLE.into()),
+                    title: Some(title().into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(11.))),
                 }),

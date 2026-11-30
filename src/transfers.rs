@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use portix_ssh::api::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
+use crate::demo::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
 use portix_ssh::domain::errors::PortixError;
 
 use crate::files::{Entry, base_name, join_remote};

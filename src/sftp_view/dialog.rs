@@ -268,7 +268,7 @@ impl Workspace {
                 } else {
                     let dir = dir.clone();
                     local_op(move || {
-                        let target = local_target(&target, &dir, &std::env::home_dir().unwrap_or_default());
+                        let target = local_target(&target, &dir, &crate::demo::home().unwrap_or_default());
                         sources.iter().try_for_each(|s| files::rename_local(Path::new(s), &target.join(base_name(s))))
                     })
                 };

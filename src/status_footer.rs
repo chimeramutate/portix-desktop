@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use portix_ssh::api::ssh;
+use crate::demo::ssh;
 use portix_ssh::domain::session::RemoteSystemSnapshot;
 use portix_ui::{Palette, gpui};
 use gpui::{Context, Window, div, prelude::*, px, rgb};
