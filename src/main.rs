@@ -62,6 +62,12 @@ struct TermSession {
     /// Font size the profile asked for; zoom reset returns to it.
     profile_font: f32,
     find: Option<find_bar::FindBar>,
+    /// Profile this tab was opened from; Duplicate reconnects to it.
+    profile_id: String,
+}
+
+fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
+    profiles.iter().find(|p| p.id == id)
 }
 
 struct Workspace {
@@ -223,6 +229,30 @@ impl Workspace {
                                 cx.notify();
                             })),
                         ),
+                    )
+                    .child(
+                        div()
+                            .id(("duplicate", ix))
+                            .tab_index(0)
+                            .px_2()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_color(rgb(p.muted))
+                            .hover(|h| h.bg(rgb(p.surface_dark)))
+                            .focus(|f| f.bg(rgb(p.surface_dark)))
+                            .tooltip(ui::tooltip("Duplicate".into()))
+                            .child("\u{29c9}")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let found = profile_for(&this.sessions[ix].profile_id, &this.profiles).cloned();
+                                match found {
+                                    Some(profile) => this.connect_profile(profile, window, cx),
+                                    None => {
+                                        this.open_error =
+                                            Some(("Cannot duplicate".into(), "The profile no longer exists.".into()));
+                                        cx.notify();
+                                    }
+                                }
+                            })),
                     )
                     .child(
                         div()
@@ -605,7 +635,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::font_size;
+    use super::{Profile, font_size, profile_for};
+
+    #[test]
+    fn profile_for_finds_by_id() {
+        let ps: Vec<Profile> = serde_json::from_str(r#"[{"id":"a","name":"A"},{"id":"b","name":"B"}]"#).unwrap();
+        assert_eq!(profile_for("b", &ps).map(|p| p.name.as_str()), Some("B"));
+        assert!(profile_for("zz", &ps).is_none());
+    }
 
     #[test]
     fn font_size_is_bounded() {
