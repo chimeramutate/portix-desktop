@@ -59,13 +59,14 @@ impl Render for DragPreview {
 /// Modal dialogs of the Files view.
 pub enum FileDialog {
     /// Asks for a name in `dir`; `original` is the row for Rename and Duplicate.
-    Name { op: NameOp, remote: bool, tab: u64, dir: String, original: Option<Entry>, input: Entity<TextInput>, error: Option<String> },
-    /// Asks for a folder in the same pane to move `sources` into.
-    Move { remote: bool, tab: u64, sources: Vec<String>, input: Entity<TextInput>, error: Option<String> },
+    /// `busy` while its operation runs; confirm is ignored then (Name, Move, Permissions).
+    Name { op: NameOp, remote: bool, tab: u64, dir: String, original: Option<Entry>, input: Entity<TextInput>, error: Option<String>, busy: bool },
+    /// Asks for a folder in the same pane to move `sources` into; a relative path is taken from `dir`.
+    Move { remote: bool, tab: u64, dir: String, sources: Vec<String>, input: Entity<TextInput>, error: Option<String>, busy: bool },
     /// Deletes `paths`, captured when the dialog opened, never the selection at confirm time.
     Delete { remote: bool, tab: u64, paths: Vec<String> },
     /// Remote only. `mode` is the last value the checkboxes set; the input wins when it parses.
-    Permissions { tab: u64, path: String, mode: u32, input: Entity<TextInput>, error: Option<String> },
+    Permissions { tab: u64, path: String, mode: u32, input: Entity<TextInput>, error: Option<String>, busy: bool },
     /// Asks about `pending[0]`; the rest wait their turn. Never empty.
     Replace { tab: u64, direction: Direction, target_dir: String, pending: Vec<Entry> },
 }
@@ -84,6 +85,16 @@ impl FileDialog {
     fn input(&self) -> Option<&Entity<TextInput>> {
         match self {
             FileDialog::Name { input, .. } | FileDialog::Move { input, .. } | FileDialog::Permissions { input, .. } => Some(input),
+            FileDialog::Delete { .. } | FileDialog::Replace { .. } => None,
+        }
+    }
+
+    /// The inline error and busy flag of dialogs that run an operation and stay open.
+    fn state(&mut self) -> Option<(&mut Option<String>, &mut bool)> {
+        match self {
+            FileDialog::Name { error, busy, .. } | FileDialog::Move { error, busy, .. } | FileDialog::Permissions { error, busy, .. } => {
+                Some((error, busy))
+            }
             FileDialog::Delete { .. } | FileDialog::Replace { .. } => None,
         }
     }
@@ -184,6 +195,16 @@ fn expand_home(typed: &str, home: &Path) -> std::path::PathBuf {
         Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
         _ => typed.into(),
     }
+}
+
+/// A typed local Move target: `~` expanded, a relative path taken from the pane's folder.
+fn local_target(typed: &str, pane_dir: &str, home: &Path) -> PathBuf {
+    Path::new(pane_dir).join(expand_home(typed, home))
+}
+
+/// A typed remote Move target: a relative path is taken from the pane's folder; `~` is left to `sftp_resolve`.
+fn remote_target(typed: &str, pane_dir: &str) -> String {
+    if typed.starts_with(['/', '~']) { typed.into() } else { files::join_remote(pane_dir, typed) }
 }
 
 /// (absolute dir, entries) or (message, connection lost).
@@ -588,7 +609,7 @@ impl Workspace {
         if let Some(e) = &original {
             input.update(cx, |i, _| i.set_text(&e.name));
         }
-        self.push_file_dialog(FileDialog::Name { op, remote, tab, dir, original, input, error: None }, window, cx);
+        self.push_file_dialog(FileDialog::Name { op, remote, tab, dir, original, input, error: None, busy: false }, window, cx);
     }
 
     fn open_move(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -599,7 +620,7 @@ impl Workspace {
         let (sources, dir) = (pane.selected.clone(), pane.dir.clone());
         let input = cx.new(|cx| TextInput::new(false, cx));
         input.update(cx, |i, _| i.set_text(&dir));
-        self.push_file_dialog(FileDialog::Move { remote, tab, sources, input, error: None }, window, cx);
+        self.push_file_dialog(FileDialog::Move { remote, tab, dir, sources, input, error: None, busy: false }, window, cx);
     }
 
     fn open_delete(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -620,13 +641,18 @@ impl Workspace {
             }
             return cx.notify();
         }
-        let Some(mode) = pane.entries.iter().find(|e| e.path == *path).and_then(|e| e.mode) else { return };
+        let Some(mode) = pane.entries.iter().find(|e| e.path == *path).and_then(|e| e.mode) else {
+            if let Some(pane) = self.pane_mut(tab, true) {
+                pane.error = Some("The permissions of this item are not known.".into());
+            }
+            return cx.notify();
+        };
         let (path, mode) = (path.clone(), mode & 0o7777);
         let input = cx.new(|cx| TextInput::new(false, cx));
         input.update(cx, |i, _| i.set_text(&format!("{mode:03o}")));
         // Typing in the field redraws the checkboxes.
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        self.push_file_dialog(FileDialog::Permissions { tab, path, mode, input, error: None }, window, cx);
+        self.push_file_dialog(FileDialog::Permissions { tab, path, mode, input, error: None, busy: false }, window, cx);
     }
 
     fn toggle_perm(&mut self, who: usize, bit: u32, cx: &mut Context<Self>) {
@@ -641,9 +667,7 @@ impl Workspace {
     }
 
     fn set_dialog_error(&mut self, msg: &str, cx: &mut Context<Self>) {
-        if let Some(FileDialog::Name { error, .. } | FileDialog::Move { error, .. } | FileDialog::Permissions { error, .. }) =
-            self.file_dialogs.first_mut()
-        {
+        if let Some((error, _)) = self.file_dialogs.first_mut().and_then(FileDialog::state) {
             *error = Some(msg.into());
         }
         cx.notify();
@@ -651,6 +675,9 @@ impl Workspace {
 
     /// Runs the shown dialog's operation off the gpui thread.
     fn confirm_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_dialogs.first_mut().and_then(FileDialog::state).is_some_and(|(_, busy)| *busy) {
+            return;
+        }
         let Some(d) = self.file_dialogs.first() else { return };
         let Some(t) = self.files.iter().find(|t| t.id == d.tab()) else { return };
         let (tab, id) = (t.id, t.sftp_id.clone());
@@ -675,6 +702,10 @@ impl Workspace {
                 let task = if *remote {
                     let to = files::join_remote(&dir, &name);
                     remote_op(id.clone(), async move {
+                        // The listing may be stale and SFTP rename may replace an existing entry.
+                        if op == NameOp::Rename && sftp::sftp_list(id.clone(), dir).await?.iter().any(|e| e.name == name) {
+                            anyhow::bail!("{name} already exists");
+                        }
                         match op {
                             NameOp::Rename => sftp::sftp_rename(id, from, to).await,
                             NameOp::Duplicate => sftp::sftp_copy(id, from, to).await,
@@ -695,13 +726,14 @@ impl Workspace {
                 };
                 (*remote, task)
             }
-            FileDialog::Move { remote, sources, .. } => {
+            FileDialog::Move { remote, dir, sources, .. } => {
                 let target = text.trim().to_string();
                 if target.is_empty() {
                     return self.set_dialog_error("Enter a folder path", cx);
                 }
                 let sources = sources.clone();
                 let task = if *remote {
+                    let target = remote_target(&target, dir);
                     remote_op(id.clone(), async move {
                         let target = sftp::sftp_resolve(id.clone(), target).await?;
                         // SFTP rename may replace an existing entry; never without asking.
@@ -716,8 +748,9 @@ impl Workspace {
                         Ok(())
                     })
                 } else {
+                    let dir = dir.clone();
                     local_op(move || {
-                        let target = expand_home(&target, &std::env::home_dir().unwrap_or_default());
+                        let target = local_target(&target, &dir, &std::env::home_dir().unwrap_or_default());
                         sources.iter().try_for_each(|s| files::rename_local(Path::new(s), &target.join(base_name(s))))
                     })
                 };
@@ -748,6 +781,12 @@ impl Workspace {
                 (true, remote_op(id.clone(), async move { sftp::sftp_chmod(id, path, mode).await }))
             }
         };
+        // Delete (no key) already closed its dialog; the others are still first.
+        if key.is_some()
+            && let Some((_, busy)) = self.file_dialogs.first_mut().and_then(FileDialog::state)
+        {
+            *busy = true;
+        }
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.unwrap_or_else(|e| Err((e.to_string(), false)));
             let _ = this.update_in(cx, |this, window, cx| this.op_done(tab, remote, key, result, window, cx));
@@ -773,10 +812,8 @@ impl Workspace {
             }
             (Ok(()), None) => {}
             (Err((msg, _)), Some(ix)) => {
-                if let FileDialog::Name { error, .. } | FileDialog::Move { error, .. } | FileDialog::Permissions { error, .. } =
-                    &mut self.file_dialogs[ix]
-                {
-                    *error = Some(msg);
+                if let Some((error, busy)) = self.file_dialogs[ix].state() {
+                    (*error, *busy) = (Some(msg), false);
                 }
             }
             (Err((msg, _)), None) => {
@@ -1180,6 +1217,18 @@ mod tests {
         assert_eq!(job_progress((42, 100), (0, 0)), (0.42, "42%".into()));
         assert_eq!(job_progress((1, 3), (0, 0)).1, "33%");
         assert_eq!(job_progress((50, 100), (1, 4)), (0.25, "file 1 of 4".into()));
+    }
+
+    #[test]
+    fn move_targets_resolve_in_pane_folder() {
+        let h = Path::new("/home/u");
+        assert_eq!(local_target("sub/x", "/pane", h), Path::new("/pane/sub/x"));
+        assert_eq!(local_target("/abs", "/pane", h), Path::new("/abs"));
+        assert_eq!(local_target("~/d", "/pane", h), Path::new("/home/u/d"));
+        assert_eq!(remote_target("sub", "/srv"), "/srv/sub");
+        assert_eq!(remote_target("sub", "/"), "/sub");
+        assert_eq!(remote_target("/abs", "/srv"), "/abs");
+        assert_eq!(remote_target("~/d", "/srv"), "~/d");
     }
 
     #[test]
