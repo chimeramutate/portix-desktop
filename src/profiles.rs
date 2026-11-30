@@ -39,13 +39,10 @@ pub struct Profile {
     #[serde(default)]
     pub credential_label: String,
     #[serde(default, deserialize_with = "null_as_empty")]
-    #[allow(dead_code)] // read by the profile form (later task)
     pub tags: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code)] // read by the profile form (later task)
     pub startup_command: String,
     #[serde(default)]
-    #[allow(dead_code)] // read by the profile form (later task)
     pub runs_kubernetes: bool,
     #[serde(default)]
     pub jump_profile_id: Option<String>,
@@ -55,7 +52,6 @@ pub struct Profile {
     pub terminal_font_size: Option<f32>,
 }
 
-#[allow(dead_code)] // used by the profile form (later task)
 pub const SAVED_PASSWORD: &str = "Saved password";
 
 impl Profile {
@@ -65,7 +61,6 @@ impl Profile {
             .then_some(self.credential_label.as_str())
     }
 
-    #[allow(dead_code)] // used by the profile form (later task)
     pub fn has_saved_password(&self) -> bool {
         self.credential_label == SAVED_PASSWORD
     }

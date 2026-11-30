@@ -1,6 +1,8 @@
 mod connect;
 mod dialogs;
 mod keychain;
+#[allow(dead_code)]
+mod profile_form;
 mod profiles;
 mod ssh_flow;
 // used from Task 5
