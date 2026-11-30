@@ -1,0 +1,175 @@
+//! The Profiles view: group list and the profile card grid.
+
+use super::*;
+
+impl Workspace {
+    pub(crate) fn visible(&self) -> Vec<&Profile> {
+        self.profiles
+            .iter()
+            .filter(|p| self.group.as_ref().is_none_or(|g| &p.group == g))
+            .collect()
+    }
+
+    /// Groups in first-seen order, with their profile counts.
+    pub(crate) fn groups(&self) -> Vec<(String, usize)> {
+        let mut groups: Vec<(String, usize)> = Vec::new();
+        for profile in &self.profiles {
+            match groups.iter_mut().find(|(g, _)| *g == profile.group) {
+                Some((_, n)) => *n += 1,
+                None => groups.push((profile.group.clone(), 1)),
+            }
+        }
+        groups
+    }
+
+    pub(crate) fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n = self.visible().len();
+        if n == 0 {
+            return;
+        }
+        self.selected = (self.selected as isize + delta).clamp(0, n as isize - 1) as usize;
+        self.scroll.scroll_to_item(self.selected);
+        cx.notify();
+    }
+
+    pub(crate) fn set_group(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        self.group = group;
+        self.selected = 0;
+        cx.notify();
+    }
+
+    pub(crate) fn side_panel(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tile = |id: usize, icon, label: String, count, group: Option<String>, cx: &mut Context<Self>| {
+            let selected = self.group == group;
+            ui::side_panel_tile(p, ("group", id), icon, label, Some(count), selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_group(group.clone(), cx)))
+        };
+        ui::side_panel(p, TITLE).child(
+            div()
+                .flex()
+                .flex_col()
+                .child(tile(0, Icon::Server, "All profiles".into(), self.profiles.len(), None, cx))
+                .children(self.groups().into_iter().enumerate().map(|(ix, (group, count))| {
+                    tile(ix + 1, Icon::Folder, group.clone(), count, Some(group), cx)
+                })),
+        )
+    }
+
+    pub(crate) fn grid(&self, p: &'static Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(err) = &self.load_error {
+            return ui::message(
+                p,
+                format!("Could not read {}", self.store.display()),
+                format!("{err}. Fix or move the file, then reopen Portix."),
+            )
+            .into_any_element();
+        }
+        let visible = self.visible();
+        if visible.is_empty() {
+            return div()
+                .key_context("ProfileGrid")
+                .track_focus(&self.grid_focus)
+                .on_action(cx.listener(|this, _: &NewProfile, window, cx| this.request_panel(None, window, cx)))
+                .size_full()
+                .child(ui::message(
+                    p,
+                    "No SSH profiles yet",
+                    format!("Profiles saved to {} show up here.", self.store.display()),
+                ))
+                .into_any_element();
+        }
+
+        let focused = self.grid_focus.is_focused(window);
+        div()
+            .id("profile-grid")
+            .key_context("ProfileGrid")
+            .track_focus(&self.grid_focus)
+            .on_action(cx.listener(|this, _: &Left, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &Right, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-(this.cols as isize), cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.step(this.cols as isize, cx)))
+            .on_action(cx.listener(|this, _: &Open, window, cx| this.open_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &NewProfile, window, cx| this.request_panel(None, window, cx)))
+            .on_action(cx.listener(|this, _: &EditProfile, window, cx| {
+                let id = this.visible().get(this.selected).map(|p| p.id.clone());
+                if id.is_some() {
+                    this.request_panel(id, window, cx);
+                }
+            }))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .p_4()
+            .grid()
+            .grid_cols(self.cols as u16)
+            .gap_3()
+            .content_start()
+            .children(visible.into_iter().enumerate().map(|(ix, profile)| {
+                let selected = ix == self.selected;
+                // The card being edited shows the draft.
+                let live = self.panel.as_ref().filter(|pl| pl.editing.as_ref() == Some(&profile.id)).map(|pl| pl.current(cx));
+                let (name, group, color) = match &live {
+                    Some(d) => (d.name.clone(), if d.group.is_empty() { "Production".into() } else { d.group.clone() }, d.color.clone()),
+                    None => (profile.name.clone(), profile.group.clone(), profile.color.clone()),
+                };
+                let id = profile.id.clone();
+                ui::card(p, ("profile", ix), selected)
+                    .h(px(108.))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .p_3()
+                    // Keyboard focus thickens the selected card's accent border.
+                    .when(selected && focused, |c| c.border_2().p(px(11.)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(ui::server_icon(profile_color(p, &color), 32.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name),
+                            )
+                            .when(selected, |row| {
+                                let (id, sftp_id) = (id.clone(), id.clone());
+                                row.child(button(p, ("edit", ix), "Edit", false).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.request_panel(Some(id.clone()), window, cx);
+                                    },
+                                )))
+                                .child(button(p, ("sftp", ix), "Open SFTP", false).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
+                                            let kind = ssh_flow::ConnectKind::Sftp { reconnect: None };
+                                            this.connect_profile_as(profile, kind, window, cx);
+                                        }
+                                    },
+                                )))
+                            }),
+                    )
+                    .child(div().flex().child(ui::pill(p.muted, group)))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        window.focus(&this.grid_focus);
+                        // Double-click connects the saved profile, panel or not.
+                        if event.click_count() == 2 {
+                            if let Some(profile) = this.profiles.iter().find(|p| p.id == id).cloned() {
+                                this.connect_profile(profile, window, cx);
+                            }
+                        } else if this.panel.is_some() {
+                            this.request_panel(Some(id.clone()), window, cx);
+                        } else {
+                            this.selected = ix;
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element()
+    }
+}

@@ -1,0 +1,203 @@
+use super::*;
+
+type Action = fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>);
+
+pub(super) fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let id = tab.id;
+    let n = if tab.focused_remote { &tab.remote } else { &tab.local }.selected.len();
+    let actions: [(&str, bool, Action); 9] = [
+        ("Upload", true, |this, id, w, cx| this.send_selection(id, false, w, cx)),
+        ("Download", true, |this, id, w, cx| this.send_selection(id, true, w, cx)),
+        ("Rename", n == 1, |this, id, w, cx| this.open_name(id, NameOp::Rename, w, cx)),
+        ("Duplicate", n == 1, |this, id, w, cx| this.open_name(id, NameOp::Duplicate, w, cx)),
+        ("Move", n >= 1, |this, id, w, cx| this.open_move(id, w, cx)),
+        ("Delete", n >= 1, |this, id, w, cx| this.open_delete(id, w, cx)),
+        ("New folder", true, |this, id, w, cx| this.open_name(id, NameOp::NewFolder, w, cx)),
+        ("New file", true, |this, id, w, cx| this.open_name(id, NameOp::NewFile, w, cx)),
+        ("Permissions", n == 1, |this, id, w, cx| this.open_permissions(id, w, cx)),
+    ];
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .p_2()
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child("Actions"))
+        .children(actions.into_iter().enumerate().map(|(ix, (label, enabled, f))| {
+            let b = button(p, ("file-op", id as usize * 16 + ix), label, false);
+            if enabled { b.on_click(cx.listener(move |this, _, w, cx| f(this, id, w, cx))) } else { b.opacity(0.4).cursor_default() }
+        }))
+}
+
+pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let id = tab.id;
+    let pane = if remote { &tab.remote } else { &tab.local };
+    let focused = tab.focused_remote == remote;
+    let side = if remote { "remote" } else { "local" };
+    let dir = pane.dir.clone();
+    let parent = if dir.is_empty() {
+        String::new()
+    } else if remote {
+        files::parent_remote(&dir)
+    } else {
+        Path::new(&dir).parent().map_or_else(|| dir.clone(), |p| p.to_string_lossy().into_owned())
+    };
+    let input = pane.path_input.clone();
+    let header = div()
+        .key_context("PathBar")
+        .on_action(cx.listener(move |this, _: &PathGo, window, cx| {
+            let typed = input.read(cx).text();
+            if !typed.trim().is_empty() {
+                this.load_pane(id, remote, typed.trim().to_string(), window, cx);
+            }
+        }))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .p_2()
+        .child(
+            div()
+                .w(px(56.))
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(if focused { p.text } else { p.muted }))
+                .child(if remote { "Remote" } else { "Local" }),
+        )
+        .child(div().flex_1().min_w_0().child(pane.path_input.clone()))
+        .child(button(p, (side, 0usize), "\u{2191}", false).tooltip(ui::tooltip("Up".into())).on_click(cx.listener(
+            move |this, _, window, cx| {
+                // Nothing listed yet, so no parent to go to.
+                if !parent.is_empty() {
+                    this.load_pane(id, remote, parent.clone(), window, cx);
+                }
+            },
+        )))
+        .child(button(p, (side, 1usize), "\u{27f3}", false).tooltip(ui::tooltip("Reload".into())).on_click(cx.listener(
+            move |this, _, window, cx| {
+                let dir = this.pane_mut(id, remote).map(|p| p.dir.clone()).unwrap_or_default();
+                if !dir.is_empty() {
+                    this.load_pane(id, remote, dir, window, cx);
+                }
+            },
+        )));
+
+    let cols = |name: gpui::AnyElement, size: String, modified: String, perm: Option<String>| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .child(div().flex_1().min_w_0().child(name))
+            .child(div().w(px(72.)).flex_none().text_right().child(size))
+            .child(div().w(px(110.)).flex_none().child(modified))
+            .when_some(perm, |d, perm| d.child(div().w(px(84.)).flex_none().child(perm)))
+    };
+    let column_heads = cols(
+        div().child("Name").into_any_element(),
+        "Size".into(),
+        "Modified".into(),
+        remote.then(|| "Permissions".to_string()),
+    )
+    .py_1()
+    .text_xs()
+    .text_color(rgb(p.muted))
+    .border_b_1()
+    .border_color(rgb(p.border));
+
+    let body = if remote && tab.lost {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .pt_8()
+            .child(div().text_sm().child("Connection lost"))
+            .child(button(p, ("reconnect", id as usize), "Reconnect", true).on_click(cx.listener(
+                move |this, _, window, cx| this.reconnect_files(id, window, cx),
+            )))
+            .into_any_element()
+    } else {
+        // ponytail: every row is an element; switch to uniform_list if huge folders get slow.
+        div()
+            .id((side, 2usize))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .text_sm()
+            .when(pane.loading, |d| d.child(div().px_2().py_1().text_color(rgb(p.muted)).child("Loading\u{2026}")))
+            .children(pane.error.clone().map(|e| div().px_2().py_1().text_color(rgb(p.danger)).child(e)))
+            .children(pane.entries.iter().enumerate().map(|(ix, e)| {
+                let selected = pane.selected.contains(&e.path);
+                let icon = if e.is_dir {
+                    Icon::Folder.render(14., rgb(p.muted)).into_any_element()
+                } else {
+                    div().w(px(14.)).into_any_element()
+                };
+                let name = div().flex().items_center().gap_2().child(icon).child(div().truncate().child(e.name.clone()));
+                let entry = e.clone();
+                // A selected row drags the whole selection.
+                let paths = if selected { pane.selected.clone() } else { vec![e.path.clone()] };
+                let preview = if paths.len() == 1 { e.name.clone() } else { format!("{} items", paths.len()) };
+                let dragged = DraggedEntries { tab: id, remote, paths };
+                cols(
+                    name.into_any_element(),
+                    files::size_label(e),
+                    files::date_label(e.modified, now),
+                    remote.then(|| e.mode.map(files::perm_text).unwrap_or_default()),
+                )
+                .id((if remote { "remote-row" } else { "local-row" }, ix))
+                .py(px(3.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(rgb(p.selected)))
+                .when(!selected, |d| d.hover(|h| h.bg(rgb(p.selected_soft))))
+                .when(e.name != "..", |d| {
+                    d.on_drag(dragged, move |_, _, _, cx| cx.new(|_| DragPreview(preview.clone())))
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() == 2 && entry.is_dir {
+                        return this.load_pane(id, remote, entry.path.clone(), window, cx);
+                    }
+                    if let Some(pane) = this.pane_mut(id, remote) {
+                        select(&mut pane.selected, &entry, event.modifiers().platform);
+                        cx.notify();
+                    }
+                }))
+            }))
+            .into_any_element()
+    };
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                if let Some(t) = this.files.iter_mut().find(|t| t.id == id)
+                    && t.focused_remote != remote
+                {
+                    t.focused_remote = remote;
+                    cx.notify();
+                }
+            }),
+        )
+        .drag_over::<DraggedEntries>(move |s, d, _, _| if d.remote != remote { s.bg(rgb(p.selected_soft)) } else { s })
+        .on_drop(cx.listener(move |this, d: &DraggedEntries, window, cx| {
+            if d.tab == id && d.remote != remote {
+                this.send(id, d.remote, &d.paths, window, cx);
+            }
+        }))
+        .when(remote, |d| {
+            d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(p.selected_soft))).on_drop(cx.listener(
+                move |this, ext: &ExternalPaths, window, cx| this.upload_paths(id, ext.paths().to_vec(), window, cx),
+            ))
+        })
+        .child(header)
+        .child(column_heads)
+        .child(body)
+}
