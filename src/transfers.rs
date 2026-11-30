@@ -260,14 +260,14 @@ async fn download(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -
         std::fs::create_dir_all(&job.target_dir)?;
         return download_file(job, job.source.clone(), local_root, progress).await;
     };
-    let (mut seen, mut files, mut done, mut found) = (HashSet::new(), Vec::new(), 0, 0);
+    // Walk the whole remote tree first so the file total is fixed before any transfer starts.
+    let (mut seen, mut dirs, mut files) = (HashSet::new(), Vec::new(), Vec::new());
     let mut stack = vec![(job.source.clone(), local_root, Some(top))];
     while let Some((remote, local, listing)) = stack.pop() {
         check(&job.cancel)?;
         if !seen.insert(sftp_resolve(id.clone(), remote.clone()).await?) {
             continue;
         }
-        std::fs::create_dir_all(&local)?;
         let listing = match listing {
             Some(l) => l,
             None => sftp_list(id.clone(), remote).await?,
@@ -280,15 +280,17 @@ async fn download(job: &JobSpec, progress: &mut (impl FnMut(Progress) + Send)) -
                 stack.push((e.path.clone(), local.join(&e.name), None));
             } else {
                 files.push((e.path, local.join(&e.name)));
-                found += 1;
             }
         }
-        // Download this level's files before descending.
-        for (r, l) in files.drain(..) {
-            download_file(job, r, l, progress).await?;
-            done += 1;
-            progress(Progress::File(done, found));
-        }
+        dirs.push(local);
+    }
+    for d in &dirs {
+        std::fs::create_dir_all(d)?;
+    }
+    progress(Progress::File(0, files.len()));
+    for (i, (r, l)) in files.iter().enumerate() {
+        download_file(job, r.clone(), l.clone(), progress).await?;
+        progress(Progress::File(i + 1, files.len()));
     }
     Ok(())
 }
