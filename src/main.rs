@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
-    ScrollHandle, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
+    App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, Menu,
+    MenuItem, ScrollHandle, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div,
     point, prelude::*, px, rgb, size,
 };
 use portix_terminal::portix::view::TerminalView;
@@ -27,7 +27,10 @@ use ssh_flow::Asking;
 
 actions!(
     portix,
-    [Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile, PanelCancel]
+    [
+        Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
+        PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen
+    ]
 );
 
 const TITLE: &str = "SSH profiles";
@@ -380,6 +383,9 @@ impl Render for Workspace {
                 this.shutdown();
                 cx.quit();
             }))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Zoom, window, _| window.zoom_window())
+            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Tab, window, _| window.focus_next())
             .on_action(|_: &TabPrev, window, _| window.focus_prev())
             .relative()
@@ -510,6 +516,10 @@ fn main() {
             KeyBinding::new("tab", Tab, Some("!Terminal")),
             KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
             KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("secondary-h", Hide, None),
+            KeyBinding::new("alt-secondary-h", HideOthers, None),
+            KeyBinding::new("secondary-m", Minimize, None),
+            KeyBinding::new("ctrl-secondary-f", ToggleFullScreen, None),
             KeyBinding::new("enter", DialogConfirm, Some("Dialog")),
             KeyBinding::new("escape", DialogCancel, Some("Dialog")),
             KeyBinding::new("secondary-n", NewProfile, Some("ProfileGrid")),
@@ -530,6 +540,28 @@ fn main() {
             KeyBinding::new("ctrl-secondary-space", text_input::ShowCharacterPalette, Some("TextInput")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        // Native menu bar: in full screen it is the only visible way to
+        // reach the window controls, and it gives the standard shortcuts.
+        cx.set_menus(vec![
+            Menu {
+                name: "Portix".into(),
+                items: vec![
+                    MenuItem::action("Hide Portix", Hide),
+                    MenuItem::action("Hide Others", HideOthers),
+                    MenuItem::action("Show All", ShowAll),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Portix", Quit),
+                ],
+            },
+            Menu { name: "View".into(), items: vec![MenuItem::action("Toggle Full Screen", ToggleFullScreen)] },
+            Menu {
+                name: "Window".into(),
+                items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)],
+            },
+        ]);
         cx.on_window_closed(|cx| cx.quit()).detach();
 
         let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
