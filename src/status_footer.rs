@@ -12,11 +12,23 @@ use crate::connect::runtime;
 use crate::{View, Workspace};
 
 const POLL: Duration = Duration::from_secs(4);
+/// portix-ssh has no exec timeout of its own, so one hung exec would stall polling.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum Footer {
     Loading,
     Ready(RemoteSystemSnapshot),
     Unavailable,
+}
+
+/// Anything but a snapshot (error, timeout, panicked task) is `Unavailable`.
+fn footer_from<E>(
+    r: Result<Result<Result<RemoteSystemSnapshot, E>, tokio::time::error::Elapsed>, tokio::task::JoinError>,
+) -> Footer {
+    match r {
+        Ok(Ok(Ok(s))) => Footer::Ready(s),
+        _ => Footer::Unavailable,
+    }
 }
 
 pub fn bytes_label(bytes: u64) -> String {
@@ -107,11 +119,10 @@ impl Workspace {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     let id = id.clone();
-                    let snap = runtime().spawn(ssh::remote_system_snapshot(id)).await;
-                    let footer = match snap {
-                        Ok(Ok(s)) => Footer::Ready(s),
-                        _ => Footer::Unavailable,
-                    };
+                    let snap = runtime()
+                        .spawn(tokio::time::timeout(SNAPSHOT_TIMEOUT, ssh::remote_system_snapshot(id)))
+                        .await;
+                    let footer = footer_from(snap);
                     if this
                         .update(cx, |this, cx| {
                             this.footer = footer;
@@ -193,6 +204,15 @@ mod tests {
         assert_eq!(bytes_label(8 << 30), "8.0 GB");
         assert_eq!(bytes_label(512), "512 B");
         assert_eq!(bytes_label(16 << 30), "16 GB");
+    }
+
+    #[test]
+    fn timeout_maps_to_unavailable() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let hung = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(1), std::future::pending::<Result<RemoteSystemSnapshot, ()>>()).await
+        });
+        assert!(matches!(footer_from(Ok(hung)), Footer::Unavailable));
     }
 
     #[test]

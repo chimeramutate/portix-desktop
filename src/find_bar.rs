@@ -85,7 +85,12 @@ impl Workspace {
 }
 
 /// The active terminal with its find bar above it.
-pub fn terminal(s: &TermSession, p: &Palette, footer: &crate::status_footer::Footer, cx: &mut Context<Workspace>) -> gpui::AnyElement {
+pub fn terminal(
+    s: &TermSession,
+    p: &Palette,
+    footer: &crate::status_footer::Footer,
+    cx: &mut Context<Workspace>,
+) -> gpui::AnyElement {
     div()
         .size_full()
         .flex()
