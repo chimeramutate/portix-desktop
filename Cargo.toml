@@ -17,3 +17,4 @@ serde_json = "1"
 portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 security-framework = "3"
+libc = "0.2"

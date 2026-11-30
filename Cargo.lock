@@ -4483,6 +4483,7 @@ dependencies = [
 name = "portix-desktop"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "portix-ssh",
  "portix-terminal",
  "portix-ui",
