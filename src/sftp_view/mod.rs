@@ -3,6 +3,7 @@
 mod dialog;
 mod menu;
 mod pane;
+mod search;
 mod transfer;
 
 pub use menu::FileMenu;
@@ -40,12 +41,38 @@ pub struct Pane {
     pub path_input: Entity<TextInput>,
     /// Bumped per request; only the newest listing is kept.
     pub seq: u64,
+    /// The find box: a live filter on local, a search on Enter on remote.
+    pub find_input: Entity<TextInput>,
+    pub find: Option<search::RemoteFind>,
+    /// Bumped per remote search; only the newest result is kept.
+    pub find_seq: u64,
+    _find_typed: gpui::Subscription,
 }
 
 impl Pane {
     fn new(cx: &mut Context<Workspace>) -> Self {
         let path_input = cx.new(|cx| TextInput::new(false, cx));
-        Pane { dir: String::new(), entries: Vec::new(), selected: Vec::new(), loading: false, error: None, path_input, seq: 0 }
+        let find_input = cx.new(|cx| TextInput::new(false, cx));
+        // The local filter follows every keystroke.
+        let _find_typed = cx.observe(&find_input, |_, _, cx| cx.notify());
+        Pane {
+            dir: String::new(),
+            entries: Vec::new(),
+            selected: Vec::new(),
+            loading: false,
+            error: None,
+            path_input,
+            seq: 0,
+            find_input,
+            find: None,
+            find_seq: 0,
+            _find_typed,
+        }
+    }
+
+    /// Every entry a selected path can name: the listing and the search results.
+    pub fn known(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().chain(self.find.iter().flat_map(|f| f.rows.iter().flatten()))
     }
 }
 
@@ -220,7 +247,7 @@ impl Workspace {
     /// Adds a Files tab for a new SFTP session, or swaps the session of the tab being reconnected.
     pub(crate) fn open_files(&mut self, target: &Profile, sftp_id: String, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         let start = if target.default_path.is_empty() { "~".to_string() } else { target.default_path.clone() };
-        if let ConnectKind::Sftp { reconnect: Some(tab_id) } = kind {
+        if let ConnectKind::Sftp { reconnect: Some(tab_id), .. } = kind {
             let Some(tab) = self.files.iter_mut().find(|t| t.id == tab_id) else { return disconnect_sftp(sftp_id) };
             let old = std::mem::replace(&mut tab.sftp_id, sftp_id);
             tab.lost = false;
@@ -230,6 +257,14 @@ impl Workspace {
             self.pump_queue(window, cx);
             return self.load_pane(tab_id, true, dir, window, cx);
         }
+        // A duplicate opens where its source tab is.
+        let from = match kind {
+            ConnectKind::Sftp { from: Some(f), .. } => self.files.iter().find(|t| t.id == f),
+            _ => None,
+        };
+        let home = crate::demo::home().unwrap_or_default().to_string_lossy().into_owned();
+        let local_start = from.map(|t| t.local.dir.clone()).filter(|d| !d.is_empty()).unwrap_or(home);
+        let start = from.map(|t| t.remote.dir.clone()).filter(|d| !d.is_empty()).unwrap_or(start);
         let id = self.next_files_id;
         self.next_files_id += 1;
         let (local, remote) = (Pane::new(cx), Pane::new(cx));
@@ -245,8 +280,7 @@ impl Workspace {
         });
         self.active_files = self.files.len() - 1;
         self.view = View::Files;
-        let home = crate::demo::home().unwrap_or_default().to_string_lossy().into_owned();
-        self.load_pane(id, false, home, window, cx);
+        self.load_pane(id, false, local_start, window, cx);
         self.load_pane(id, true, start, window, cx);
     }
 
@@ -255,6 +289,14 @@ impl Workspace {
         let Some(t) = self.files.iter_mut().find(|t| t.id == tab) else { return };
         let sftp_id = t.sftp_id.clone();
         let pane = if remote { &mut t.remote } else { &mut t.local };
+        // Results go stale on any reload; the typed text only when the folder changes.
+        pane.find = None;
+        if dir != pane.dir {
+            pane.find_input.update(cx, |i, cx| {
+                i.clear();
+                cx.notify();
+            });
+        }
         pane.seq += 1;
         let seq = pane.seq;
         pane.loading = true;
@@ -344,10 +386,28 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A new session to the same profile, opened at the same folders.
+    pub(super) fn duplicate_files_tab(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.files.iter().find(|t| t.id == tab) else { return };
+        match profile_for(&t.profile_id, &self.profiles).cloned() {
+            Some(profile) => self.connect_profile_as(profile, ConnectKind::Sftp { reconnect: None, from: Some(tab) }, window, cx),
+            None => {
+                self.open_error = Some(("Cannot duplicate".into(), "The profile no longer exists.".into()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn close_files_tab_id(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.files.iter().position(|t| t.id == tab) {
+            self.close_files_tab(ix, window, cx);
+        }
+    }
+
     fn reconnect_files(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.files.iter().find(|t| t.id == tab) else { return };
         match profile_for(&t.profile_id, &self.profiles).cloned() {
-            Some(profile) => self.connect_profile_as(profile, ConnectKind::Sftp { reconnect: Some(tab) }, window, cx),
+            Some(profile) => self.connect_profile_as(profile, ConnectKind::Sftp { reconnect: Some(tab), from: None }, window, cx),
             None => {
                 self.open_error = Some(("Cannot reconnect".into(), "The profile no longer exists.".into()));
                 cx.notify();
@@ -423,6 +483,16 @@ impl Workspace {
                             cx.notify();
                         }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if ix < this.files.len() {
+                                this.active_files = ix;
+                                let id = this.files[ix].id;
+                                this.open_tab_menu(id, event.position, window, cx);
+                            }
+                        }),
+                    )
             }),
         )
     }

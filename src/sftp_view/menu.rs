@@ -14,7 +14,8 @@ fn next_enabled(enabled: &[bool], from: usize, delta: isize) -> usize {
 /// `items` for the pane the menu belongs to.
 fn items_for(m: &FileMenu, tab: &FilesTab) -> Vec<(&'static str, bool, Action)> {
     let pane = if m.remote { &tab.remote } else { &tab.local };
-    items(m, &pane.entries, &pane.selected)
+    let one_dir = matches!(pane.selected.as_slice(), [p] if pane.known().any(|e| e.is_dir && e.path == *p));
+    items(m, pane.selected.len(), one_dir)
 }
 
 pub struct FileMenu {
@@ -22,12 +23,20 @@ pub struct FileMenu {
     pub remote: bool,
     /// Opened on a row (its selection is the target), not on empty space.
     pub row: bool,
+    /// Opened on the tab itself: Duplicate tab / Close tab.
+    pub on_tab: bool,
     pub at: Point<Pixels>,
     pub highlight: usize,
 }
 
 /// The menu's entries: label, enabled, and what it runs on the pane's selection.
-fn items(m: &FileMenu, entries: &[Entry], selected: &[String]) -> Vec<(&'static str, bool, Action)> {
+fn items(m: &FileMenu, n: usize, one_dir: bool) -> Vec<(&'static str, bool, Action)> {
+    if m.on_tab {
+        return vec![
+            ("Duplicate tab", true, |this, id, w, cx| this.duplicate_files_tab(id, w, cx)),
+            ("Close tab", true, |this, id, w, cx| this.close_files_tab_id(id, w, cx)),
+        ];
+    }
     let new: [(&'static str, bool, Action); 2] = [
         ("New folder", true, |this, id, w, cx| this.open_name(id, NameOp::NewFolder, w, cx)),
         ("New file", true, |this, id, w, cx| this.open_name(id, NameOp::NewFile, w, cx)),
@@ -36,8 +45,6 @@ fn items(m: &FileMenu, entries: &[Entry], selected: &[String]) -> Vec<(&'static 
     if !m.row {
         return new.into_iter().chain([reload]).collect();
     }
-    let n = selected.len();
-    let one_dir = n == 1 && entries.iter().any(|e| e.is_dir && e.path == selected[0]);
     let send: (&'static str, bool, Action) = if m.remote {
         ("Download", n >= 1, |this, id, w, cx| this.send_selection(id, true, w, cx))
     } else {
@@ -83,7 +90,7 @@ impl Workspace {
                 pane.selected = vec![e.path.clone()];
             }
         }
-        let mut menu = FileMenu { tab, remote, row: entry.is_some(), at, highlight: 0 };
+        let mut menu = FileMenu { tab, remote, row: entry.is_some(), on_tab: false, at, highlight: 0 };
         let t = self.files.iter().find(|t| t.id == tab).expect("found above");
         let enabled: Vec<bool> = items_for(&menu, t).iter().map(|(_, on, _)| *on).collect();
         // Starts on the first entry that does something.
@@ -91,6 +98,13 @@ impl Workspace {
         self.file_menu = Some(menu);
         window.focus(&self.menu_focus);
         // Otherwise the Files view, which tracks focus, takes it back on this same mouse down.
+        window.prevent_default();
+        cx.notify();
+    }
+
+    pub(super) fn open_tab_menu(&mut self, tab: u64, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_menu = Some(FileMenu { tab, remote: false, row: false, on_tab: true, at, highlight: 0 });
+        window.focus(&self.menu_focus);
         window.prevent_default();
         cx.notify();
     }
@@ -125,7 +139,7 @@ impl Workspace {
     fn open_selected_dir(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
         let [path] = pane.selected.as_slice() else { return };
-        if pane.entries.iter().any(|e| e.is_dir && e.path == *path) {
+        if pane.known().any(|e| e.is_dir && e.path == *path) {
             let path = path.clone();
             self.load_pane(tab, remote, path, window, cx);
         }
@@ -194,11 +208,18 @@ mod tests {
             Entry { name: "a.txt".into(), path: "/h/a.txt".into(), is_dir: false, size: 1, modified: 0, mode: Some(0o644) },
         ];
         let selected: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
-        items(m, &entries, &selected).into_iter().map(|(l, e, _)| (l, e)).collect()
+        let one_dir = matches!(selected.as_slice(), [p] if entries.iter().any(|e| e.is_dir && e.path == *p));
+        items(m, selected.len(), one_dir).into_iter().map(|(l, e, _)| (l, e)).collect()
     }
 
     fn menu(remote: bool, row: bool) -> FileMenu {
-        FileMenu { tab: 1, remote, row, at: Point::default(), highlight: 0 }
+        FileMenu { tab: 1, remote, row, on_tab: false, at: Point::default(), highlight: 0 }
+    }
+
+    #[test]
+    fn tab_menu() {
+        let m = FileMenu { on_tab: true, ..menu(false, false) };
+        assert_eq!(labels(&m, &[]), [("Duplicate tab", true), ("Close tab", true)]);
     }
 
     #[test]

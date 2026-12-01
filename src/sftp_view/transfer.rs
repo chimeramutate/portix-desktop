@@ -37,7 +37,7 @@ impl Workspace {
     /// Sends `paths` of one pane to the other pane's folder.
     pub(super) fn send(&mut self, tab: u64, from_remote: bool, paths: &[String], window: &mut Window, cx: &mut Context<Self>) {
         let Some(src) = self.pane_mut(tab, from_remote) else { return };
-        let sources = src.entries.iter().filter(|e| paths.contains(&e.path)).cloned().collect();
+        let sources = src.known().filter(|e| paths.contains(&e.path)).cloned().collect();
         let direction = if from_remote { Direction::Download } else { Direction::Upload };
         self.request_transfer(tab, direction, sources, window, cx);
     }

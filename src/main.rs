@@ -470,6 +470,8 @@ fn main() {
             KeyBinding::new("shift-enter", FindPrev, Some("FindBar")),
             KeyBinding::new("escape", FindClose, Some("FindBar")),
             KeyBinding::new("enter", PathGo, Some("PathBar")),
+            KeyBinding::new("enter", PathGo, Some("FindBox")),
+            KeyBinding::new("escape", FindClose, Some("FindBox")),
             KeyBinding::new("secondary-q", Quit, None),
             KeyBinding::new("secondary-h", Hide, None),
             KeyBinding::new("alt-secondary-h", HideOthers, None),

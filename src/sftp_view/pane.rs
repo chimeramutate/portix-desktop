@@ -84,6 +84,46 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
             },
         )));
 
+    let typed = pane.find_input.read(cx).text();
+    let placeholder = if remote { "Find remote file or folder" } else { "Find local file or folder" };
+    let find_box = div()
+        .key_context("FindBox")
+        .on_action(cx.listener(move |this, _: &PathGo, _, cx| this.run_find(id, remote, cx)))
+        .on_action(cx.listener(move |this, _: &crate::FindClose, _, cx| this.clear_find(id, remote, cx)))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .pb_2()
+        .child(
+            // The placeholder has no hitbox, so clicks reach the input under it.
+            div().relative().flex_1().min_w_0().child(pane.find_input.clone()).when(typed.is_empty(), |d| {
+                d.child(div().absolute().top_0().left_0().px_2().py(px(7.)).text_sm().text_color(rgb(p.muted)).child(placeholder))
+            }),
+        )
+        .when(!typed.is_empty() || pane.find.is_some(), |d| {
+            d.child(
+                button(p, (side, 3usize), "\u{d7}", false)
+                    .tooltip(ui::tooltip("Clear find".into()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.clear_find(id, remote, cx))),
+            )
+        });
+
+    // Remote: the search results, with their folders. Local: the listing, filtered as you type.
+    let filtering = !remote && !typed.trim().is_empty();
+    let (rows, located): (Vec<&Entry>, bool) = match &pane.find {
+        Some(f) if remote => (f.rows.iter().flatten().collect(), true),
+        _ if filtering => (pane.entries.iter().filter(|e| search::local_match(e, &typed)).collect(), false),
+        _ => (pane.entries.iter().collect(), false),
+    };
+    let status: Option<(String, bool)> = match &pane.find {
+        Some(f) if remote && f.rows.is_none() => Some(("Searching\u{2026}".into(), false)),
+        Some(f) if remote => f.note.clone().or_else(|| rows.is_empty().then(|| ("No matches.".into(), false))),
+        _ if filtering && rows.iter().all(|e| e.name == "..") => Some(("No matches in this folder.".into(), false)),
+        _ => None,
+    };
+
     let cols = |name: gpui::AnyElement, size: String, modified: String, perm: Option<String>| {
         div()
             .flex()
@@ -135,10 +175,19 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
                     this.open_file_menu(id, remote, None, event.position, window, cx)
                 }),
             )
-            .children(pane.entries.iter().enumerate().map(|(ix, e)| {
+            .children(status.map(|(msg, err)| div().px_2().py_1().text_color(rgb(if err { p.danger } else { p.muted })).child(msg)))
+            .children(rows.into_iter().enumerate().map(|(ix, e)| {
                 let selected = pane.selected.contains(&e.path);
                 let icon = gpui::img(crate::icons::file_icon(&e.name, e.is_dir)).size(px(16.)).flex_none();
-                let name = div().flex().items_center().gap_2().child(icon).child(div().truncate().child(e.name.clone()));
+                let name = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon)
+                    .child(div().flex_none().max_w(relative(0.6)).truncate().child(e.name.clone()))
+                    .when(located, |d| {
+                        d.child(div().min_w_0().truncate().text_xs().text_color(rgb(p.muted)).child(files::parent_remote(&e.path)))
+                    });
                 let entry = e.clone();
                 let menu_entry = e.clone();
                 // A selected row drags the whole selection.
@@ -208,6 +257,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
             ))
         })
         .child(header)
+        .child(find_box)
         .child(column_heads)
         .child(body)
 }

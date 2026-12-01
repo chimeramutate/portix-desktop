@@ -24,8 +24,9 @@ use crate::{TermSession, View, Workspace, font_size, keychain};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ConnectKind {
     Terminal,
-    /// `reconnect` is the `FilesTab.id` whose session this one replaces.
-    Sftp { reconnect: Option<u64> },
+    /// `reconnect` is the `FilesTab.id` whose session this one replaces;
+    /// `from` is a tab whose folders a duplicate opens at.
+    Sftp { reconnect: Option<u64>, from: Option<u64> },
 }
 
 /// A connected session, before it has a tab.

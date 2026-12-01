@@ -167,7 +167,7 @@ impl Workspace {
                                     move |this, _: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
-                                            let kind = ssh_flow::ConnectKind::Sftp { reconnect: None };
+                                            let kind = ssh_flow::ConnectKind::Sftp { reconnect: None, from: None };
                                             this.connect_profile_as(profile, kind, window, cx);
                                         }
                                     },

@@ -117,12 +117,17 @@ impl Workspace {
         let original = match op {
             NameOp::Rename | NameOp::Duplicate => {
                 let [path] = pane.selected.as_slice() else { return };
-                let Some(e) = pane.entries.iter().find(|e| e.path == *path) else { return };
+                let Some(e) = pane.known().find(|e| e.path == *path) else { return };
                 Some(e.clone())
             }
             NameOp::NewFolder | NameOp::NewFile => None,
         };
-        let dir = pane.dir.clone();
+        // A search result lives in its own folder, not the pane's.
+        let dir = match &original {
+            Some(e) if remote => files::parent_remote(&e.path),
+            Some(e) => Path::new(&e.path).parent().map_or_else(|| pane.dir.clone(), |p| p.to_string_lossy().into_owned()),
+            None => pane.dir.clone(),
+        };
         let input = cx.new(|cx| TextInput::new(false, cx));
         if let Some(e) = &original {
             input.update(cx, |i, _| i.set_text(&e.name));
@@ -159,7 +164,7 @@ impl Workspace {
             }
             return cx.notify();
         }
-        let Some(mode) = pane.entries.iter().find(|e| e.path == *path).and_then(|e| e.mode) else {
+        let Some(mode) = pane.known().find(|e| e.path == *path).and_then(|e| e.mode) else {
             if let Some(pane) = self.pane_mut(tab, true) {
                 pane.error = Some("The permissions of this item are not known.".into());
             }
@@ -213,7 +218,7 @@ impl Workspace {
                     return self.close_file_dialog(window, cx);
                 }
                 let pane = if *remote { &t.remote } else { &t.local };
-                if pane.entries.iter().any(|e| e.name == name) {
+                if *dir == pane.dir && pane.entries.iter().any(|e| e.name == name) {
                     return self.set_dialog_error(&format!("{name} already exists"), cx);
                 }
                 let (op, dir) = (*op, dir.clone());
