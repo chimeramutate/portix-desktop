@@ -53,6 +53,10 @@ pub struct Profile {
     /// Where the remote Files pane starts; empty means the login folder.
     #[serde(default, rename = "defaultPath")]
     pub default_path: String,
+    /// The OS logo the Flutter app picked after connecting, e.g.
+    /// `assets/icons/os/ubuntu-linux.svg`; empty until then.
+    #[serde(default)]
+    pub os_icon_asset: String,
 }
 
 pub const SAVED_PASSWORD: &str = "Saved password";

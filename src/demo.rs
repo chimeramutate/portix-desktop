@@ -74,15 +74,15 @@ fn next_id(kind: &str) -> String {
 }
 
 const PROFILES: &str = r#"[
-  {"id":"demo-web","name":"web-1","group":"Production","color":"green","host":"web-1.demo.internal","port":22,
+  {"id":"demo-web","osIconAsset":"assets/icons/os/ubuntu-linux.svg","name":"web-1","group":"Production","color":"green","host":"web-1.demo.internal","port":22,
    "username":"deploy","authMethod":"sshKey","credentialLabel":"","tags":["nginx","frontend"],"defaultPath":"/var/www"},
-  {"id":"demo-db","name":"db-primary","group":"Production","color":"blue","host":"db-1.demo.internal","port":22,
+  {"id":"demo-db","osIconAsset":"assets/icons/os/debian-linux.svg","name":"db-primary","group":"Production","color":"blue","host":"db-1.demo.internal","port":22,
    "username":"postgres","authMethod":"password","credentialLabel":"","tags":["postgres"],"defaultPath":""},
-  {"id":"demo-bastion","name":"bastion","group":"Production","color":"amber","host":"bastion.demo.internal","port":2222,
+  {"id":"demo-bastion","osIconAsset":"assets/icons/os/linux.svg","name":"bastion","group":"Production","color":"amber","host":"bastion.demo.internal","port":2222,
    "username":"ops","authMethod":"sshKey","credentialLabel":"","tags":[],"defaultPath":""},
-  {"id":"demo-api","name":"api-internal","group":"Production","color":"cyan","host":"api.demo.internal","port":22,
+  {"id":"demo-api","osIconAsset":"assets/icons/os/redhat-linux.svg","name":"api-internal","group":"Production","color":"cyan","host":"api.demo.internal","port":22,
    "username":"deploy","authMethod":"sshKey","credentialLabel":"","tags":["via bastion"],"jumpProfileId":"demo-bastion","defaultPath":""},
-  {"id":"demo-staging","name":"staging-1","group":"Staging","color":"green","host":"staging-1.demo.internal","port":22,
+  {"id":"demo-staging","osIconAsset":"","name":"staging-1","group":"Staging","color":"green","host":"staging-1.demo.internal","port":22,
    "username":"deploy","authMethod":"sshKey","credentialLabel":"","tags":["new host key"],"defaultPath":""},
   {"id":"demo-legacy","name":"legacy-box","group":"Staging","color":"pink","host":"legacy.demo.internal","port":22,
    "username":"admin","authMethod":"password","credentialLabel":"","tags":["offline"],"defaultPath":""}
