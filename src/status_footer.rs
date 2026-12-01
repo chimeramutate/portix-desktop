@@ -108,6 +108,22 @@ fn fetch(id: String) -> tokio::task::JoinHandle<Result<anyhow::Result<RemoteSyst
 }
 
 impl Workspace {
+    /// Flutter's ProfileOsDetected: the profile behind `ssh_id` gets the logo
+    /// for `os`, written to profiles.json only when it changes.
+    // ponytail: a profile panel save running at the same moment can overwrite
+    // this write; the logo then comes back on the next connect.
+    fn os_detected(&mut self, ssh_id: &str, os: &str) {
+        if os.trim().is_empty() {
+            return;
+        }
+        let Some(id) = self.sessions.iter().find(|s| s.ssh_id == ssh_id).map(|s| s.profile_id.clone()) else { return };
+        let asset = crate::icons::os_icon_asset_for(os);
+        let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id && p.os_icon_asset != asset) else { return };
+        profile.os_icon_asset = asset.into();
+        let store = self.store.clone();
+        runtime().spawn_blocking(move || crate::store::set_field(&store, &id, "osIconAsset", asset));
+    }
+
     /// Starts, restarts or stops the poll so it follows the visible session.
     /// Called every render; only acts when the wanted session changed.
     pub(crate) fn sync_footer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -124,10 +140,12 @@ impl Workspace {
         self.poll = want.map(|id| {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    let id = id.clone();
-                    let footer = footer_from(fetch(id).await);
+                    let footer = footer_from(fetch(id.clone()).await);
                     if this
                         .update(cx, |this, cx| {
+                            if let Footer::Ready(s) = &footer {
+                                this.os_detected(&id, &s.os);
+                            }
                             this.footer = footer;
                             cx.notify();
                         })

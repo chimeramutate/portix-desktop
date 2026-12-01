@@ -53,6 +53,31 @@ fn svg(bytes: &[u8]) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, bgr(&String::from_utf8_lossy(bytes)).into_bytes()))
 }
 
+/// Flutter's `osIconAssetFor`: the logo for an OS name from a system snapshot.
+pub fn os_icon_asset_for(os: &str) -> &'static str {
+    let os = os.to_lowercase();
+    let has = |s: &str| os.contains(s);
+    if has("ubuntu") {
+        "assets/icons/os/ubuntu-linux.svg"
+    } else if has("debian") {
+        "assets/icons/os/debian-linux.svg"
+    } else if has("fedora") {
+        "assets/icons/os/fedora-linux.svg"
+    } else if has("centos") {
+        "assets/icons/os/centos-linux.svg"
+    } else if has("red hat") || has("redhat") {
+        "assets/icons/os/redhat-linux.svg"
+    } else if has("arch") {
+        "assets/icons/os/arch-linux.svg"
+    } else if has("windows") {
+        "assets/icons/os/windows.svg"
+    } else if has("darwin") || has("mac") || has("apple") {
+        "assets/icons/os/apple.svg"
+    } else {
+        "assets/icons/os/linux.svg"
+    }
+}
+
 /// The logo for `asset`; None when it is empty or not one of Flutter's.
 pub fn os_logo(asset: &str) -> Option<Arc<Image>> {
     static LOGOS: OnceLock<Vec<(&str, Arc<Image>)>> = OnceLock::new();
@@ -143,6 +168,15 @@ mod tests {
         assert!(os_logo("assets/icons/os/windows.svg").is_some());
         assert!(os_logo("").is_none());
         assert!(os_logo("assets/icons/os/plan9.svg").is_none());
+    }
+
+    #[test]
+    fn os_names_map_like_flutter() {
+        assert_eq!(os_icon_asset_for("Ubuntu 24.04 LTS"), "assets/icons/os/ubuntu-linux.svg");
+        assert_eq!(os_icon_asset_for("Red Hat Enterprise Linux 9"), "assets/icons/os/redhat-linux.svg");
+        assert_eq!(os_icon_asset_for("Darwin 25.5"), "assets/icons/os/apple.svg");
+        assert_eq!(os_icon_asset_for("Alpine Linux"), "assets/icons/os/linux.svg");
+        assert!(os_logo(os_icon_asset_for("Arch Linux")).is_some());
     }
 
     #[test]

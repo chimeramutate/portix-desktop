@@ -83,6 +83,16 @@ pub fn remove(list: &mut Vec<Value>, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Sets one field of profile `id` in the file; a profile that is gone is left alone.
+pub fn set_field(path: &Path, id: &str, key: &str, value: &str) -> Result<(), String> {
+    let mut list = read_raw(path)?;
+    let Some(i) = find(&list, id)? else { return Ok(()) };
+    if let Some(obj) = list[i].as_object_mut() {
+        obj.insert(key.into(), value.into());
+    }
+    write_atomic(path, &list)
+}
+
 pub fn write_atomic(path: &Path, list: &[Value]) -> Result<(), String> {
     let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -199,6 +209,18 @@ mod tests {
         assert_eq!(list[0]["lastUsedLabel"], "recently");
         assert_eq!(list[0]["osIconAsset"], "");
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn set_field_changes_one_key_only() {
+        let d = dir("set");
+        let p = d.join("profiles.json");
+        write_atomic(&p, &[json!({"id":"a","name":"A","extra":1}), json!({"id":"b"})]).unwrap();
+        set_field(&p, "a", "osIconAsset", "x.svg").unwrap();
+        set_field(&p, "gone", "osIconAsset", "y.svg").unwrap();
+        let back = read_raw(&p).unwrap();
+        assert_eq!(back[0], json!({"id":"a","name":"A","extra":1,"osIconAsset":"x.svg"}));
+        assert_eq!(back[1], json!({"id":"b"}));
     }
 
     #[test]

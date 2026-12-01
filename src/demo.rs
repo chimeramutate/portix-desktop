@@ -20,8 +20,8 @@ static ROOT: OnceLock<PathBuf> = OnceLock::new();
 /// Keychain stand-in: (profile id, secret), in memory only.
 static SECRETS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static TRUSTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Open terminal sessions and where their keystrokes go.
-static SHELLS: Mutex<Vec<(String, mpsc::UnboundedSender<Vec<u8>>)>> = Mutex::new(Vec::new());
+/// Open terminal sessions, where their keystrokes go, and the OS they report.
+static SHELLS: Mutex<Vec<(String, mpsc::UnboundedSender<Vec<u8>>, &'static str)>> = Mutex::new(Vec::new());
 static SFTP: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -30,6 +30,16 @@ const NEW_HOST: &str = "staging-1.demo.internal";
 /// Never answers.
 const DOWN_HOST: &str = "legacy.demo.internal";
 const REMOTE_HOME: &str = "/home/demo";
+
+/// The OS each sample server reports, so connecting keeps its logo.
+fn os_of(profile_id: &str) -> &'static str {
+    match profile_id {
+        "demo-db" => "Debian GNU/Linux 12",
+        "demo-bastion" => "Alpine Linux 3.20",
+        "demo-api" => "Red Hat Enterprise Linux 9.4",
+        _ => "Ubuntu 24.04 LTS",
+    }
+}
 
 pub fn on() -> bool {
     ROOT.get().is_some()
@@ -276,7 +286,7 @@ pub mod ssh {
         let (out_tx, output) = mpsc::channel(64);
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed) = oneshot::channel();
-        SHELLS.lock().unwrap().push((id.clone(), in_tx));
+        SHELLS.lock().unwrap().push((id.clone(), in_tx, os_of(&profile.id)));
         let host = profile.host.split('.').next().unwrap_or_default().to_owned();
         tokio::spawn(shell(profile.username.clone(), host, in_rx, out_tx, closed_tx));
         let info = SessionInfo { id, profile_id: profile.id.clone(), status: ConnectionStatus::Connected };
@@ -288,7 +298,7 @@ pub mod ssh {
         if !on() {
             return real::disconnect(id).await;
         }
-        SHELLS.lock().unwrap().retain(|(i, _)| *i != id);
+        SHELLS.lock().unwrap().retain(|(i, ..)| *i != id);
         Ok(())
     }
 
@@ -297,7 +307,7 @@ pub mod ssh {
             return real::send_terminal_input(id, data).await;
         }
         let shells = SHELLS.lock().unwrap();
-        let (_, tx) = shells.iter().find(|(i, _)| *i == id).ok_or(PortixError::SessionNotFound(id.clone()))?;
+        let (_, tx, _) = shells.iter().find(|(i, ..)| *i == id).ok_or(PortixError::SessionNotFound(id.clone()))?;
         Ok(tx.send(data)?)
     }
 
@@ -309,9 +319,11 @@ pub mod ssh {
         if !on() {
             return real::remote_system_snapshot(id).await;
         }
+        let os = SHELLS.lock().unwrap().iter().find(|(i, ..)| *i == id).map(|(.., os)| *os);
+        let os = os.ok_or(PortixError::SessionNotFound(id))?;
         let gb = 1u64 << 30;
         Ok(RemoteSystemSnapshot {
-            os: "Ubuntu 24.04 LTS".into(),
+            os: os.into(),
             hostname: "demo".into(),
             uptime: " 10:00:00 up 12 days,  3:04,  1 user,  load average: 0.12".into(),
             memory: String::new(),
