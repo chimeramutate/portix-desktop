@@ -460,7 +460,7 @@ fn set_dock_icon() {
     use cocoa::appkit::{NSApp, NSApplication, NSImage};
     use cocoa::base::{id, nil};
     use cocoa::foundation::NSData;
-    const ICON: &[u8] = include_bytes!("../assets/app-icon/portix.png");
+    const ICON: &[u8] = include_bytes!("../assets/app-icon/portix-1024.png");
     // SAFETY: on the main thread once NSApp exists; a nil image (bad data) is ignored.
     unsafe {
         let data: id = NSData::dataWithBytes_length_(nil, ICON.as_ptr().cast(), ICON.len() as u64);

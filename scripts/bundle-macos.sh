@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds target/release/Portix.app: the release binary, Info.plist and icon.
-# The icon is assets/app-icon/portix.png, the Flutter app's portix_launcher.png,
+# The icon is assets/app-icon/portix-1024.png (transparent background),
 # turned into an .icns here with the macOS tools sips and iconutil.
 # Usage: scripts/bundle-macos.sh
 set -eu
@@ -16,9 +16,9 @@ cp target/release/portix "$app/Contents/MacOS/portix"
 iconset=$(mktemp -d)/portix.iconset
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
-  sips -z $size $size assets/app-icon/portix.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z $size $size assets/app-icon/portix-1024.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))
-  sips -z $double $double assets/app-icon/portix.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  sips -z $double $double assets/app-icon/portix-1024.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/portix.icns"
 rm -rf "$(dirname "$iconset")"
