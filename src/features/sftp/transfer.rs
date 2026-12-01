@@ -1,6 +1,6 @@
 use super::*;
-use crate::transfer_run;
-use crate::local_fs;
+use crate::infra::transfer_run;
+use crate::infra::local_fs;
 
 impl Workspace {
     /// Queues `sources` into the target pane's folder; names already there ask first.

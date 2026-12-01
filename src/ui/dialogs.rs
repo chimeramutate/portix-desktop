@@ -7,8 +7,8 @@ use portix_ssh::infrastructure::keyboard_interactive::PendingPrompts;
 use portix_ui::{self as ui, Palette, gpui};
 use gpui::{ClickEvent, Context, Entity, EventEmitter, FontWeight, SharedString, div, prelude::*, px, rgb};
 
-use crate::form_widgets;
-use crate::text_input::TextInput;
+use crate::ui::form_widgets;
+use crate::ui::text_input::TextInput;
 
 /// No Debug: the inputs hold secrets.
 pub enum Dialog {

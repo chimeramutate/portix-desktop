@@ -7,9 +7,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::profiles::Profile;
+use crate::domain::profiles::{Fields, Profile};
 
-pub type Fields = serde_json::Map<String, Value>;
 
 #[derive(Debug, PartialEq)]
 pub enum Saved {

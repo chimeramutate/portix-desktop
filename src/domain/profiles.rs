@@ -58,6 +58,9 @@ pub struct Profile {
     pub os_icon_asset: String,
 }
 
+/// Raw profile fields, as written to profiles.json.
+pub type Fields = serde_json::Map<String, serde_json::Value>;
+
 pub const SAVED_PASSWORD: &str = "Saved password";
 
 impl Profile {

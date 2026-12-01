@@ -1,28 +1,15 @@
+//! Portix desktop. Layers, inner to outer:
+//! - `domain`: the rules, as plain data and functions;
+//! - `infra`: disk, network, Keychain, local apps;
+//! - `ui`: shared widgets;
+//! - `features`: the Profiles, Terminals and Files screens;
+//! - `workspace`: the window that holds them, and `app`: startup.
+
 mod app;
-mod apps;
-mod connect;
-mod demo;
-mod dialogs;
-mod editors;
-mod files;
-mod find_bar;
-mod form_widgets;
-mod icons;
-mod keychain;
-mod local_fs;
-mod profile_form;
-mod profile_panel;
-mod profiles;
-mod profiles_view;
-mod runtime;
-mod sftp_view;
-mod ssh_flow;
-mod status_footer;
-mod store;
-mod text_diff;
-mod text_input;
-mod transfer_run;
-mod transfers;
+mod domain;
+mod features;
+mod infra;
+mod ui;
 mod workspace;
 
 fn main() {

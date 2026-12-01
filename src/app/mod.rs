@@ -7,14 +7,14 @@ mod menus;
 use portix_ui::{self as ui, gpui};
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 
-use crate::demo;
+use crate::infra::backend;
 use crate::workspace::{self, Workspace};
 
 pub fn run() {
     if std::env::args().any(|a| a == "--demo") {
-        demo::enable().expect("could not create the demo folder");
+        backend::enable().expect("could not create the demo folder");
     }
-    let store = demo::home().unwrap_or_default().join(".portix/profiles.json");
+    let store = backend::home().unwrap_or_default().join(".portix/profiles.json");
 
     ui::application().run(move |cx: &mut App| {
         dock::set_icon();

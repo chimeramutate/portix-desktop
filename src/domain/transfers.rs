@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::files::{Entry, base_name};
+use crate::domain::files::{Entry, base_name};
 
 /// How long finished jobs stay in the list once nothing is left to do.
 pub const CLEAR_AFTER: Duration = Duration::from_secs(20);
@@ -165,8 +165,8 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn e(name: &str, dir: bool) -> crate::files::Entry {
-        crate::files::Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None }
+    fn e(name: &str, dir: bool) -> crate::domain::files::Entry {
+        crate::domain::files::Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None }
     }
 
     fn push(q: &mut Queue, tab: u64, sid: &str) -> u64 {

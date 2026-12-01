@@ -12,17 +12,17 @@ use gpui::{
     div, prelude::*, px, rgb,
 };
 
-use crate::runtime::runtime;
-use crate::form_widgets::{button, checkbox, chip, dropdown, field, section, segmented, swatches};
-use crate::profile_form::{
+use crate::infra::runtime::runtime;
+use crate::ui::form_widgets::{button, checkbox, chip, dropdown, field, section, segmented, swatches};
+use crate::domain::profile_form::{
     Draft, dependents_notice, is_dirty, jump_dependents, jump_options, parse_tags, valid_key_name,
 };
-use crate::profiles::{AuthMethod, Profile};
-use crate::store::{self, Fields, Saved};
-use crate::text_input::TextInput;
+use crate::domain::profiles::{AuthMethod, Fields, Profile};
+use crate::infra::store::{self, Saved};
+use crate::ui::text_input::TextInput;
 use crate::app::actions::PanelCancel;
-use crate::keychain;
-use crate::local_fs::list_keypairs;
+use crate::infra::keychain;
+use crate::infra::local_fs::list_keypairs;
 use crate::workspace::Workspace;
 
 pub const PANEL_WIDTH: f32 = 380.;
@@ -115,7 +115,7 @@ impl ProfilePanel {
 }
 
 fn ssh_dir() -> PathBuf {
-    crate::demo::home().unwrap_or_default().join(".ssh")
+    crate::infra::backend::home().unwrap_or_default().join(".ssh")
 }
 
 fn now_micros() -> u128 {

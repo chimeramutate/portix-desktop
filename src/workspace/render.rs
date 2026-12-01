@@ -5,10 +5,11 @@ use gpui::{ClickEvent, Context, FontWeight, Render, Window, WindowControlArea, d
 
 use super::{View, Workspace, title};
 use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
-use crate::dialogs::{self, DialogEvent};
-use crate::form_widgets::button;
-use crate::profile_panel::PANEL_WIDTH;
-use crate::{find_bar, ssh_flow};
+use crate::ui::dialogs::{self, DialogEvent};
+use crate::ui::form_widgets::button;
+use crate::features::profiles::panel::PANEL_WIDTH;
+use crate::features::terminals::find_bar;
+use crate::features::session;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -96,7 +97,7 @@ impl Render for Workspace {
             .children(self.render_file_dialog(p, cx))
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
-                let (cancel, primary) = ssh_flow::dialog_keys(asking);
+                let (cancel, primary) = session::dialog_keys(asking);
                 div()
                     .key_context("Dialog")
                     .track_focus(&self.dialog_focus)

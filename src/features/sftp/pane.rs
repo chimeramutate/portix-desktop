@@ -179,7 +179,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
             .children(status.map(|(msg, err)| div().px_2().py_1().text_color(rgb(if err { p.danger } else { p.muted })).child(msg)))
             .children(rows.into_iter().enumerate().map(|(ix, e)| {
                 let selected = pane.selected.contains(&e.path);
-                let icon = gpui::img(crate::icons::file_icon(&e.name, e.is_dir)).size(px(16.)).flex_none();
+                let icon = gpui::img(crate::ui::icons::file_icon(&e.name, e.is_dir)).size(px(16.)).flex_none();
                 let name = div()
                     .flex()
                     .items_center()

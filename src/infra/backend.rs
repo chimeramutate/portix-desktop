@@ -17,9 +17,9 @@ use portix_ssh::domain::profile::SshProfile;
 use tokio::sync::{mpsc, oneshot};
 
 /// Remote listings as the panes show them.
-impl From<portix_ssh::domain::sftp::RemoteFileEntry> for crate::files::Entry {
+impl From<portix_ssh::domain::sftp::RemoteFileEntry> for crate::domain::files::Entry {
     fn from(e: portix_ssh::domain::sftp::RemoteFileEntry) -> Self {
-        crate::files::Entry {
+        crate::domain::files::Entry {
             name: e.name,
             path: e.path,
             is_dir: e.is_directory,
@@ -370,7 +370,8 @@ pub mod ssh {
 
 pub mod sftp {
     use super::*;
-    use crate::{files, local_fs};
+    use crate::domain::files;
+    use crate::infra::local_fs;
     use portix_ssh::api::sftp as real;
     use portix_ssh::domain::sftp::{RemoteFileEntry, TransferProgress};
     use std::os::unix::fs::PermissionsExt;
@@ -581,11 +582,11 @@ mod tests {
     fn sample_profiles_are_valid() {
         let dir = std::env::temp_dir().join(format!("portix-demo-test-{}", std::process::id()));
         seed(&dir).unwrap();
-        let all = crate::store::load_profiles(&dir.join("home/.portix/profiles.json")).unwrap();
+        let all = crate::infra::store::load_profiles(&dir.join("home/.portix/profiles.json")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(all.len(), 6);
         for p in &all {
-            crate::connect::build(p, &all, &Default::default()).unwrap_or_else(|e| panic!("{}: {e}", p.name));
+            crate::domain::connect::build(p, &all, &Default::default()).unwrap_or_else(|e| panic!("{}: {e}", p.name));
         }
     }
 }

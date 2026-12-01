@@ -1,10 +1,10 @@
 use super::*;
-use crate::local_fs;
+use crate::infra::local_fs;
 
 /// The diff in a scrolling monospace box. Lines keep their `+` / `-` marks,
 /// so the change shows without relying on color.
-fn diff_view(d: &crate::text_diff::TextDiff, p: &Palette) -> gpui::AnyElement {
-    use crate::text_diff::Kind;
+fn diff_view(d: &crate::domain::text_diff::TextDiff, p: &Palette) -> gpui::AnyElement {
+    use crate::domain::text_diff::Kind;
     let rows = d.lines.iter().map(|(kind, text)| {
         let (mark, color) = match kind {
             Kind::Added => ("+ ", p.green),
@@ -349,7 +349,7 @@ impl Workspace {
                 } else {
                     let dir = dir.clone();
                     local_op(move || {
-                        let target = local_target(&target, &dir, &crate::demo::home().unwrap_or_default());
+                        let target = local_target(&target, &dir, &crate::infra::backend::home().unwrap_or_default());
                         sources.iter().try_for_each(|s| local_fs::rename_local(Path::new(s), &target.join(base_name(s))))
                     })
                 };

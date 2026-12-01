@@ -11,15 +11,15 @@ include!(concat!(env!("OUT_DIR"), "/file_icons.rs"));
 
 /// The OS logos, by the file name `osIconAsset` ends with.
 const OS_ICONS: [(&str, &[u8]); 9] = [
-    ("apple.svg", include_bytes!("../assets/os/apple.svg")),
-    ("arch-linux.svg", include_bytes!("../assets/os/arch-linux.svg")),
-    ("centos-linux.svg", include_bytes!("../assets/os/centos-linux.svg")),
-    ("debian-linux.svg", include_bytes!("../assets/os/debian-linux.svg")),
-    ("fedora-linux.svg", include_bytes!("../assets/os/fedora-linux.svg")),
-    ("linux.svg", include_bytes!("../assets/os/linux.svg")),
-    ("redhat-linux.svg", include_bytes!("../assets/os/redhat-linux.svg")),
-    ("ubuntu-linux.svg", include_bytes!("../assets/os/ubuntu-linux.svg")),
-    ("windows.svg", include_bytes!("../assets/os/windows.svg")),
+    ("apple.svg", include_bytes!("../../assets/os/apple.svg")),
+    ("arch-linux.svg", include_bytes!("../../assets/os/arch-linux.svg")),
+    ("centos-linux.svg", include_bytes!("../../assets/os/centos-linux.svg")),
+    ("debian-linux.svg", include_bytes!("../../assets/os/debian-linux.svg")),
+    ("fedora-linux.svg", include_bytes!("../../assets/os/fedora-linux.svg")),
+    ("linux.svg", include_bytes!("../../assets/os/linux.svg")),
+    ("redhat-linux.svg", include_bytes!("../../assets/os/redhat-linux.svg")),
+    ("ubuntu-linux.svg", include_bytes!("../../assets/os/ubuntu-linux.svg")),
+    ("windows.svg", include_bytes!("../../assets/os/windows.svg")),
 ];
 
 fn svg(bytes: &[u8]) -> Arc<Image> {
@@ -71,7 +71,7 @@ fn maps() -> &'static Maps {
     static MAPS: OnceLock<Maps> = OnceLock::new();
     MAPS.get_or_init(|| {
         let mut m = Maps::default();
-        for line in include_str!("../assets/files/icons.tsv").lines().filter(|l| !l.starts_with('#')) {
+        for line in include_str!("../../assets/files/icons.tsv").lines().filter(|l| !l.starts_with('#')) {
             let mut cols = line.split('\t');
             let (Some(kind), Some(key), Some(icon)) = (cols.next(), cols.next(), cols.next()) else { continue };
             let map = match kind {

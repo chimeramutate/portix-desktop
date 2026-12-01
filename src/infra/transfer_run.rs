@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use portix_ssh::domain::errors::PortixError;
 
-use crate::demo::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
-use crate::files::{Entry, base_name, join_remote};
-use crate::transfers::{Direction, Job, Progress};
+use crate::infra::backend::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
+use crate::domain::files::{Entry, base_name, join_remote};
+use crate::domain::transfers::{Direction, Job, Progress};
 
 /// Files and folders under `root`, depth-first, parents before children; symlinks skipped.
 pub fn local_tree(root: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
@@ -157,7 +157,7 @@ async fn download(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> an
             None => sftp_list(id.clone(), remote).await?,
         };
         let mut ents: Vec<Entry> = listing.into_iter().map(Entry::from).filter(|e| e.name != "." && e.name != "..").collect();
-        crate::files::sort_entries(&mut ents);
+        crate::domain::files::sort_entries(&mut ents);
         // Reversed so the stack pops folders in name order.
         for e in ents.into_iter().rev() {
             if e.is_dir {
@@ -189,7 +189,7 @@ async fn download_file(job: &Job, remote: String, local: PathBuf, progress: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfers::Queue;
+    use crate::domain::transfers::Queue;
     #[test]
     fn local_target_must_be_absent() {
         let r = std::env::temp_dir().join(format!("portix-transfers-absent-{}", std::process::id()));
@@ -198,7 +198,7 @@ mod tests {
         std::fs::write(r.join("a.txt"), "x").unwrap();
         std::os::unix::fs::symlink(r.join("nowhere"), r.join("dangling")).unwrap();
         let dir = r.to_string_lossy().into_owned();
-        let rt = crate::runtime::runtime();
+        let rt = crate::infra::runtime::runtime();
         let taken = rt.block_on(local_absent(dir.clone(), "a.txt".into()));
         let dangling = rt.block_on(local_absent(dir.clone(), "dangling".into()));
         let free = rt.block_on(local_absent(dir, "b.txt".into()));
@@ -216,7 +216,7 @@ mod tests {
         let mut q = Queue::default();
         q.push(0, "none".into(), Direction::Upload, r.join("ln").to_string_lossy().into_owned(), "/r".into(), true);
         let job = q.jobs[0].clone();
-        let got = crate::runtime::runtime().block_on(run(job, |_| {}));
+        let got = crate::infra::runtime::runtime().block_on(run(job, |_| {}));
         std::fs::remove_dir_all(&r).unwrap();
         assert_eq!(got, Err("ln is a symlink".into()));
     }

@@ -4,10 +4,10 @@ use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{ClickEvent, Context, FontWeight, Window, div, img, prelude::*, px, rgb};
 
 use crate::app::actions::{Down, EditProfile, Left, NewProfile, Open, Right, Up};
-use crate::form_widgets::{button, profile_color};
-use crate::icons::os_logo;
-use crate::profiles::Profile;
-use crate::ssh_flow;
+use crate::ui::form_widgets::{button, profile_color};
+use crate::ui::icons::os_logo;
+use crate::domain::profiles::Profile;
+use crate::features::session;
 use crate::workspace::{Workspace, title};
 
 /// Flutter's ProfileOsIcon: the OS logo on a card tile, or the colored server icon.
@@ -172,7 +172,7 @@ impl Workspace {
                                     move |this, _: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
-                                            let kind = ssh_flow::ConnectKind::Sftp { reconnect: None, from: None };
+                                            let kind = session::ConnectKind::Sftp { reconnect: None, from: None };
                                             this.connect_profile_as(profile, kind, window, cx);
                                         }
                                     },

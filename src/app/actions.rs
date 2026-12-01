@@ -2,7 +2,7 @@
 
 use portix_ui::gpui::{self, App, KeyBinding, actions};
 
-use crate::text_input;
+use crate::ui::text_input;
 
 actions!(
     portix,

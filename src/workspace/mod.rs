@@ -10,13 +10,17 @@ use std::path::PathBuf;
 use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
 
-use crate::connect::Attempts;
-use crate::dialogs::DialogEvent;
-use crate::profile_panel::ProfilePanel;
-use crate::profiles::Profile;
-use crate::store;
-use crate::ssh_flow::Asking;
-use crate::{demo, find_bar, sftp_view, status_footer, transfers};
+use crate::domain::connect::Attempts;
+use crate::ui::dialogs::DialogEvent;
+use crate::features::profiles::panel::ProfilePanel;
+use crate::domain::profiles::Profile;
+use crate::infra::store;
+use crate::features::session::Asking;
+use crate::infra::backend;
+use crate::features::terminals::find_bar;
+use crate::features::sftp;
+use crate::features::terminals::footer;
+use crate::domain::transfers;
 
 pub use terminals::font_size;
 
@@ -24,7 +28,7 @@ const TITLE: &str = "SSH profiles";
 
 /// The visible title says when nothing on screen is real.
 pub fn title() -> &'static str {
-    if demo::on() { "SSH profiles (demo)" } else { TITLE }
+    if backend::on() { "SSH profiles (demo)" } else { TITLE }
 }
 
 pub fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
@@ -57,8 +61,8 @@ pub struct FilesTab {
     pub name: String,
     pub profile_id: String,
     pub sftp_id: String,
-    pub local: sftp_view::Pane,
-    pub remote: sftp_view::Pane,
+    pub local: sftp::Pane,
+    pub remote: sftp::Pane,
     /// The pane clicked last; file actions work on its selection.
     pub focused_remote: bool,
     /// The remote session is gone: the remote pane offers Reconnect.
@@ -90,12 +94,12 @@ pub struct Workspace {
     pub(crate) next_files_id: u64,
     pub(crate) queue: transfers::Queue,
     /// Files view dialogs, first one shown; the rest wait their turn.
-    pub(crate) file_dialogs: Vec<sftp_view::FileDialog>,
+    pub(crate) file_dialogs: Vec<sftp::FileDialog>,
     /// Remote files open in local apps, watched for saves.
-    pub(crate) edits: Vec<sftp_view::EditCopy>,
+    pub(crate) edits: Vec<sftp::EditCopy>,
     pub(crate) next_edit_id: u64,
     /// The Files right-click menu, when open.
-    pub(crate) file_menu: Option<sftp_view::FileMenu>,
+    pub(crate) file_menu: Option<sftp::FileMenu>,
     pub(crate) menu_focus: FocusHandle,
     /// (title, detail) of the last failed open.
     pub(crate) open_error: Option<(String, String)>,
@@ -106,7 +110,7 @@ pub struct Workspace {
     pub(crate) dialog_focus: FocusHandle,
     /// The profile side panel; kept across view and group switches.
     pub(crate) panel: Option<ProfilePanel>,
-    pub(crate) footer: status_footer::Footer,
+    pub(crate) footer: footer::Footer,
     /// ssh id the footer poll is for.
     pub(crate) polled: Option<String>,
     pub(crate) poll: Option<gpui::Task<()>>,
@@ -152,7 +156,7 @@ impl Workspace {
             asking: None,
             dialog_focus: cx.focus_handle(),
             panel: None,
-            footer: status_footer::Footer::Loading,
+            footer: footer::Footer::Loading,
             polled: None,
             poll: None,
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),

@@ -4,7 +4,7 @@ use std::path::Path;
 use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::profile::SshProfile;
 
-use crate::profiles::{AuthMethod, Profile};
+use crate::domain::profiles::{AuthMethod, Profile};
 
 /// A usable Keychain secret; a failed, missing or empty read means ask instead.
 pub fn saved_secret(read: Result<Option<String>, String>) -> Option<String> {
@@ -535,7 +535,7 @@ mod tests {
 
     #[test]
     fn no_secret_logging() {
-        for src in [include_str!("connect.rs"), include_str!("keychain.rs"), include_str!("ssh_flow.rs"), include_str!("store.rs"), include_str!("profile_form.rs")] {
+        for src in [include_str!("connect.rs"), include_str!("../infra/keychain.rs"), include_str!("../features/session.rs"), include_str!("../infra/store.rs"), include_str!("profile_form.rs")] {
             for needle in [concat!("print", "ln!"), concat!("eprint", "ln!"), concat!("db", "g!"), concat!("lo", "g::")] {
                 // At a word start only, so a path like `Dialog::X` is no hit.
                 let hit = src

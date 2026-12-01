@@ -1,9 +1,9 @@
 
 use serde_json::{Value, json};
 
-use crate::connect;
-use crate::profiles::{AuthMethod, Profile, SAVED_PASSWORD};
-use crate::store::Fields;
+use crate::domain::connect;
+use crate::domain::profiles::{AuthMethod, Profile, SAVED_PASSWORD};
+use crate::domain::profiles::Fields;
 
 /// Holds no secret: the password lives only in the TextInput.
 #[derive(Clone, PartialEq, Debug, Default)]

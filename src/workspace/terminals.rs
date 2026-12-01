@@ -4,7 +4,7 @@ use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{Context, Focusable, Window, div, prelude::*, px, rgb};
 
 use super::{Workspace, profile_for};
-use crate::ssh_flow;
+use crate::features::session;
 
 /// Terminal font size from profiles.json; 0, negative, NaN or huge sizes hang the UI.
 pub fn font_size(size: Option<f32>) -> f32 {
@@ -17,7 +17,7 @@ impl Workspace {
         if ix >= self.sessions.len() {
             return;
         }
-        ssh_flow::disconnect(self.sessions.remove(ix).ssh_id);
+        session::disconnect(self.sessions.remove(ix).ssh_id);
         if self.sessions.is_empty() {
             self.show_profiles(window, cx);
             return;
@@ -104,7 +104,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::Profile;
+    use crate::domain::profiles::Profile;
 
     #[test]
     fn profile_for_finds_by_id() {
