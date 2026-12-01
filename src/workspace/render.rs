@@ -1,14 +1,13 @@
 //! The window's layout: top bar, rail, side panel, the active view, and dialogs on top.
 
 use portix_ui::{self as ui, gpui};
-use gpui::{ClickEvent, Context, FontWeight, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, FontWeight, MouseButton, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
 
 use super::{View, Workspace, title};
 use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::button;
 use crate::features::ssh::profiles::panel::PANEL_WIDTH;
-use crate::features::ssh::terminals::find_bar;
 use crate::features::ssh::session;
 
 impl Render for Workspace {
@@ -29,6 +28,12 @@ impl Render for Workspace {
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
             .key_context("Workspace")
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.resizing {
+                    this.resizing = false;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 this.shutdown();
                 cx.quit();
@@ -83,9 +88,7 @@ impl Render for Workspace {
                             .flex_col()
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
-                                Some(s) if terminals => {
-                                    find_bar::terminal(s, p, &self.footer, cx)
-                                }
+                                Some(_) if terminals => self.terminals_view(p, cx),
                                 _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
                                     self.files_view(&self.files[self.active_files], p, cx)
                                 }

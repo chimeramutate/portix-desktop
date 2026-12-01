@@ -5,3 +5,4 @@
 pub mod connect;
 pub mod profile_form;
 pub mod profiles;
+pub mod split;

@@ -14,6 +14,7 @@ use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
 use crate::features::ssh::profiles::panel::ProfilePanel;
 use crate::domain::ssh::profiles::Profile;
+use crate::domain::ssh::split;
 use crate::infra::ssh::store;
 use crate::features::ssh::session::Asking;
 use crate::infra::ssh::backend;
@@ -89,6 +90,10 @@ pub struct Workspace {
     pub(crate) view: View,
     pub(crate) sessions: Vec<TermSession>,
     pub(crate) active_session: usize,
+    /// Sessions shown side by side.
+    pub(crate) groups: split::Groups,
+    /// A divider is being dragged; drop strips stay hidden.
+    pub(crate) resizing: bool,
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
     pub(crate) next_files_id: u64,
@@ -142,6 +147,8 @@ impl Workspace {
             view: View::Profiles,
             sessions: Vec::new(),
             active_session: 0,
+            groups: split::Groups::default(),
+            resizing: false,
             files: Vec::new(),
             active_files: 0,
             next_files_id: 0,

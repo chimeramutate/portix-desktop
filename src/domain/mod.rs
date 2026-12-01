@@ -17,6 +17,7 @@ mod tests {
             ("sftp/files", include_str!("sftp/files.rs")),
             ("ssh/profile_form", include_str!("ssh/profile_form.rs")),
             ("ssh/profiles", include_str!("ssh/profiles.rs")),
+            ("ssh/split", include_str!("ssh/split.rs")),
             ("sftp/text_diff", include_str!("sftp/text_diff.rs")),
             ("sftp/transfers", include_str!("sftp/transfers.rs")),
         ];
