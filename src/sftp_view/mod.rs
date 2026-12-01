@@ -113,7 +113,7 @@ pub enum FileDialog {
     /// A remote file the default app might run as a program.
     Runnable { tab: u64, file: Entry, editor: crate::editors::Editor },
     /// A watched copy was saved: write it over the remote file?
-    Upload { tab: u64, edit: u64, name: String, remote_path: String, error: Option<String>, busy: bool },
+    Upload { tab: u64, edit: u64, name: String, remote_path: String, diff: crate::text_diff::TextDiff, error: Option<String>, busy: bool },
 }
 
 impl FileDialog {

@@ -1,5 +1,38 @@
 use super::*;
 
+/// The diff in a scrolling monospace box. Lines keep their `+` / `-` marks,
+/// so the change shows without relying on color.
+fn diff_view(d: &crate::text_diff::TextDiff, p: &Palette) -> gpui::AnyElement {
+    use crate::text_diff::Kind;
+    let rows = d.lines.iter().map(|(kind, text)| {
+        let (mark, color) = match kind {
+            Kind::Added => ("+ ", p.green),
+            Kind::Removed => ("- ", p.danger),
+            Kind::Same => ("  ", p.text),
+            Kind::Note => ("", p.muted),
+        };
+        div().whitespace_nowrap().overflow_hidden().text_color(rgb(color)).child(format!("{mark}{text}"))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_sm().text_color(rgb(p.muted)).child(format!("+{} \u{2212}{}", d.added, d.removed)))
+        .child(
+            div()
+                .id("upload-diff")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .p_2()
+                .rounded(px(6.))
+                .bg(rgb(p.surface_dark))
+                .font_family("Menlo")
+                .text_xs()
+                .children(rows),
+        )
+        .into_any_element()
+}
+
 impl Workspace {
     pub(crate) fn render_file_dialog(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         // Both overlays track `dialog_focus`; the connect dialog goes first.
@@ -69,10 +102,10 @@ impl Workspace {
                 ],
                 Some("Open anyway"),
             ),
-            FileDialog::Upload { name, remote_path, error: e, .. } => {
+            FileDialog::Upload { name, remote_path, diff, error: e, .. } => {
                 cancel = "Not now";
                 let text = format!("{name} was saved in the editor. Write it over {remote_path} on the server?");
-                ("Upload changes?".into(), [Some(muted(text)), error(e)].into_iter().flatten().collect(), Some("Upload"))
+                ("Upload changes?".into(), [Some(muted(text)), Some(diff_view(diff, p)), error(e)].into_iter().flatten().collect(), Some("Upload"))
             }
         };
         let buttons = [Some((cancel, false)), primary.map(|p| (p, true))].into_iter().flatten().enumerate().map(|(ix, (label, confirm))| {

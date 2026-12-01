@@ -15,6 +15,7 @@ mod sftp_view;
 mod ssh_flow;
 mod status_footer;
 mod store;
+mod text_diff;
 mod text_input;
 mod transfers;
 

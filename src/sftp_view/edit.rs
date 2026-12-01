@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::editors::{self, Editor};
+use crate::text_diff;
 
 use super::*;
 
@@ -22,6 +23,8 @@ pub struct EditCopy {
     synced: SystemTime,
     /// Modified time last seen; a save the user has not uploaded leaves it ahead of `synced`.
     seen: SystemTime,
+    /// The text as last downloaded or uploaded, which the upload prompt diffs against; None if binary.
+    base: Option<String>,
     _watch: gpui::Task<()>,
 }
 
@@ -103,16 +106,17 @@ impl Workspace {
                         PathBuf::from(&file.path)
                     };
                     let at = modified(&local).map_err(|e| e.to_string())?;
+                    let base = if remote { std::fs::read(&local).ok().and_then(text_diff::as_text) } else { None };
                     let path = local.clone();
                     tokio::task::spawn_blocking(move || editors::open(editor, &path)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-                    Ok::<_, String>((local, at))
+                    Ok::<_, String>((local, at, base))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update_in(cx, |this, window, cx| {
                 let notice = match opened {
-                    Ok((local, at)) if remote => {
-                        this.watch_copy(tab, remote_path, local, at, window, cx);
+                    Ok((local, at, base)) if remote => {
+                        this.watch_copy(tab, remote_path, local, at, base, window, cx);
                         format!("Opened a temporary copy in {}. Save it to be asked whether to upload it.", editor.name)
                     }
                     Ok(_) => format!("Opened in {}.", editor.name),
@@ -127,34 +131,55 @@ impl Workspace {
         .detach();
     }
 
-    fn watch_copy(&mut self, tab: u64, remote_path: String, local: PathBuf, at: SystemTime, window: &mut Window, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn watch_copy(
+        &mut self,
+        tab: u64,
+        remote_path: String,
+        local: PathBuf,
+        at: SystemTime,
+        base: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_edit_id;
         self.next_edit_id += 1;
         let path = local.clone();
         let watch = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH).await;
-                let path = path.clone();
+                let p = path.clone();
                 // A copy deleted from disk ends its watch.
-                let Ok(Ok(now)) = runtime().spawn_blocking(move || modified(&path)).await else { return };
-                if this.update_in(cx, |this, window, cx| this.copy_saved(id, now, window, cx)).is_err() {
+                let Ok(Ok(now)) = runtime().spawn_blocking(move || modified(&p)).await else { return };
+                let Ok(saved) = this.update(cx, |this, _| this.copy_saved(id, now)) else { return };
+                let Some(base) = saved else { continue };
+                // Read and diffed off the UI thread; the dialog asks once per save.
+                let p = path.clone();
+                let diff = runtime()
+                    .spawn_blocking(move || text_diff::diff(base.as_deref(), std::fs::read(&p).ok().and_then(text_diff::as_text).as_deref()))
+                    .await;
+                let Ok(diff) = diff else { continue };
+                let shown = this.update_in(cx, |this, window, cx| {
+                    let Some(copy) = this.edits.iter().find(|c| c.id == id) else { return };
+                    let (tab, name, remote_path) = (copy.tab, base_name(&copy.remote_path), copy.remote_path.clone());
+                    this.push_file_dialog(FileDialog::Upload { tab, edit: id, name, remote_path, diff, error: None, busy: false }, window, cx);
+                });
+                if shown.is_err() {
                     return;
                 }
             }
         });
-        self.edits.push(EditCopy { id, tab, remote_path, local, synced: at, seen: at, _watch: watch });
+        self.edits.push(EditCopy { id, tab, remote_path, local, synced: at, seen: at, base, _watch: watch });
     }
 
-    /// A save the user has not answered for yet asks once.
-    fn copy_saved(&mut self, id: u64, now: SystemTime, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(copy) = self.edits.iter_mut().find(|c| c.id == id) else { return };
+    /// A new save: the text to diff it against. Each save asks once.
+    fn copy_saved(&mut self, id: u64, now: SystemTime) -> Option<Option<String>> {
+        let copy = self.edits.iter_mut().find(|c| c.id == id)?;
         if now == copy.seen {
-            return;
+            return None;
         }
         copy.seen = now;
-        let (tab, name) = (copy.tab, base_name(&copy.remote_path));
-        let remote_path = copy.remote_path.clone();
-        self.push_file_dialog(FileDialog::Upload { tab, edit: id, name, remote_path, error: None, busy: false }, window, cx);
+        Some(copy.base.clone())
     }
 
     /// Writes the copy over the remote file in place, so it keeps its owner and permissions.
@@ -171,16 +196,19 @@ impl Workspace {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
+            let text = text_diff::as_text(bytes.clone());
             sftp::sftp_write(sftp_id, remote_path, bytes).await.map_err(|e| sftp_error(e).to_string())?;
-            Ok::<_, String>(at)
+            Ok::<_, String>((at, text))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(at) => {
+                Ok((at, text)) => {
                     if let Some(c) = this.edits.iter_mut().find(|c| c.id == edit) {
                         c.synced = at;
                         c.seen = c.seen.max(at);
+                        // The next save diffs against what the server now has.
+                        c.base = text;
                     }
                     if let Some(t) = this.files.iter_mut().find(|t| t.id == tab) {
                         t.notice = Some(format!("Uploaded {name}."));
