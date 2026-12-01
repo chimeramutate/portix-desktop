@@ -119,6 +119,9 @@ struct Workspace {
     queue: transfers::Queue,
     /// Files view dialogs, first one shown; the rest wait their turn.
     file_dialogs: Vec<sftp_view::FileDialog>,
+    /// The Files right-click menu, when open.
+    file_menu: Option<sftp_view::FileMenu>,
+    menu_focus: FocusHandle,
     /// (title, detail) of the last failed open.
     open_error: Option<(String, String)>,
     attempts: Attempts,
@@ -165,6 +168,8 @@ impl Workspace {
             next_files_id: 0,
             queue: transfers::Queue::default(),
             file_dialogs: Vec::new(),
+            file_menu: None,
+            menu_focus: cx.focus_handle(),
             open_error: None,
             attempts: Attempts::default(),
             asking: None,
@@ -474,6 +479,10 @@ fn main() {
             KeyBinding::new("escape", DialogCancel, Some("Dialog")),
             KeyBinding::new("enter", DialogConfirm, Some("FileDialog")),
             KeyBinding::new("escape", DialogCancel, Some("FileDialog")),
+            KeyBinding::new("up", Up, Some("FileMenu")),
+            KeyBinding::new("down", Down, Some("FileMenu")),
+            KeyBinding::new("enter", DialogConfirm, Some("FileMenu")),
+            KeyBinding::new("escape", DialogCancel, Some("FileMenu")),
             KeyBinding::new("secondary-n", NewProfile, Some("ProfileGrid")),
             KeyBinding::new("secondary-e", EditProfile, Some("ProfileGrid")),
             KeyBinding::new("escape", PanelCancel, Some("ProfilePanel")),

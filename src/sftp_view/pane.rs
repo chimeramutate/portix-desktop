@@ -1,6 +1,5 @@
 use super::*;
 
-type Action = fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>);
 
 pub(super) fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
     let id = tab.id;
@@ -130,11 +129,18 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
             .text_sm()
             .when(pane.loading, |d| d.child(div().px_2().py_1().text_color(rgb(p.muted)).child("Loading\u{2026}")))
             .children(pane.error.clone().map(|e| div().px_2().py_1().text_color(rgb(p.danger)).child(e)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_file_menu(id, remote, None, event.position, window, cx)
+                }),
+            )
             .children(pane.entries.iter().enumerate().map(|(ix, e)| {
                 let selected = pane.selected.contains(&e.path);
                 let icon = gpui::img(crate::icons::file_icon(&e.name, e.is_dir)).size(px(16.)).flex_none();
                 let name = div().flex().items_center().gap_2().child(icon).child(div().truncate().child(e.name.clone()));
                 let entry = e.clone();
+                let menu_entry = e.clone();
                 // A selected row drags the whole selection.
                 let paths = if selected { pane.selected.clone() } else { vec![e.path.clone()] };
                 let preview = if paths.len() == 1 { e.name.clone() } else { format!("{} items", paths.len()) };
@@ -153,6 +159,14 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
                 .when(e.name != "..", |d| {
                     d.on_drag(dragged, move |_, _, _, cx| cx.new(|_| DragPreview(preview.clone())))
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        // The pane's own right-click (empty space) must not run too.
+                        cx.stop_propagation();
+                        this.open_file_menu(id, remote, Some(menu_entry.clone()), event.position, window, cx);
+                    }),
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() == 2 && entry.is_dir {
                         return this.load_pane(id, remote, entry.path.clone(), window, cx);

@@ -1,10 +1,14 @@
 //! The Files view: a tab per SFTP session, each with a local and a remote pane.
 
 mod dialog;
+mod menu;
 mod pane;
 mod transfer;
 
+pub use menu::FileMenu;
 use pane::{actions_row, pane_view};
+
+type Action = fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>);
 
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -376,6 +380,7 @@ impl Workspace {
             )
             .child(actions_row(tab, p, cx))
             .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))
+            .children(self.file_menu_view(tab, p, cx))
             .into_any_element()
     }
 
