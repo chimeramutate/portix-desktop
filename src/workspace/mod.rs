@@ -13,7 +13,8 @@ use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHa
 use crate::connect::Attempts;
 use crate::dialogs::DialogEvent;
 use crate::profile_panel::ProfilePanel;
-use crate::profiles::{self, Profile};
+use crate::profiles::Profile;
+use crate::store;
 use crate::ssh_flow::Asking;
 use crate::{demo, find_bar, sftp_view, status_footer, transfers};
 
@@ -117,7 +118,7 @@ impl EventEmitter<DialogEvent> for Workspace {}
 
 impl Workspace {
     pub fn new(store: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (profiles, load_error) = match profiles::load(&store) {
+        let (profiles, load_error) = match store::load_profiles(&store) {
             Ok(list) => (list, None),
             Err(e) => (Vec::new(), Some(e)),
         };

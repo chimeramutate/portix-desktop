@@ -14,7 +14,8 @@ use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui;
 use gpui::{AppContext, Context, Focusable, Window};
 
-use crate::connect::{self, Outcome, Secrets, runtime};
+use crate::connect::{self, Outcome, Secrets};
+use crate::runtime::runtime;
 use crate::dialogs::{self, Dialog, DialogEvent};
 use crate::profiles::{AuthMethod, Profile};
 use crate::text_input::TextInput;

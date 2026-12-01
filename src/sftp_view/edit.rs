@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::apps;
 use crate::editors::{self, Editor};
 use crate::text_diff;
 
@@ -55,7 +56,7 @@ impl Workspace {
         let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
         let [path] = pane.selected.as_slice() else { return };
         let Some(file) = pane.known().find(|e| e.path == *path && !e.is_dir).cloned() else { return };
-        let task = runtime().spawn_blocking(editors::installed);
+        let task = runtime().spawn_blocking(apps::installed);
         cx.spawn_in(window, async move |this, cx| {
             let editors = task.await.unwrap_or_else(|_| vec![editors::DEFAULT_APP]);
             let _ = this.update_in(cx, |this, window, cx| {
@@ -80,7 +81,7 @@ impl Workspace {
     ) {
         let Some(t) = self.files.iter().find(|t| t.id == tab) else { return };
         let sftp_id = t.sftp_id.clone();
-        let installed = runtime().spawn_blocking(editors::installed);
+        let installed = runtime().spawn_blocking(apps::installed);
         cx.spawn_in(window, async move |this, cx| {
             let editor = match editor {
                 Some(e) => e,
@@ -108,7 +109,7 @@ impl Workspace {
                     let at = modified(&local).map_err(|e| e.to_string())?;
                     let base = if remote { std::fs::read(&local).ok().and_then(text_diff::as_text) } else { None };
                     let path = local.clone();
-                    tokio::task::spawn_blocking(move || editors::open(editor, &path)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                    tokio::task::spawn_blocking(move || apps::open(editor, &path)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
                     Ok::<_, String>((local, at, base))
                 })
                 .await

@@ -1,15 +1,12 @@
-//! Opening files in local apps on macOS, with the Flutter app's rules for
-//! which files are code and which the system might run.
+//! Which app opens a file, by the Flutter app's rules: which files are code,
+//! which the system might run, and which editor is preferred. No disk here.
 
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Editor {
     pub name: &'static str,
     /// The app bundle name for `open -a`; None is the system's default app.
-    app: Option<&'static str>,
+    pub app: Option<&'static str>,
 }
 
 impl Editor {
@@ -22,7 +19,7 @@ impl Editor {
 pub const DEFAULT_APP: Editor = Editor { name: "Default macOS app", app: None };
 
 /// The Flutter app's macOS code editors, in its order.
-const CODE_EDITORS: [Editor; 6] = [
+pub const CODE_EDITORS: [Editor; 6] = [
     Editor { name: "Visual Studio Code", app: Some("Visual Studio Code") },
     Editor { name: "Cursor", app: Some("Cursor") },
     Editor { name: "Zed", app: Some("Zed") },
@@ -73,23 +70,6 @@ pub fn is_runnable(name: &str) -> bool {
     RUNNABLE_EXTENSIONS.contains(&extension(name.trim_end_matches(['.', ' '])).as_str())
 }
 
-/// The code editors installed in `apps` folders, then the default app.
-pub fn installed_in(apps: &[PathBuf]) -> Vec<Editor> {
-    let mut found: Vec<Editor> = CODE_EDITORS
-        .into_iter()
-        .filter(|e| e.app.is_some_and(|a| apps.iter().any(|dir| dir.join(format!("{a}.app")).exists())))
-        .collect();
-    found.push(DEFAULT_APP);
-    found
-}
-
-/// Installed editors, looked up in /Applications and ~/Applications. Touches the disk.
-pub fn installed() -> Vec<Editor> {
-    let mut apps = vec![PathBuf::from("/Applications")];
-    apps.extend(std::env::home_dir().map(|h| h.join("Applications")));
-    installed_in(&apps)
-}
-
 /// Code opens in the first code editor; anything else in the default app.
 pub fn preferred(name: &str, editors: &[Editor]) -> Editor {
     if is_code(name) {
@@ -97,17 +77,6 @@ pub fn preferred(name: &str, editors: &[Editor]) -> Editor {
     } else {
         DEFAULT_APP
     }
-}
-
-/// Opens `path` with `open`, which returns once the app has it. The path is
-/// one argument, never parsed by a shell. Blocks; run it off the UI thread.
-pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
-    let mut cmd = Command::new("/usr/bin/open");
-    if let Some(app) = editor.app {
-        cmd.arg("-a").arg(app);
-    }
-    let status = cmd.arg(path).status()?;
-    if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} could not open the file", editor.name))) }
 }
 
 #[cfg(test)]
@@ -134,15 +103,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn installed_finds_app_bundles_and_always_offers_default() {
-        let dir = std::env::temp_dir().join(format!("portix-editors-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("Zed.app")).unwrap();
-        let got: Vec<&str> = installed_in(std::slice::from_ref(&dir)).iter().map(|e| e.name).collect();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, ["Zed", "Default macOS app"]);
-    }
 
     #[test]
     fn preferred_editor() {

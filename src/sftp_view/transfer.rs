@@ -1,4 +1,6 @@
 use super::*;
+use crate::transfer_run;
+use crate::local_fs;
 
 impl Workspace {
     /// Queues `sources` into the target pane's folder; names already there ask first.
@@ -49,7 +51,7 @@ impl Workspace {
 
     /// Finder drops: stat off the gpui thread, then upload.
     pub(super) fn upload_paths(&mut self, tab: u64, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let task = runtime().spawn_blocking(move || paths.iter().filter_map(|p| files::local_entry(p).ok()).collect::<Vec<_>>());
+        let task = runtime().spawn_blocking(move || paths.iter().filter_map(|p| local_fs::local_entry(p).ok()).collect::<Vec<_>>());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(entries) = task.await else { return };
             let _ = this.update_in(cx, |this, window, cx| this.request_transfer(tab, Direction::Upload, entries, window, cx));
@@ -77,7 +79,7 @@ impl Workspace {
         let id = job.id;
         let spec = job.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = runtime().spawn(transfers::run(spec, move |p| {
+        let task = runtime().spawn(transfer_run::run(spec, move |p| {
             let _ = tx.send(p);
         }));
         cx.spawn_in(window, async move |this, cx| {

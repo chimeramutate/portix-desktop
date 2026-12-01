@@ -1,4 +1,3 @@
-use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -165,25 +164,6 @@ pub fn valid_key_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('/') && !name.starts_with('.')
 }
 
-/// Private keys in `dir` that have a `<name>.pub` next to them, sorted, as full paths.
-pub fn list_keypairs(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_none_or(|x| x != "pub") && p.is_file())
-        .filter(|p| {
-            let mut s = p.clone().into_os_string();
-            s.push(".pub");
-            Path::new(&s).is_file()
-        })
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    out.sort();
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,16 +295,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn list_keypairs_needs_pub() {
-        let dir = std::env::temp_dir().join(format!("portix-keys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for f in ["k1", "k1.pub", "k2", "known_hosts"] {
-            std::fs::write(dir.join(f), "").unwrap();
-        }
-        let got = list_keypairs(&dir);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, [dir.join("k1").to_string_lossy().into_owned()]);
-    }
 }

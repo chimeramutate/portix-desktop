@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
 
 use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::profile::SshProfile;
@@ -213,17 +212,6 @@ pub fn stale_keychain_ids(rejected: &HashSet<String>, pending: &Secrets) -> Vec<
         .filter(|id| !pending.passwords.contains_key(*id) && !pending.passphrases.contains_key(*id))
         .cloned()
         .collect()
-}
-
-pub fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("failed to start the SSH runtime")
-    })
 }
 
 #[cfg(test)]
@@ -543,11 +531,6 @@ mod tests {
         got.sort();
         assert_eq!(got, ["t"]);
         assert!(stale_keychain_ids(&set(&[]), &pending).is_empty());
-    }
-
-    #[test]
-    fn runtime_runs_tasks() {
-        assert_eq!(runtime().block_on(async { 1 + 1 }), 2);
     }
 
     #[test]

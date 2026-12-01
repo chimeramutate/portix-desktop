@@ -24,7 +24,7 @@ use gpui::{
     px, relative, rgb,
 };
 
-use crate::connect::runtime;
+use crate::runtime::runtime;
 use crate::files::{self, Entry, base_name};
 use crate::form_widgets::{button, checkbox, field};
 use crate::profiles::Profile;
@@ -33,6 +33,7 @@ use crate::text_input::TextInput;
 use crate::transfers::{self, Direction, JobState, Progress};
 use crate::app::actions::{DialogCancel, DialogConfirm, PathGo};
 use crate::dialogs;
+use crate::local_fs;
 use crate::workspace::{FilesTab, View, Workspace, profile_for};
 
 pub struct Pane {
@@ -339,7 +340,7 @@ impl Workspace {
             runtime().spawn_blocking(move || {
                 let home = crate::demo::home().unwrap_or_default();
                 std::fs::canonicalize(expand_home(&dir, &home))
-                    .and_then(|path| Ok((path.to_string_lossy().into_owned(), files::list_local(&path)?)))
+                    .and_then(|path| Ok((path.to_string_lossy().into_owned(), local_fs::list_local(&path)?)))
                     .map_err(|e| (e.to_string(), false))
             })
         };

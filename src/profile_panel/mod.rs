@@ -12,16 +12,17 @@ use gpui::{
     div, prelude::*, px, rgb,
 };
 
-use crate::connect::runtime;
+use crate::runtime::runtime;
 use crate::form_widgets::{button, checkbox, chip, dropdown, field, section, segmented, swatches};
 use crate::profile_form::{
-    Draft, dependents_notice, is_dirty, jump_dependents, jump_options, list_keypairs, parse_tags, valid_key_name,
+    Draft, dependents_notice, is_dirty, jump_dependents, jump_options, parse_tags, valid_key_name,
 };
-use crate::profiles::{self, AuthMethod, Profile};
+use crate::profiles::{AuthMethod, Profile};
 use crate::store::{self, Fields, Saved};
 use crate::text_input::TextInput;
 use crate::app::actions::PanelCancel;
 use crate::keychain;
+use crate::local_fs::list_keypairs;
 use crate::workspace::Workspace;
 
 pub const PANEL_WIDTH: f32 = 380.;
@@ -155,7 +156,7 @@ fn save(job: SaveJob, password: Option<String>) -> Result<(Saved, Vec<Profile>),
     if job.auth == AuthMethod::SshKey && !job.is_new {
         let _ = keychain::delete_password(&job.id);
     }
-    Ok((saved, profiles::load(&job.store)?))
+    Ok((saved, store::load_profiles(&job.store)?))
 }
 
 fn delete(store: &Path, id: &str) -> Result<Vec<Profile>, String> {
@@ -164,7 +165,7 @@ fn delete(store: &Path, id: &str) -> Result<Vec<Profile>, String> {
     store::write_atomic(store, &list)?;
     // The profile is already gone; a stale Keychain entry is harmless.
     let _ = keychain::delete_password(id);
-    profiles::load(store)
+    store::load_profiles(store)
 }
 
 /// Adapts a Workspace listener to the `form_widgets` callbacks.

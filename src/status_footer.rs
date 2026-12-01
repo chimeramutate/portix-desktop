@@ -8,7 +8,8 @@ use portix_ssh::domain::session::RemoteSystemSnapshot;
 use portix_ui::{Palette, gpui};
 use gpui::{Context, Window, div, prelude::*, px, rgb};
 
-use crate::connect::runtime;
+use crate::runtime::runtime;
+use crate::files::bytes_label;
 use crate::workspace::{View, Workspace};
 
 const POLL: Duration = Duration::from_secs(4);
@@ -29,18 +30,6 @@ fn footer_from<E>(
         Ok(Ok(Ok(s))) => Footer::Ready(s),
         _ => Footer::Unavailable,
     }
-}
-
-pub fn bytes_label(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024. && unit < UNITS.len() - 1 {
-        value /= 1024.;
-        unit += 1;
-    }
-    let precision = if value >= 10. || unit == 0 { 0 } else { 1 };
-    format!("{value:.precision$} {}", UNITS[unit])
 }
 
 /// `,\s+\d+\s+users?` at the start of `t`.
@@ -224,14 +213,6 @@ pub fn footer(f: &Footer, p: &Palette) -> impl IntoElement {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bytes_label_units() {
-        assert_eq!(bytes_label(0), "0 B");
-        assert_eq!(bytes_label(1536), "1.5 KB");
-        assert_eq!(bytes_label(8 << 30), "8.0 GB");
-        assert_eq!(bytes_label(512), "512 B");
-        assert_eq!(bytes_label(16 << 30), "16 GB");
-    }
 
     #[test]
     fn timeout_maps_to_unavailable() {

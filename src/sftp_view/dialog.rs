@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_fs;
 
 /// The diff in a scrolling monospace box. Lines keep their `+` / `-` marks,
 /// so the change shows without relying on color.
@@ -315,10 +316,10 @@ impl Workspace {
                     local_op(move || {
                         let dir = PathBuf::from(dir);
                         match op {
-                            NameOp::Rename => files::rename_local(Path::new(&from), &dir.join(&name)),
-                            NameOp::Duplicate => files::copy_local(Path::new(&from), &dir.join(&name)),
-                            NameOp::NewFolder => files::create_local(&dir, &name, true),
-                            NameOp::NewFile => files::create_local(&dir, &name, false),
+                            NameOp::Rename => local_fs::rename_local(Path::new(&from), &dir.join(&name)),
+                            NameOp::Duplicate => local_fs::copy_local(Path::new(&from), &dir.join(&name)),
+                            NameOp::NewFolder => local_fs::create_local(&dir, &name, true),
+                            NameOp::NewFile => local_fs::create_local(&dir, &name, false),
                         }
                     })
                 };
@@ -349,7 +350,7 @@ impl Workspace {
                     let dir = dir.clone();
                     local_op(move || {
                         let target = local_target(&target, &dir, &crate::demo::home().unwrap_or_default());
-                        sources.iter().try_for_each(|s| files::rename_local(Path::new(s), &target.join(base_name(s))))
+                        sources.iter().try_for_each(|s| local_fs::rename_local(Path::new(s), &target.join(base_name(s))))
                     })
                 };
                 (*remote, task)
@@ -364,7 +365,7 @@ impl Workspace {
                         Ok(())
                     })
                 } else {
-                    local_op(move || paths.iter().try_for_each(|p| files::remove_local(Path::new(p))))
+                    local_op(move || paths.iter().try_for_each(|p| local_fs::remove_local(Path::new(p))))
                 };
                 let remote = *remote;
                 // Errors go to the pane banner, so the dialog closes now.

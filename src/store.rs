@@ -2,10 +2,12 @@
 //! app does not edit survive untouched.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde_json::Value;
+
+use crate::profiles::Profile;
 
 pub type Fields = serde_json::Map<String, Value>;
 
@@ -109,6 +111,16 @@ pub fn write_atomic(path: &Path, list: &[Value]) -> Result<(), String> {
         return Err(e.to_string());
     }
     Ok(())
+}
+
+/// A missing file means no profiles yet; any other failure is reported, not
+/// swallowed, so a broken file never looks like an empty one.
+pub fn load_profiles(path: &Path) -> Result<Vec<Profile>, String> {
+    match fs::read_to_string(path) {
+        Ok(json) => serde_json::from_str(&json).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -243,5 +255,41 @@ mod tests {
         fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(r.is_err());
         assert_eq!(read_raw(&p).unwrap()[0]["id"], "old");
+    }
+    #[test]
+    fn load_handles_missing_valid_and_broken_files() {
+        let path = std::env::temp_dir().join(format!("portix-ui-{}.json", std::process::id()));
+
+        let _ = fs::remove_file(&path);
+        assert!(load_profiles(&path).unwrap().is_empty());
+
+        fs::write(&path, r#"[{"id":"a","name":"Prod","host":"10.0.0.1","port":22}]"#).unwrap();
+        let profiles = load_profiles(&path).unwrap();
+        assert_eq!(profiles[0].name, "Prod");
+
+        fs::write(&path, "{not json").unwrap();
+        assert!(load_profiles(&path).is_err());
+
+        fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn loads_real_shape() {
+        let path = std::env::temp_dir().join(format!("portix-shape-{}.json", std::process::id()));
+        fs::write(
+            &path,
+            r#"[{"id":"a","name":"N","group":"G","color":"blue","host":"10.0.0.1","port":22,
+            "username":"ops","authMethod":"key","credentialLabel":"x","jumpProfileId":null,
+            "forwardAgent":false,"terminalFontSize":13.5,"defaultPath":"/","startupCommand":"",
+            "tags":["t"],"status":"ok"},
+            {"id":"b","name":"M","jumpProfileId":"a"}]"#,
+        )
+        .unwrap();
+        let p = load_profiles(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].port, Some(22));
+        assert_eq!(p[0].key_path(), Some("x"));
+        assert_eq!(p[0].terminal_font_size, Some(13.5));
+        assert_eq!(p[1].jump_profile_id.as_deref(), Some("a"));
     }
 }

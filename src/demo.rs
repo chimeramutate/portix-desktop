@@ -16,6 +16,20 @@ use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::profile::SshProfile;
 use tokio::sync::{mpsc, oneshot};
 
+/// Remote listings as the panes show them.
+impl From<portix_ssh::domain::sftp::RemoteFileEntry> for crate::files::Entry {
+    fn from(e: portix_ssh::domain::sftp::RemoteFileEntry) -> Self {
+        crate::files::Entry {
+            name: e.name,
+            path: e.path,
+            is_dir: e.is_directory,
+            size: e.size_bytes,
+            modified: e.modified_unix_seconds,
+            mode: Some(e.mode),
+        }
+    }
+}
+
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 /// Keychain stand-in: (profile id, secret), in memory only.
 static SECRETS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -356,7 +370,7 @@ pub mod ssh {
 
 pub mod sftp {
     use super::*;
-    use crate::files;
+    use crate::{files, local_fs};
     use portix_ssh::api::sftp as real;
     use portix_ssh::domain::sftp::{RemoteFileEntry, TransferProgress};
     use std::os::unix::fs::PermissionsExt;
@@ -462,7 +476,7 @@ pub mod sftp {
             return real::sftp_rename(id, from, to).await;
         }
         live(&id)?;
-        Ok(files::rename_local(&server_path(&from), &server_path(&to))?)
+        Ok(local_fs::rename_local(&server_path(&from), &server_path(&to))?)
     }
 
     pub async fn sftp_remove(id: String, path: String) -> anyhow::Result<()> {
@@ -473,7 +487,7 @@ pub mod sftp {
         if clean(&path) == "/" {
             return Err(PortixError::InvalidRequest("refusing to remove /".into()).into());
         }
-        Ok(files::remove_local(&server_path(&path))?)
+        Ok(local_fs::remove_local(&server_path(&path))?)
     }
 
     pub async fn sftp_copy(id: String, from: String, to: String) -> anyhow::Result<()> {
@@ -481,7 +495,7 @@ pub mod sftp {
             return real::sftp_copy(id, from, to).await;
         }
         live(&id)?;
-        Ok(files::copy_local(&server_path(&from), &server_path(&to))?)
+        Ok(local_fs::copy_local(&server_path(&from), &server_path(&to))?)
     }
 
     pub async fn sftp_download(
@@ -567,7 +581,7 @@ mod tests {
     fn sample_profiles_are_valid() {
         let dir = std::env::temp_dir().join(format!("portix-demo-test-{}", std::process::id()));
         seed(&dir).unwrap();
-        let all = crate::profiles::load(&dir.join("home/.portix/profiles.json")).unwrap();
+        let all = crate::store::load_profiles(&dir.join("home/.portix/profiles.json")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(all.len(), 6);
         for p in &all {
