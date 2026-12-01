@@ -22,35 +22,8 @@ const OS_ICONS: [(&str, &[u8]); 9] = [
     ("windows.svg", include_bytes!("../assets/os/windows.svg")),
 ];
 
-/// Swaps red and blue in every `#rgb` / `#rrggbb` color.
-// ponytail: portix-gpui ed4765a draws SVG images as RGBA where it wants BGRA (its
-// PNG path swaps, its SVG path does not), so this cancels it out. Every bundled
-// icon uses only hex colors. Drop it once portix-gpui swaps SVG pixels too.
-fn bgr(svg: &str) -> String {
-    let mut out = String::with_capacity(svg.len());
-    let mut rest = svg;
-    while let Some(i) = rest.find('#') {
-        out.push_str(&rest[..=i]);
-        rest = &rest[i + 1..];
-        let n = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
-        let hex = &rest[..n];
-        if hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            match n {
-                6 => out.push_str(&format!("{}{}{}", &hex[4..6], &hex[2..4], &hex[0..2])),
-                3 => out.extend(hex.chars().rev()),
-                _ => out.push_str(hex),
-            }
-        } else {
-            out.push_str(hex);
-        }
-        rest = &rest[n..];
-    }
-    out.push_str(rest);
-    out
-}
-
 fn svg(bytes: &[u8]) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Svg, bgr(&String::from_utf8_lossy(bytes)).into_bytes()))
+    Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()))
 }
 
 /// Flutter's `osIconAssetFor`: the logo for an OS name from a system snapshot.
@@ -153,14 +126,6 @@ pub fn file_icon(name: &str, folder: bool) -> Arc<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bgr_swaps_only_hex_colors() {
-        assert_eq!(bgr("fill=\"#DD4814\""), "fill=\"#1448DD\"");
-        assert_eq!(bgr("stop-color:#E68C3F;fill:#abc"), "stop-color:#3F8CE6;fill:#cba");
-        assert_eq!(bgr("url(#linearGradient1) url(#a1b2c3d) url(#a)"), "url(#linearGradient1) url(#a1b2c3d) url(#a)");
-        assert_eq!(bgr("#FFFFFF white #000000"), "#FFFFFF white #000000");
-    }
 
     #[test]
     fn os_logo_matches_flutter_asset_paths() {

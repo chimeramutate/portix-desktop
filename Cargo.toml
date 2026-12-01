@@ -10,8 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
-portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "0879a2b355b9a3238e2e58eeb78a06e23cdf0439" }
-portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "ae48078d4f5072823d1b6c64d635356f8aa4a914" }
+portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "1a1b71894951f96d44730c646da257cc8070f13f" }
+portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "7156ce56236f6c565931715c8b6a9486d87c487e" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49" }

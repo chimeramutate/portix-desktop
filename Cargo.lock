@@ -4497,7 +4497,7 @@ dependencies = [
 [[package]]
 name = "portix-gpui"
 version = "0.2.2"
-source = "git+https://github.com/chimeramutate/portix-gpui?rev=ed4765a05ed4c96a6c5c03380d72e76fad368404#ed4765a05ed4c96a6c5c03380d72e76fad368404"
+source = "git+https://github.com/chimeramutate/portix-gpui?rev=f669ad8938c05240062cf5b002da31cb2d2f0088#f669ad8938c05240062cf5b002da31cb2d2f0088"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
@@ -4610,7 +4610,7 @@ dependencies = [
 [[package]]
 name = "portix-terminal"
 version = "0.26.0"
-source = "git+https://github.com/chimeramutate/portix-terminal?rev=ae48078d4f5072823d1b6c64d635356f8aa4a914#ae48078d4f5072823d1b6c64d635356f8aa4a914"
+source = "git+https://github.com/chimeramutate/portix-terminal?rev=7156ce56236f6c565931715c8b6a9486d87c487e#7156ce56236f6c565931715c8b6a9486d87c487e"
 dependencies = [
  "base64",
  "bitflags 2.13.2",
@@ -4635,7 +4635,7 @@ dependencies = [
 [[package]]
 name = "portix-ui"
 version = "0.1.0"
-source = "git+https://github.com/chimeramutate/portix-ui?rev=0879a2b355b9a3238e2e58eeb78a06e23cdf0439#0879a2b355b9a3238e2e58eeb78a06e23cdf0439"
+source = "git+https://github.com/chimeramutate/portix-ui?rev=1a1b71894951f96d44730c646da257cc8070f13f#1a1b71894951f96d44730c646da257cc8070f13f"
 dependencies = [
  "anyhow",
  "portix-gpui",
