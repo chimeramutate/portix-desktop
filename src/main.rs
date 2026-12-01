@@ -4,6 +4,7 @@ mod dialogs;
 mod files;
 mod find_bar;
 mod form_widgets;
+mod icons;
 mod keychain;
 mod profile_form;
 mod profile_panel;

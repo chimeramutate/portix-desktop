@@ -10,7 +10,7 @@ use portix_ui::{self as ui, gpui};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, Style, TextRun, UTF16Selection,
+    ContentMask, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, Style, TextRun, UTF16Selection,
     UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, size,
 };
 
@@ -451,6 +451,8 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    /// Where the text starts: left of the box once it is wider than the box.
+    origin: Point<Pixels>,
 }
 
 impl IntoElement for TextElement {
@@ -533,21 +535,24 @@ impl Element for TextElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(shown.into(), font_size, &runs, None);
 
+        // Text wider than the box slides left just enough to keep the cursor in view.
+        let scroll = (line.x_for_index(cursor) + px(2.) - bounds.size.width).max(px(0.));
+        let left = bounds.left() - scroll;
         let (selection, cursor) = if selected_range.is_empty() {
-            let x = bounds.left() + line.x_for_index(cursor);
+            let x = left + line.x_for_index(cursor);
             let quad = fill(Bounds::new(point(x, bounds.top()), size(px(2.), bounds.bottom() - bounds.top())), rgb(p.accent));
             (None, Some(quad))
         } else {
             let quad = fill(
                 Bounds::from_corners(
-                    point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
-                    point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
+                    point(left + line.x_for_index(selected_range.start), bounds.top()),
+                    point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                 ),
                 ui::alpha(p.accent, 0.3),
             );
             (Some(quad), None)
         };
-        PrepaintState { line: Some(line), cursor, selection }
+        PrepaintState { line: Some(line), cursor, selection, origin: point(left, bounds.top()) }
     }
 
     fn paint(
@@ -562,20 +567,25 @@ impl Element for TextElement {
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
         let Some(line) = prepaint.line.take() else { return };
-        // Painting only fails when the text system does; the next frame retries.
-        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+        let origin = prepaint.origin;
+        // Clipped to the box, so long text never draws over its neighbours.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
+            }
+            // Painting only fails when the text system does; the next frame retries.
+            let _ = line.paint(origin, window.line_height(), window, cx);
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
+        // Mouse hits and IME bounds measure from where the text starts.
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
+            input.last_bounds = Some(Bounds::from_corners(origin, bounds.bottom_right()));
         });
     }
 }

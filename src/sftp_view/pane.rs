@@ -132,11 +132,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
             .children(pane.error.clone().map(|e| div().px_2().py_1().text_color(rgb(p.danger)).child(e)))
             .children(pane.entries.iter().enumerate().map(|(ix, e)| {
                 let selected = pane.selected.contains(&e.path);
-                let icon = if e.is_dir {
-                    Icon::Folder.render(14., rgb(p.muted)).into_any_element()
-                } else {
-                    div().w(px(14.)).into_any_element()
-                };
+                let icon = gpui::img(crate::icons::file_icon(&e.name, e.is_dir)).size(px(16.)).flex_none();
                 let name = div().flex().items_center().gap_2().child(icon).child(div().truncate().child(e.name.clone()));
                 let entry = e.clone();
                 // A selected row drags the whole selection.

@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime};
 
 use crate::demo::sftp;
 use portix_ssh::domain::errors::PortixError;
-use portix_ui::{self as ui, Icon, Palette, gpui};
+use portix_ui::{self as ui, Palette, gpui};
 use gpui::{
     ClickEvent, Context, Entity, EntityId, ExternalPaths, Focusable, FontWeight, MouseButton, MouseDownEvent, Window, div, prelude::*,
     px, relative, rgb,

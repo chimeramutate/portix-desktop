@@ -1,63 +1,9 @@
 //! The Profiles view: group list and the profile card grid.
 
-use std::sync::{Arc, OnceLock};
-
-use gpui::{Image, ImageFormat, img};
+use gpui::img;
 
 use super::*;
-
-/// The Flutter app's OS logos, by the file name `osIconAsset` ends with.
-const OS_ICONS: [(&str, &[u8]); 9] = [
-    ("apple.svg", include_bytes!("../assets/os/apple.svg")),
-    ("arch-linux.svg", include_bytes!("../assets/os/arch-linux.svg")),
-    ("centos-linux.svg", include_bytes!("../assets/os/centos-linux.svg")),
-    ("debian-linux.svg", include_bytes!("../assets/os/debian-linux.svg")),
-    ("fedora-linux.svg", include_bytes!("../assets/os/fedora-linux.svg")),
-    ("linux.svg", include_bytes!("../assets/os/linux.svg")),
-    ("redhat-linux.svg", include_bytes!("../assets/os/redhat-linux.svg")),
-    ("ubuntu-linux.svg", include_bytes!("../assets/os/ubuntu-linux.svg")),
-    ("windows.svg", include_bytes!("../assets/os/windows.svg")),
-];
-
-/// Swaps red and blue in every `#rgb` / `#rrggbb` color.
-// ponytail: portix-gpui ed4765a draws SVG images as RGBA where it wants BGRA (its
-// PNG path swaps, its SVG path does not), so this cancels it out for the logos
-// above, which use only hex colors. Drop it once portix-gpui swaps SVG pixels too.
-fn bgr(svg: &str) -> String {
-    let mut out = String::with_capacity(svg.len());
-    let mut rest = svg;
-    while let Some(i) = rest.find('#') {
-        out.push_str(&rest[..=i]);
-        rest = &rest[i + 1..];
-        let n = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
-        let hex = &rest[..n];
-        if hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            match n {
-                6 => out.push_str(&format!("{}{}{}", &hex[4..6], &hex[2..4], &hex[0..2])),
-                3 => out.extend(hex.chars().rev()),
-                _ => out.push_str(hex),
-            }
-        } else {
-            out.push_str(hex);
-        }
-        rest = &rest[n..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The logo for `asset`; None when it is empty or not one of Flutter's.
-fn os_logo(asset: &str) -> Option<Arc<Image>> {
-    static LOGOS: OnceLock<Vec<(&str, Arc<Image>)>> = OnceLock::new();
-    let logos = LOGOS.get_or_init(|| {
-        OS_ICONS
-            .iter()
-            .map(|(name, svg)| (*name, Arc::new(Image::from_bytes(ImageFormat::Svg, bgr(&String::from_utf8_lossy(svg)).into_bytes()))))
-            .collect()
-    });
-    let file = asset.trim().rsplit('/').next()?;
-    logos.iter().find(|(name, _)| *name == file).map(|(_, logo)| logo.clone())
-}
+use crate::icons::os_logo;
 
 /// Flutter's ProfileOsIcon: the OS logo on a card tile, or the colored server icon.
 fn profile_icon(p: &Palette, asset: &str, color: u32, size: f32) -> gpui::AnyElement {
@@ -245,26 +191,5 @@ impl Workspace {
                     }))
             }))
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bgr_swaps_only_hex_colors() {
-        assert_eq!(bgr("fill=\"#DD4814\""), "fill=\"#1448DD\"");
-        assert_eq!(bgr("stop-color:#E68C3F;fill:#abc"), "stop-color:#3F8CE6;fill:#cba");
-        assert_eq!(bgr("url(#linearGradient1) url(#a1b2c3d)"), "url(#linearGradient1) url(#a1b2c3d)");
-        assert_eq!(bgr("#FFFFFF white #000000"), "#FFFFFF white #000000");
-    }
-
-    #[test]
-    fn os_logo_matches_flutter_asset_paths() {
-        assert!(os_logo("assets/icons/os/ubuntu-linux.svg").is_some());
-        assert!(os_logo("assets/icons/os/windows.svg").is_some());
-        assert!(os_logo("").is_none());
-        assert!(os_logo("assets/icons/os/plan9.svg").is_none());
     }
 }
