@@ -20,7 +20,9 @@ use crate::profile_form::{
 use crate::profiles::{self, AuthMethod, Profile};
 use crate::store::{self, Fields, Saved};
 use crate::text_input::TextInput;
-use crate::{PanelCancel, Workspace, keychain};
+use crate::app::actions::PanelCancel;
+use crate::keychain;
+use crate::workspace::Workspace;
 
 pub const PANEL_WIDTH: f32 = 380.;
 const KEY_COPIED: &str = "Public key copied. Add it to ~/.ssh/authorized_keys on the server.";

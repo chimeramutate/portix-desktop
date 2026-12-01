@@ -18,7 +18,8 @@ use crate::connect::{self, Outcome, Secrets, runtime};
 use crate::dialogs::{self, Dialog, DialogEvent};
 use crate::profiles::{AuthMethod, Profile};
 use crate::text_input::TextInput;
-use crate::{TermSession, View, Workspace, font_size, keychain};
+use crate::keychain;
+use crate::workspace::{TermSession, View, Workspace, font_size};
 
 /// What a connect opens once it succeeds.
 #[derive(Clone, Copy, PartialEq, Debug)]

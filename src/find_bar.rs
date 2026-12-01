@@ -6,9 +6,8 @@ use gpui::{Context, Entity, Focusable, Subscription, div, prelude::*, px, rgb};
 
 use crate::form_widgets::button;
 use crate::text_input::TextInput;
-use crate::{
-    Find, FindClose, FindNext, FindPrev, TermSession, Workspace, ZoomIn, ZoomOut, ZoomReset,
-};
+use crate::app::actions::{Find, FindClose, FindNext, FindPrev, ZoomIn, ZoomOut, ZoomReset};
+use crate::workspace::{TermSession, Workspace};
 
 pub struct FindBar {
     pub input: Entity<TextInput>,

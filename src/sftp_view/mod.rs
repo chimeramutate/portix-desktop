@@ -31,7 +31,9 @@ use crate::profiles::Profile;
 use crate::ssh_flow::{ConnectKind, disconnect_sftp, sftp_error};
 use crate::text_input::TextInput;
 use crate::transfers::{self, Direction, JobState, Progress};
-use crate::{DialogCancel, DialogConfirm, FilesTab, PathGo, View, Workspace, dialogs, profile_for};
+use crate::app::actions::{DialogCancel, DialogConfirm, PathGo};
+use crate::dialogs;
+use crate::workspace::{FilesTab, View, Workspace, profile_for};
 
 pub struct Pane {
     pub dir: String,

@@ -1,9 +1,14 @@
 //! The Profiles view: group list and the profile card grid.
 
-use gpui::img;
+use portix_ui::{self as ui, Icon, Palette, gpui};
+use gpui::{ClickEvent, Context, FontWeight, Window, div, img, prelude::*, px, rgb};
 
-use super::*;
+use crate::app::actions::{Down, EditProfile, Left, NewProfile, Open, Right, Up};
+use crate::form_widgets::{button, profile_color};
 use crate::icons::os_logo;
+use crate::profiles::Profile;
+use crate::ssh_flow;
+use crate::workspace::{Workspace, title};
 
 /// Flutter's ProfileOsIcon: the OS logo on a card tile, or the colored server icon.
 fn profile_icon(p: &Palette, asset: &str, color: u32, size: f32) -> gpui::AnyElement {

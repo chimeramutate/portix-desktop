@@ -9,7 +9,7 @@ use portix_ui::{Palette, gpui};
 use gpui::{Context, Window, div, prelude::*, px, rgb};
 
 use crate::connect::runtime;
-use crate::{View, Workspace};
+use crate::workspace::{View, Workspace};
 
 const POLL: Duration = Duration::from_secs(4);
 /// portix-ssh has no exec timeout of its own, so one hung exec would stall polling.

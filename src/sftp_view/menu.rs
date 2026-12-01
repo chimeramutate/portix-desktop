@@ -167,8 +167,8 @@ impl Workspace {
             .key_context("FileMenu")
             .track_focus(&self.menu_focus)
             .on_action(cx.listener(|this, _: &DialogCancel, window, cx| this.close_file_menu(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::Up, _, cx| this.menu_step(-1, cx)))
-            .on_action(cx.listener(|this, _: &crate::Down, _, cx| this.menu_step(1, cx)))
+            .on_action(cx.listener(|this, _: &crate::app::actions::Up, _, cx| this.menu_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &crate::app::actions::Down, _, cx| this.menu_step(1, cx)))
             .on_action(cx.listener(|this, _: &DialogConfirm, window, cx| {
                 let ix = this.file_menu.as_ref().map_or(0, |m| m.highlight);
                 this.run_menu_item(ix, window, cx)

@@ -133,7 +133,7 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(DialogEvent::Action(label))))
             // Handled here, before the dialog's own Enter (primary) handler:
             // Enter on a focused Cancel must never trust a host key.
-            .on_action(cx.listener(move |_, _: &crate::DialogConfirm, _, cx| cx.emit(DialogEvent::Action(enter))))
+            .on_action(cx.listener(move |_, _: &crate::app::actions::DialogConfirm, _, cx| cx.emit(DialogEvent::Action(enter))))
     });
 
     overlay(p, title, body, buttons)

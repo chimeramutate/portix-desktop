@@ -90,7 +90,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
     let find_box = div()
         .key_context("FindBox")
         .on_action(cx.listener(move |this, _: &PathGo, _, cx| this.run_find(id, remote, cx)))
-        .on_action(cx.listener(move |this, _: &crate::FindClose, _, cx| this.clear_find(id, remote, cx)))
+        .on_action(cx.listener(move |this, _: &crate::app::actions::FindClose, _, cx| this.clear_find(id, remote, cx)))
         .flex()
         .flex_none()
         .items_center()

@@ -1,0 +1,114 @@
+//! The window's layout: top bar, rail, side panel, the active view, and dialogs on top.
+
+use portix_ui::{self as ui, gpui};
+use gpui::{ClickEvent, Context, FontWeight, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
+
+use super::{View, Workspace, title};
+use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
+use crate::dialogs::{self, DialogEvent};
+use crate::form_widgets::button;
+use crate::profile_panel::PANEL_WIDTH;
+use crate::{find_bar, ssh_flow};
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_footer(window, cx);
+        let p = ui::palette(window);
+        let width = f32::from(window.viewport_size().width);
+        let terminals = self.view == View::Terminals;
+        let profiles_view = self.view == View::Profiles;
+        let show_panel = !self.panel_collapsed && width >= ui::SIDE_PANEL_MIN_WINDOW_WIDTH;
+        let form = self.panel.is_some() && profiles_view;
+        let content_width = width - ui::RAIL_WIDTH - if show_panel { ui::SIDE_PANEL_WIDTH } else { 0. }
+            - if form { PANEL_WIDTH } else { 0. }
+            - 32.;
+        // Cards stay roughly 300-400px wide, as in the Flutter gallery.
+        self.cols = ((content_width / 320.) as usize).clamp(1, 6);
+
+        div()
+            // A root context, so `!Terminal` holds when focus is on a rail item or button.
+            .key_context("Workspace")
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                this.shutdown();
+                cx.quit();
+            }))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Zoom, window, _| window.zoom_window())
+            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
+            .on_action(|_: &Tab, window, _| window.focus_next())
+            .on_action(|_: &TabPrev, window, _| window.focus_prev())
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .child(
+                ui::top_bar(p, title())
+                    .relative()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(profiles_view && self.load_error.is_none(), |bar| {
+                        // Occludes the drag area under it, so the click is not a window drag.
+                        bar.child(
+                            div().absolute().right_2().top_0().h_full().flex().items_center().child(
+                                button(p, "new-profile", "New profile", true)
+                                    .occlude()
+                                    .py(px(2.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.request_panel(None, window, cx)
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        self.rail(p, cx),
+                    )
+                    .when(show_panel && profiles_view, |row| row.child(self.side_panel(p, cx)))
+                    .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
+                    // The banner sits above either view: a Keychain error comes
+                    // after a connect, when Terminals is showing.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
+                            .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
+                                Some(s) if terminals => {
+                                    find_bar::terminal(s, p, &self.footer, cx)
+                                }
+                                _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
+                                    self.files_view(&self.files[self.active_files], p, cx)
+                                }
+                                _ => self.grid(p, window, cx).into_any_element(),
+                            })),
+                    )
+                    .when(form, |row| row.children(self.render_panel(p, cx))),
+            )
+            .children(self.render_file_dialog(p, cx))
+            // Last child, so the overlay covers the whole window.
+            .children(self.asking.as_ref().map(|asking| {
+                let (cancel, primary) = ssh_flow::dialog_keys(asking);
+                div()
+                    .key_context("Dialog")
+                    .track_focus(&self.dialog_focus)
+                    .on_action(cx.listener(move |this, _: &DialogCancel, window, cx| {
+                        this.on_dialog(&DialogEvent::Action(cancel), window, cx)
+                    }))
+                    .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| {
+                        this.on_dialog(&DialogEvent::Action(primary), window, cx)
+                    }))
+                    .absolute()
+                    .inset_0()
+                    .child(dialogs::render_dialog(&asking.dialog, p, cx))
+            }))
+    }
+}

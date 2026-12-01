@@ -1,0 +1,176 @@
+//! The window's state: profiles, terminal sessions, Files tabs, dialogs,
+//! and which view shows. Each feature module adds its own `impl Workspace`.
+
+mod rail;
+mod render;
+mod terminals;
+
+use std::path::PathBuf;
+
+use portix_terminal::portix::view::TerminalView;
+use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
+
+use crate::connect::Attempts;
+use crate::dialogs::DialogEvent;
+use crate::profile_panel::ProfilePanel;
+use crate::profiles::{self, Profile};
+use crate::ssh_flow::Asking;
+use crate::{demo, find_bar, sftp_view, status_footer, transfers};
+
+pub use terminals::font_size;
+
+const TITLE: &str = "SSH profiles";
+
+/// The visible title says when nothing on screen is real.
+pub fn title() -> &'static str {
+    if demo::on() { "SSH profiles (demo)" } else { TITLE }
+}
+
+pub fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
+    profiles.iter().find(|p| p.id == id)
+}
+
+#[derive(PartialEq)]
+pub enum View {
+    Profiles,
+    Terminals,
+    Files,
+}
+
+/// `name` is the profile name only: the remote title is never shown.
+pub struct TermSession {
+    pub(crate) name: String,
+    pub(crate) view: Entity<TerminalView>,
+    /// portix-ssh session id, disconnected when the tab closes.
+    pub(crate) ssh_id: String,
+    /// Font size the profile asked for; zoom reset returns to it.
+    pub(crate) profile_font: f32,
+    pub(crate) find: Option<find_bar::FindBar>,
+    /// Profile this tab was opened from; Duplicate reconnects to it.
+    pub(crate) profile_id: String,
+}
+
+/// One SFTP connection's tab.
+pub struct FilesTab {
+    pub id: u64,
+    pub name: String,
+    pub profile_id: String,
+    pub sftp_id: String,
+    pub local: sftp_view::Pane,
+    pub remote: sftp_view::Pane,
+    /// The pane clicked last; file actions work on its selection.
+    pub focused_remote: bool,
+    /// The remote session is gone: the remote pane offers Reconnect.
+    pub lost: bool,
+    /// The last Open or upload result, shown by the actions.
+    pub notice: Option<String>,
+}
+
+pub struct Workspace {
+    pub(crate) grid_focus: FocusHandle,
+    /// The Files view, focused when a file dialog closes so Tab and window keys keep working.
+    pub(crate) files_focus: FocusHandle,
+    pub(crate) store: PathBuf,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) load_error: Option<String>,
+    /// `None` shows all profiles.
+    pub(crate) group: Option<String>,
+    /// Index into the visible (filtered) profiles.
+    pub(crate) selected: usize,
+    /// Grid columns at the last render, for Up/Down.
+    pub(crate) cols: usize,
+    pub(crate) panel_collapsed: bool,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) view: View,
+    pub(crate) sessions: Vec<TermSession>,
+    pub(crate) active_session: usize,
+    pub(crate) files: Vec<FilesTab>,
+    pub(crate) active_files: usize,
+    pub(crate) next_files_id: u64,
+    pub(crate) queue: transfers::Queue,
+    /// Files view dialogs, first one shown; the rest wait their turn.
+    pub(crate) file_dialogs: Vec<sftp_view::FileDialog>,
+    /// Remote files open in local apps, watched for saves.
+    pub(crate) edits: Vec<sftp_view::EditCopy>,
+    pub(crate) next_edit_id: u64,
+    /// The Files right-click menu, when open.
+    pub(crate) file_menu: Option<sftp_view::FileMenu>,
+    pub(crate) menu_focus: FocusHandle,
+    /// (title, detail) of the last failed open.
+    pub(crate) open_error: Option<(String, String)>,
+    pub(crate) attempts: Attempts,
+    /// The open connect dialog, if any.
+    pub(crate) asking: Option<Asking>,
+    /// Focused by dialogs without an input, so Enter and Escape still work.
+    pub(crate) dialog_focus: FocusHandle,
+    /// The profile side panel; kept across view and group switches.
+    pub(crate) panel: Option<ProfilePanel>,
+    pub(crate) footer: status_footer::Footer,
+    /// ssh id the footer poll is for.
+    pub(crate) polled: Option<String>,
+    pub(crate) poll: Option<gpui::Task<()>>,
+    pub(crate) _appearance: Subscription,
+    pub(crate) _dialog_events: Subscription,
+}
+
+impl EventEmitter<DialogEvent> for Workspace {}
+
+impl Workspace {
+    pub fn new(store: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (profiles, load_error) = match profiles::load(&store) {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let grid_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&grid_focus);
+        Self {
+            grid_focus,
+            files_focus: cx.focus_handle().tab_stop(true),
+            store,
+            profiles,
+            load_error,
+            group: None,
+            selected: 0,
+            cols: 1,
+            panel_collapsed: false,
+            scroll: ScrollHandle::new(),
+            view: View::Profiles,
+            sessions: Vec::new(),
+            active_session: 0,
+            files: Vec::new(),
+            active_files: 0,
+            next_files_id: 0,
+            queue: transfers::Queue::default(),
+            file_dialogs: Vec::new(),
+            file_menu: None,
+            edits: Vec::new(),
+            next_edit_id: 1,
+            menu_focus: cx.focus_handle(),
+            open_error: None,
+            attempts: Attempts::default(),
+            asking: None,
+            dialog_focus: cx.focus_handle(),
+            panel: None,
+            footer: status_footer::Footer::Loading,
+            polled: None,
+            poll: None,
+            _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            _dialog_events: cx.subscribe_in(&cx.entity(), window, |this, _, e: &DialogEvent, window, cx| {
+                this.on_dialog(e, window, cx)
+            }),
+        }
+    }
+
+    pub(crate) fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.visible().get(self.selected).map(|p| (*p).clone()) else {
+            return;
+        };
+        self.connect_profile(profile, window, cx);
+    }
+
+    pub(crate) fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = View::Profiles;
+        window.focus(&self.grid_focus);
+        cx.notify();
+    }
+}
