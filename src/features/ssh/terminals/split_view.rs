@@ -78,7 +78,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(div().flex_1().min_h_0().child(body))
-            .child(super::footer::footer(&self.footer, p))
+            .child(super::footer::footer(&self.footer, p, self.theme_button(p, cx)))
             .into_any_element()
     }
 
@@ -153,6 +153,7 @@ impl Workspace {
                 .gap_2()
                 .px_2()
                 .py(px(2.))
+                .bg(rgb(p.bg))
                 .border_b_1()
                 .border_color(rgb(p.border))
                 .text_xs()

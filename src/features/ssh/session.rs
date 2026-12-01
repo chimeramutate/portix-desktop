@@ -426,7 +426,13 @@ impl Workspace {
         };
         let (session, events) = Session::stream(80, 24, rx, sink);
         let size = font_size(target.terminal_font_size);
-        let view = cx.new(|cx| TerminalView::from_session(session, events, size, window, cx));
+        let (theme, opacity) = (self.theme, self.opacity);
+        let view = cx.new(|cx| {
+            let mut v = TerminalView::from_session(session, events, size, window, cx);
+            v.set_theme(theme, cx);
+            v.set_opacity(opacity, cx);
+            v
+        });
         window.focus(&view.focus_handle(cx));
         self.sessions.push(TermSession {
             name: target.name.clone(),

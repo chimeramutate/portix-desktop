@@ -7,6 +7,7 @@ mod terminals;
 
 use std::path::PathBuf;
 
+use portix_terminal::portix::theme::{Theme, clamp_opacity};
 use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
 
@@ -15,13 +16,14 @@ use crate::ui::dialogs::DialogEvent;
 use crate::features::ssh::profiles::panel::ProfilePanel;
 use crate::domain::ssh::profiles::Profile;
 use crate::domain::ssh::split;
+use crate::infra::settings;
 use crate::infra::ssh::store;
 use crate::features::ssh::session::Asking;
 use crate::infra::ssh::backend;
 use crate::features::ssh::terminals::find_bar;
 use crate::features::ssh::sftp;
 use crate::features::ssh::terminals::footer;
-use crate::features::ssh::terminals::typing;
+use crate::features::ssh::terminals::{opacity, typing};
 use crate::domain::sftp::transfers;
 
 pub use terminals::font_size;
@@ -99,6 +101,12 @@ pub struct Workspace {
     pub(crate) typing: typing::Shared,
     /// The workspace whose panes all get what is typed in any of them.
     pub(crate) broadcast: Option<u64>,
+    /// Colors of every terminal, from settings.json.
+    pub(crate) theme: Theme,
+    pub(crate) theme_picker: bool,
+    /// Terminal background opacity; below 1 the window blurs what is behind it.
+    pub(crate) opacity: f32,
+    pub(crate) slider: opacity::Slider,
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
     pub(crate) next_files_id: u64,
@@ -136,6 +144,11 @@ impl Workspace {
             Ok(list) => (list, None),
             Err(e) => (Vec::new(), Some(e)),
         };
+        let theme = Theme::named(&settings::get(&settings::path(&store), settings::TERMINAL_THEME).unwrap_or_default());
+        let opacity = clamp_opacity(
+            settings::get(&settings::path(&store), settings::TERMINAL_OPACITY).and_then(|s| s.parse().ok()).unwrap_or(1.),
+        );
+        window.set_background_appearance(opacity::appearance(opacity));
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
         Self {
@@ -156,6 +169,10 @@ impl Workspace {
             resizing: false,
             typing: Default::default(),
             broadcast: None,
+            theme,
+            theme_picker: false,
+            opacity,
+            slider: Default::default(),
             files: Vec::new(),
             active_files: 0,
             next_files_id: 0,

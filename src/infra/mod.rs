@@ -1,7 +1,8 @@
 //! The outside world: the SSH/SFTP backend (real or demo), the local disk,
-//! profiles.json, the Keychain, local apps and the async runtime.
+//! profiles.json and settings.json, the Keychain, local apps and the async runtime.
 //! Depends on `domain`, never on the UI.
 
 pub mod runtime;
+pub mod settings;
 pub mod sftp;
 pub mod ssh;

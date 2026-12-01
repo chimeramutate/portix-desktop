@@ -185,7 +185,8 @@ fn meter(p: &Palette, label: &'static str, used: u64, total: u64) -> impl IntoEl
         })
 }
 
-pub fn footer(f: &Footer, p: &Palette) -> impl IntoElement {
+/// `trailing` sits at the right end whatever the state.
+pub fn footer(f: &Footer, p: &Palette, trailing: impl IntoElement) -> impl IntoElement {
     let bar = div()
         .flex()
         .items_center()
@@ -195,10 +196,11 @@ pub fn footer(f: &Footer, p: &Palette) -> impl IntoElement {
         .text_xs()
         .border_t_1()
         .border_color(rgb(p.border))
+        .bg(rgb(p.bg))
         .text_color(rgb(p.text));
-    match f {
-        Footer::Unavailable => bar.text_color(rgb(p.amber)).child("System info unavailable"),
-        Footer::Loading => bar.text_color(rgb(p.muted)).child("--"),
+    let bar = match f {
+        Footer::Unavailable => bar.child(div().text_color(rgb(p.amber)).child("System info unavailable")),
+        Footer::Loading => bar.child(div().text_color(rgb(p.muted)).child("--")),
         Footer::Ready(s) => {
             let os = s.os.split_whitespace().next().unwrap_or("--").to_string();
             bar.child(os)
@@ -206,7 +208,8 @@ pub fn footer(f: &Footer, p: &Palette) -> impl IntoElement {
                 .child(meter(p, "Memory", s.memory_used_bytes, s.memory_total_bytes))
                 .child(meter(p, "Disk", s.disk_used_bytes, s.disk_total_bytes))
         }
-    }
+    };
+    bar.child(div().flex_1()).child(trailing)
 }
 
 #[cfg(test)]

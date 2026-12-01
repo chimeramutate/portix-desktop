@@ -94,8 +94,8 @@ pub fn set_field(path: &Path, id: &str, key: &str, value: &str) -> Result<(), St
     write_atomic(path, &list)
 }
 
-pub fn write_atomic(path: &Path, list: &[Value]) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+pub fn write_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }

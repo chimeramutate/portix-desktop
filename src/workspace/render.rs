@@ -47,7 +47,8 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(p.bg))
+            // A see-through terminal needs nothing opaque behind it.
+            .when(!(terminals && self.opacity < 1.), |d| d.bg(rgb(p.bg)))
             .text_color(rgb(p.text))
             .child(
                 ui::top_bar(p, title())
@@ -98,6 +99,7 @@ impl Render for Workspace {
                     .when(form, |row| row.children(self.render_panel(p, cx))),
             )
             .children(self.render_file_dialog(p, cx))
+            .children(self.theme_picker(p, cx))
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
                 let (cancel, primary) = session::dialog_keys(asking);
