@@ -21,6 +21,7 @@ use crate::infra::ssh::backend;
 use crate::features::ssh::terminals::find_bar;
 use crate::features::ssh::sftp;
 use crate::features::ssh::terminals::footer;
+use crate::features::ssh::terminals::typing;
 use crate::domain::sftp::transfers;
 
 pub use terminals::font_size;
@@ -94,6 +95,10 @@ pub struct Workspace {
     pub(crate) groups: split::Groups,
     /// A divider is being dragged; drop strips stay hidden.
     pub(crate) resizing: bool,
+    /// Where keystrokes go; shared with the terminals' write sinks.
+    pub(crate) typing: typing::Shared,
+    /// The workspace whose panes all get what is typed in any of them.
+    pub(crate) broadcast: Option<u64>,
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
     pub(crate) next_files_id: u64,
@@ -149,6 +154,8 @@ impl Workspace {
             active_session: 0,
             groups: split::Groups::default(),
             resizing: false,
+            typing: Default::default(),
+            broadcast: None,
             files: Vec::new(),
             active_files: 0,
             next_files_id: 0,

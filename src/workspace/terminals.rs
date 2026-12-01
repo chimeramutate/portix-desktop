@@ -5,6 +5,7 @@ use gpui::{Context, Focusable, Window, div, prelude::*, px, rgb};
 
 use super::{Workspace, profile_for};
 use crate::features::ssh::terminals::split_view::{DraggedSession, drag_session};
+use crate::features::ssh::terminals::typing::lock;
 use crate::features::ssh::session;
 
 /// Terminal font size from profiles.json; 0, negative, NaN or huge sizes hang the UI.
@@ -20,6 +21,8 @@ impl Workspace {
         }
         let id = self.sessions.remove(ix).ssh_id;
         self.groups.remove(&id);
+        lock(&self.typing).remove(&id);
+        self.sync_typing();
         session::disconnect(id);
         if self.sessions.is_empty() {
             self.show_profiles(window, cx);

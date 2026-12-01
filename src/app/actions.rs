@@ -9,7 +9,7 @@ actions!(
     [
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
         PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
-        FindNext, FindPrev, FindClose, PathGo
+        FindNext, FindPrev, FindClose, PathGo, Broadcast
     ]
 );
 
@@ -24,6 +24,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", Tab, Some("!Terminal")),
         KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
         KeyBinding::new("secondary-f", Find, Some("Terminal")),
+        KeyBinding::new("secondary-b", Broadcast, Some("Terminal")),
         KeyBinding::new("secondary-=", ZoomIn, Some("Terminal")),
         KeyBinding::new("secondary--", ZoomOut, Some("Terminal")),
         KeyBinding::new("secondary-0", ZoomReset, Some("Terminal")),

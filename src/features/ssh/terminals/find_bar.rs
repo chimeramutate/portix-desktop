@@ -6,7 +6,7 @@ use gpui::{Context, Entity, Focusable, Subscription, div, prelude::*, px, rgb};
 
 use crate::ui::form_widgets::button;
 use crate::ui::text_input::TextInput;
-use crate::app::actions::{Find, FindClose, FindNext, FindPrev, ZoomIn, ZoomOut, ZoomReset};
+use crate::app::actions::{Broadcast, Find, FindClose, FindNext, FindPrev, ZoomIn, ZoomOut, ZoomReset};
 use crate::workspace::{TermSession, Workspace};
 
 pub struct FindBar {
@@ -114,6 +114,7 @@ pub fn pane_body(s: &TermSession, p: &Palette, cx: &mut Context<Workspace>) -> g
         .flex()
         .flex_col()
         .key_context("Terminal")
+        .on_action(cx.listener(|this, _: &Broadcast, _, cx| this.toggle_broadcast(cx)))
         .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
         .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(cx, |cur, _| cur + 1.)))
         .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(cx, |cur, _| cur - 1.)))

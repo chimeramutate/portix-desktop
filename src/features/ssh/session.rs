@@ -20,6 +20,7 @@ use crate::ui::dialogs::{self, Dialog, DialogEvent};
 use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use crate::ui::text_input::TextInput;
 use crate::infra::ssh::keychain;
+use crate::features::ssh::terminals::typing::{self, lock};
 use crate::workspace::{TermSession, View, Workspace, font_size};
 
 /// What a connect opens once it succeeds.
@@ -416,8 +417,11 @@ impl Workspace {
             }
         });
         let resize_tx = cmd_tx.clone();
+        // Keystrokes go through `typing`, which may send them to the whole workspace.
+        lock(&self.typing).add(info.id.clone(), Box::new(move |bytes| drop(cmd_tx.send(Cmd::Input(bytes)))));
+        let (typing, from) = (self.typing.clone(), info.id.clone());
         let sink = StreamSink {
-            write: Box::new(move |bytes| drop(cmd_tx.send(Cmd::Input(bytes)))),
+            write: Box::new(move |bytes| typing::send(&typing, &from, bytes)),
             resize: Box::new(move |cols, rows| drop(resize_tx.send(Cmd::Resize(cols, rows)))),
         };
         let (session, events) = Session::stream(80, 24, rx, sink);

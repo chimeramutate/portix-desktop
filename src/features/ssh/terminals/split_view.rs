@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::find_bar;
+use super::typing::lock;
 use crate::domain::ssh::split::{Axis, Side, Split};
 use crate::workspace::Workspace;
 
@@ -141,6 +142,8 @@ impl Workspace {
         };
         let active = ix == self.active_session;
         let dropping = cx.has_active_drag() && !self.resizing;
+        // Amber marks every pane that gets what is typed, a warning when they are different hosts.
+        let together = multi && self.broadcast.is_some_and(|g| self.groups.get(g).is_some_and(|g| g.root.contains(id)));
         let header = multi.then(|| {
             let close_id = id.to_owned();
             let head = div()
@@ -157,6 +160,19 @@ impl Workspace {
                 .cursor(CursorStyle::OpenHand)
                 .child("\u{2807}")
                 .child(div().flex_1().min_w_0().truncate().child(s.name.clone()))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("pane-broadcast-{id}")))
+                        .px_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(together, |d| d.bg(rgb(p.amber)).text_color(rgb(p.bg)))
+                        .when(!together, |d| d.hover(|h| h.bg(rgb(p.surface_dark))))
+                        .tooltip(ui::tooltip(if together { "Typing in every pane (\u{2318}B)" } else { "Type in every pane (\u{2318}B)" }.into()))
+                        .child("All")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_broadcast(cx))),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("pane-unsplit-{id}")))
@@ -182,7 +198,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .when(multi, |d| {
-                d.m(px(2.)).rounded(px(6.)).overflow_hidden().border_1().border_color(rgb(if active { p.accent } else { p.border }))
+                d.m(px(2.)).rounded(px(6.)).overflow_hidden().border_1().border_color(rgb(if active { p.accent } else if together { p.amber } else { p.border }))
             })
             // Before the terminal takes the click, so the clicked pane becomes the active one.
             .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -202,11 +218,29 @@ impl Workspace {
         if self.groups.split(target, dragged, side).is_none() {
             return;
         }
+        self.sync_typing();
         if let Some(ix) = self.sessions.iter().position(|s| s.ssh_id == dragged) {
             self.active_session = ix;
             window.focus(&self.sessions[ix].view.focus_handle(cx));
         }
         cx.notify();
+    }
+
+    /// Cmd-B or "All": what is typed in one pane of the workspace goes to all of them.
+    pub(crate) fn toggle_broadcast(&mut self, cx: &mut Context<Self>) {
+        let Some(g) = self.sessions.get(self.active_session).and_then(|s| self.groups.of(&s.ssh_id)) else { return };
+        self.broadcast = if self.broadcast == Some(g.id) { None } else { Some(g.id) };
+        self.sync_typing();
+        cx.notify();
+    }
+
+    /// Matches who types together to the broadcasting workspace as it is now.
+    pub(crate) fn sync_typing(&mut self) {
+        let ids = self.broadcast.and_then(|g| self.groups.get(g)).map(|g| g.root.ids().into_iter().map(String::from).collect());
+        if ids.is_none() {
+            self.broadcast = None;
+        }
+        lock(&self.typing).set_together(ids.unwrap_or_default());
     }
 
     fn resize_split(&mut self, group: u64, path: &[usize], divider: usize, fraction: f32, cx: &mut Context<Self>) {
@@ -219,6 +253,7 @@ impl Workspace {
     /// Takes a pane out of its workspace; the session stays open on its own.
     fn unsplit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.groups.remove(id);
+        self.sync_typing();
         if let Some(s) = self.sessions.get(self.active_session) {
             window.focus(&s.view.focus_handle(cx));
         }
