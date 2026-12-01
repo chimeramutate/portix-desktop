@@ -10,17 +10,17 @@ use std::path::PathBuf;
 use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
 
-use crate::domain::connect::Attempts;
+use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
-use crate::features::profiles::panel::ProfilePanel;
-use crate::domain::profiles::Profile;
-use crate::infra::store;
-use crate::features::session::Asking;
-use crate::infra::backend;
-use crate::features::terminals::find_bar;
-use crate::features::sftp;
-use crate::features::terminals::footer;
-use crate::domain::transfers;
+use crate::features::ssh::profiles::panel::ProfilePanel;
+use crate::domain::ssh::profiles::Profile;
+use crate::infra::ssh::store;
+use crate::features::ssh::session::Asking;
+use crate::infra::ssh::backend;
+use crate::features::ssh::terminals::find_bar;
+use crate::features::ssh::sftp;
+use crate::features::ssh::terminals::footer;
+use crate::domain::sftp::transfers;
 
 pub use terminals::font_size;
 

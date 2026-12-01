@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::domain::editors::{CODE_EDITORS, DEFAULT_APP, Editor};
+use crate::domain::sftp::editors::{CODE_EDITORS, DEFAULT_APP, Editor};
 
 /// The code editors installed in `apps` folders, then the default app.
 pub fn installed_in(apps: &[PathBuf]) -> Vec<Editor> {

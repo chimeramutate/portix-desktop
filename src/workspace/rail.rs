@@ -1,13 +1,15 @@
-//! The navigation rail: Profiles, Terminals, Files, and the views not ported yet.
+//! The navigation rail: the SSH module (Profiles, Terminals, Files), a divider,
+//! then the other modules, each separate from SSH profiles.
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
-use gpui::{Context, Focusable, prelude::*};
+use gpui::{Context, Focusable, div, prelude::*, px, rgb};
 
 use super::{TITLE, View, Workspace};
 
-/// Views that exist in the Flutter app but not in this build yet: shown on the
-/// rail so the layout matches, disabled so they never open an empty screen.
-const NOT_PORTED: [(Icon, &str); 3] = [
+/// Modules other than SSH, as in the Flutter app. Each gets its own folder and
+/// settings when ported, never fields on a profile. Until then they are shown
+/// so the layout matches, disabled so they never open an empty screen.
+const OTHER_MODULES: [(Icon, &str); 3] = [
     (Icon::Computer, "RDP (not in this build yet)"),
     (Icon::Cube, "Kubernetes (not in this build yet)"),
     (Icon::ManageSearch, "Kibana (not in this build yet)"),
@@ -64,7 +66,9 @@ impl Workspace {
                         }
                     })),
             )
-            .children(NOT_PORTED.iter().enumerate().map(|(ix, (icon, label))| {
+            // SSH above, other modules below.
+            .child(div().mx_3().my_2().h(px(1.)).bg(rgb(p.border)))
+            .children(OTHER_MODULES.iter().enumerate().map(|(ix, (icon, label))| {
                 ui::rail_item(p, ("rail", ix), *icon, *label, false, false)
             }))
     }

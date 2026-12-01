@@ -7,9 +7,9 @@ use super::{View, Workspace, title};
 use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::button;
-use crate::features::profiles::panel::PANEL_WIDTH;
-use crate::features::terminals::find_bar;
-use crate::features::session;
+use crate::features::ssh::profiles::panel::PANEL_WIDTH;
+use crate::features::ssh::terminals::find_bar;
+use crate::features::ssh::session;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

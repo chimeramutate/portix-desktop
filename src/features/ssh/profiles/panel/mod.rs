@@ -14,15 +14,15 @@ use gpui::{
 
 use crate::infra::runtime::runtime;
 use crate::ui::form_widgets::{button, checkbox, chip, dropdown, field, section, segmented, swatches};
-use crate::domain::profile_form::{
+use crate::domain::ssh::profile_form::{
     Draft, dependents_notice, is_dirty, jump_dependents, jump_options, parse_tags, valid_key_name,
 };
-use crate::domain::profiles::{AuthMethod, Fields, Profile};
-use crate::infra::store::{self, Saved};
+use crate::domain::ssh::profiles::{AuthMethod, Fields, Profile};
+use crate::infra::ssh::store::{self, Saved};
 use crate::ui::text_input::TextInput;
 use crate::app::actions::PanelCancel;
-use crate::infra::keychain;
-use crate::infra::local_fs::list_keypairs;
+use crate::infra::ssh::keychain;
+use crate::infra::sftp::local_fs::list_keypairs;
 use crate::workspace::Workspace;
 
 pub const PANEL_WIDTH: f32 = 380.;
@@ -115,7 +115,7 @@ impl ProfilePanel {
 }
 
 fn ssh_dir() -> PathBuf {
-    crate::infra::backend::home().unwrap_or_default().join(".ssh")
+    crate::infra::ssh::backend::home().unwrap_or_default().join(".ssh")
 }
 
 fn now_micros() -> u128 {
@@ -533,10 +533,10 @@ mod tests {
         assert_eq!(saved, Saved::Recreated);
         assert_eq!(raw[0]["host"], "h.example");
         assert_eq!(raw[0]["name"], "R");
-        for k in ["id", "name", "host", "port", "username", "group", "tags", "authMethod", "credentialLabel", "defaultPath", "status", "color", "startupCommand", "terminalFontSize", "lastUsedLabel", "osIconAsset", "jumpProfileId", "forwardAgent", "runsKubernetes"] {
+        for k in ["id", "name", "host", "port", "username", "group", "tags", "authMethod", "credentialLabel", "defaultPath", "status", "color", "startupCommand", "terminalFontSize", "lastUsedLabel", "osIconAsset", "jumpProfileId", "forwardAgent"] {
             assert!(raw[0].get(k).is_some(), "missing {k}");
         }
-        assert_eq!(raw[0].as_object().unwrap().len(), 19);
+        assert_eq!(raw[0].as_object().unwrap().len(), 18);
     }
 
     #[test]

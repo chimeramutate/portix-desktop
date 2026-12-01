@@ -1,7 +1,4 @@
-//! The screens: Profiles, Terminals and Files, and the connect flow they share.
-//! Each adds its own `impl Workspace`.
+//! The screens, one folder per module. Today only `ssh` (Profiles, Terminals,
+//! Files); Kubernetes and Kibana come as their own folders.
 
-pub mod profiles;
-pub mod session;
-pub mod sftp;
-pub mod terminals;
+pub mod ssh;

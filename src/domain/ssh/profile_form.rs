@@ -1,9 +1,9 @@
 
 use serde_json::{Value, json};
 
-use crate::domain::connect;
-use crate::domain::profiles::{AuthMethod, Profile, SAVED_PASSWORD};
-use crate::domain::profiles::Fields;
+use crate::domain::ssh::connect;
+use crate::domain::ssh::profiles::{AuthMethod, Profile, SAVED_PASSWORD};
+use crate::domain::ssh::profiles::Fields;
 
 /// Holds no secret: the password lives only in the TextInput.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -22,7 +22,6 @@ pub struct Draft {
     pub startup_command: String,
     pub font_size: String,
     pub forward_agent: bool,
-    pub runs_kubernetes: bool,
 }
 
 fn num(n: f32) -> String {
@@ -49,7 +48,6 @@ impl Draft {
             startup_command: p.startup_command.clone(),
             font_size: num(p.terminal_font_size.unwrap_or(14.0)),
             forward_agent: p.forward_agent,
-            runs_kubernetes: p.runs_kubernetes,
         }
     }
 
@@ -94,7 +92,6 @@ impl Draft {
             ("startupCommand", json!(self.startup_command)),
             ("terminalFontSize", font),
             ("forwardAgent", json!(self.forward_agent)),
-            ("runsKubernetes", json!(self.runs_kubernetes)),
         ]
     }
 
@@ -203,6 +200,18 @@ mod tests {
         assert!(d.changes(Some(&d.clone()), false, true).is_empty());
     }
 
+    /// Profiles are SSH and SFTP only: other modules (Kubernetes, Kibana) keep
+    /// their settings elsewhere, and a value the Flutter app wrote is left alone.
+    #[test]
+    fn profile_is_ssh_only() {
+        let p = prof(r#"{"id":"a","name":"n","host":"h","runsKubernetes":true}"#);
+        let d = Draft::from_profile(&p);
+        let mut edited = d.clone();
+        edited.name = "m".into();
+        assert!(!edited.changes(Some(&d), false, false).contains_key("runsKubernetes"));
+        assert!(!named("N", "h").changes(None, false, false).contains_key("runsKubernetes"));
+    }
+
     #[test]
     fn new_profile_emits_every_key() {
         let c = named("N", "h").changes(None, false, false);
@@ -210,7 +219,7 @@ mod tests {
         keys.sort();
         let mut want = vec![
             "name", "group", "tags", "color", "host", "port", "username", "authMethod", "credentialLabel",
-            "jumpProfileId", "startupCommand", "terminalFontSize", "forwardAgent", "runsKubernetes",
+            "jumpProfileId", "startupCommand", "terminalFontSize", "forwardAgent",
         ];
         want.sort();
         assert_eq!(keys, want);

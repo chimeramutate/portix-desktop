@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use crate::infra::apps;
-use crate::domain::editors::{self, Editor};
-use crate::domain::text_diff;
+use crate::infra::sftp::apps;
+use crate::domain::sftp::editors::{self, Editor};
+use crate::domain::sftp::text_diff;
 
 use super::*;
 

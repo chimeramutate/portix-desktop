@@ -7,7 +7,7 @@ mod menus;
 use portix_ui::{self as ui, gpui};
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 
-use crate::infra::backend;
+use crate::infra::ssh::backend;
 use crate::workspace::{self, Workspace};
 
 pub fn run() {

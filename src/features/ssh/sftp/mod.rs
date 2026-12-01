@@ -16,7 +16,7 @@ type Action = fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>);
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use crate::infra::backend::sftp;
+use crate::infra::ssh::backend::sftp;
 use portix_ssh::domain::errors::PortixError;
 use portix_ui::{self as ui, Palette, gpui};
 use gpui::{
@@ -25,15 +25,15 @@ use gpui::{
 };
 
 use crate::infra::runtime::runtime;
-use crate::domain::files::{self, Entry, base_name};
+use crate::domain::sftp::files::{self, Entry, base_name};
 use crate::ui::form_widgets::{button, checkbox, field};
-use crate::domain::profiles::Profile;
-use crate::features::session::{ConnectKind, disconnect_sftp, sftp_error};
+use crate::domain::ssh::profiles::Profile;
+use crate::features::ssh::session::{ConnectKind, disconnect_sftp, sftp_error};
 use crate::ui::text_input::TextInput;
-use crate::domain::transfers::{self, Direction, JobState, Progress};
+use crate::domain::sftp::transfers::{self, Direction, JobState, Progress};
 use crate::app::actions::{DialogCancel, DialogConfirm, PathGo};
 use crate::ui::dialogs;
-use crate::infra::local_fs;
+use crate::infra::sftp::local_fs;
 use crate::workspace::{FilesTab, View, Workspace, profile_for};
 
 pub struct Pane {
@@ -112,11 +112,11 @@ pub enum FileDialog {
     /// Asks about `pending[0]`; the rest wait their turn. Never empty.
     Replace { tab: u64, direction: Direction, target_dir: String, pending: Vec<Entry> },
     /// Open With: one button per app.
-    OpenWith { tab: u64, remote: bool, file: Entry, editors: Vec<crate::domain::editors::Editor> },
+    OpenWith { tab: u64, remote: bool, file: Entry, editors: Vec<crate::domain::sftp::editors::Editor> },
     /// A remote file the default app might run as a program.
-    Runnable { tab: u64, file: Entry, editor: crate::domain::editors::Editor },
+    Runnable { tab: u64, file: Entry, editor: crate::domain::sftp::editors::Editor },
     /// A watched copy was saved: write it over the remote file?
-    Upload { tab: u64, edit: u64, name: String, remote_path: String, diff: crate::domain::text_diff::TextDiff, error: Option<String>, busy: bool },
+    Upload { tab: u64, edit: u64, name: String, remote_path: String, diff: crate::domain::sftp::text_diff::TextDiff, error: Option<String>, busy: bool },
 }
 
 impl FileDialog {
@@ -277,7 +277,7 @@ impl Workspace {
             ConnectKind::Sftp { from: Some(f), .. } => self.files.iter().find(|t| t.id == f),
             _ => None,
         };
-        let home = crate::infra::backend::home().unwrap_or_default().to_string_lossy().into_owned();
+        let home = crate::infra::ssh::backend::home().unwrap_or_default().to_string_lossy().into_owned();
         let local_start = from.map(|t| t.local.dir.clone()).filter(|d| !d.is_empty()).unwrap_or(home);
         let start = from.map(|t| t.remote.dir.clone()).filter(|d| !d.is_empty()).unwrap_or(start);
         let id = self.next_files_id;
@@ -338,7 +338,7 @@ impl Workspace {
             })
         } else {
             runtime().spawn_blocking(move || {
-                let home = crate::infra::backend::home().unwrap_or_default();
+                let home = crate::infra::ssh::backend::home().unwrap_or_default();
                 std::fs::canonicalize(expand_home(&dir, &home))
                     .and_then(|path| Ok((path.to_string_lossy().into_owned(), local_fs::list_local(&path)?)))
                     .map_err(|e| (e.to_string(), false))

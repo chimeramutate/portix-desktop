@@ -220,13 +220,6 @@ impl Workspace {
                         draft.forward_agent,
                         on(cx, |this, _, cx| this.edit_panel(cx, |p| p.draft.forward_agent ^= true)),
                     ))
-                    .child(checkbox(
-                        p,
-                        "runs-kubernetes",
-                        "Runs Kubernetes",
-                        draft.runs_kubernetes,
-                        on(cx, |this, _, cx| this.edit_panel(cx, |p| p.draft.runs_kubernetes ^= true)),
-                    ))
             });
 
         let bar = panel.confirm.as_ref().map(|c| {

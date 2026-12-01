@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use portix_ssh::domain::errors::PortixError;
 
-use crate::infra::backend::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
-use crate::domain::files::{Entry, base_name, join_remote};
-use crate::domain::transfers::{Direction, Job, Progress};
+use crate::infra::ssh::backend::sftp::{sftp_create_dir, sftp_download, sftp_list, sftp_resolve, sftp_upload};
+use crate::domain::sftp::files::{Entry, base_name, join_remote};
+use crate::domain::sftp::transfers::{Direction, Job, Progress};
 
 /// Files and folders under `root`, depth-first, parents before children; symlinks skipped.
 pub fn local_tree(root: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
@@ -157,7 +157,7 @@ async fn download(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> an
             None => sftp_list(id.clone(), remote).await?,
         };
         let mut ents: Vec<Entry> = listing.into_iter().map(Entry::from).filter(|e| e.name != "." && e.name != "..").collect();
-        crate::domain::files::sort_entries(&mut ents);
+        crate::domain::sftp::files::sort_entries(&mut ents);
         // Reversed so the stack pops folders in name order.
         for e in ents.into_iter().rev() {
             if e.is_dir {
@@ -189,7 +189,7 @@ async fn download_file(job: &Job, remote: String, local: PathBuf, progress: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::transfers::Queue;
+    use crate::domain::sftp::transfers::Queue;
     #[test]
     fn local_target_must_be_absent() {
         let r = std::env::temp_dir().join(format!("portix-transfers-absent-{}", std::process::id()));

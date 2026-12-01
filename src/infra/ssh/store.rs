@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::domain::profiles::{Fields, Profile};
+use crate::domain::ssh::profiles::{Fields, Profile};
 
 
 #[derive(Debug, PartialEq)]

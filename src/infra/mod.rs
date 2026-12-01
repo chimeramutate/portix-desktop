@@ -2,10 +2,6 @@
 //! profiles.json, the Keychain, local apps and the async runtime.
 //! Depends on `domain`, never on the UI.
 
-pub mod apps;
-pub mod backend;
-pub mod keychain;
-pub mod local_fs;
 pub mod runtime;
-pub mod store;
-pub mod transfer_run;
+pub mod sftp;
+pub mod ssh;

@@ -6,8 +6,8 @@ use gpui::{ClickEvent, Context, FontWeight, Window, div, img, prelude::*, px, rg
 use crate::app::actions::{Down, EditProfile, Left, NewProfile, Open, Right, Up};
 use crate::ui::form_widgets::{button, profile_color};
 use crate::ui::icons::os_logo;
-use crate::domain::profiles::Profile;
-use crate::features::session;
+use crate::domain::ssh::profiles::Profile;
+use crate::features::ssh::session;
 use crate::workspace::{Workspace, title};
 
 /// Flutter's ProfileOsIcon: the OS logo on a card tile, or the colored server icon.

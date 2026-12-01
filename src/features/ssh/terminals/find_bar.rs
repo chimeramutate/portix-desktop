@@ -111,7 +111,7 @@ impl Workspace {
 pub fn terminal(
     s: &TermSession,
     p: &Palette,
-    footer: &crate::features::terminals::footer::Footer,
+    footer: &crate::features::ssh::terminals::footer::Footer,
     cx: &mut Context<Workspace>,
 ) -> gpui::AnyElement {
     div()
@@ -125,7 +125,7 @@ pub fn terminal(
         .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom(cx, |_, profile| profile)))
         .children(s.find.as_ref().map(|f| bar(f, p, cx)))
         .child(div().flex_1().min_h_0().child(s.view.clone()))
-        .child(crate::features::terminals::footer::footer(footer, p))
+        .child(crate::features::ssh::terminals::footer::footer(footer, p))
         .into_any_element()
 }
 

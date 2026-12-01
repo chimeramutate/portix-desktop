@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use crate::infra::backend::ssh;
+use crate::infra::ssh::backend::ssh;
 use portix_ssh::domain::session::RemoteSystemSnapshot;
 use portix_ui::{Palette, gpui};
 use gpui::{Context, Window, div, prelude::*, px, rgb};
 
 use crate::infra::runtime::runtime;
-use crate::domain::files::bytes_label;
+use crate::domain::sftp::files::bytes_label;
 use crate::workspace::{View, Workspace};
 
 const POLL: Duration = Duration::from_secs(4);
@@ -110,7 +110,7 @@ impl Workspace {
         let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id && p.os_icon_asset != asset) else { return };
         profile.os_icon_asset = asset.into();
         let store = self.store.clone();
-        runtime().spawn_blocking(move || crate::infra::store::set_field(&store, &id, "osIconAsset", asset));
+        runtime().spawn_blocking(move || crate::infra::ssh::store::set_field(&store, &id, "osIconAsset", asset));
     }
 
     /// Starts, restarts or stops the poll so it follows the visible session.

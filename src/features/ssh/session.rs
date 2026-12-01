@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::infra::backend::{sftp, ssh};
+use crate::infra::ssh::backend::{sftp, ssh};
 use portix_ssh::application::session_manager::SessionIo;
 use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::session::SessionInfo;
@@ -14,12 +14,12 @@ use portix_terminal::portix::view::TerminalView;
 use portix_ui::gpui;
 use gpui::{AppContext, Context, Focusable, Window};
 
-use crate::domain::connect::{self, Outcome, Secrets};
+use crate::domain::ssh::connect::{self, Outcome, Secrets};
 use crate::infra::runtime::runtime;
 use crate::ui::dialogs::{self, Dialog, DialogEvent};
-use crate::domain::profiles::{AuthMethod, Profile};
+use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use crate::ui::text_input::TextInput;
-use crate::infra::keychain;
+use crate::infra::ssh::keychain;
 use crate::workspace::{TermSession, View, Workspace, font_size};
 
 /// What a connect opens once it succeeds.
@@ -232,7 +232,7 @@ impl Workspace {
             Ok(Err(e)) => e,
             Err(e) => return self.give_up(attempt, e.to_string()),
         };
-        let home = crate::infra::backend::home().unwrap_or_default();
+        let home = crate::infra::ssh::backend::home().unwrap_or_default();
         let owner = connect::chain(&attempt.target, &attempt.all)
             .ok()
             .and_then(|c| connect::passphrase_owner(&err, &c, &home).map(str::to_owned))

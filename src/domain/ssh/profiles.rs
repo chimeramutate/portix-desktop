@@ -42,8 +42,6 @@ pub struct Profile {
     #[serde(default)]
     pub startup_command: String,
     #[serde(default)]
-    pub runs_kubernetes: bool,
-    #[serde(default)]
     pub jump_profile_id: Option<String>,
     #[serde(default)]
     pub forward_agent: bool,

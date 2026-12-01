@@ -2,13 +2,8 @@
 //! as plain data and functions. Nothing here touches the disk, the network,
 //! the Keychain or the UI; `tests::domain_stays_pure` holds that line.
 
-pub mod connect;
-pub mod editors;
-pub mod files;
-pub mod profile_form;
-pub mod profiles;
-pub mod text_diff;
-pub mod transfers;
+pub mod sftp;
+pub mod ssh;
 
 #[cfg(test)]
 mod tests {
@@ -17,13 +12,13 @@ mod tests {
     #[test]
     fn domain_stays_pure() {
         let sources = [
-            ("connect", include_str!("connect.rs")),
-            ("editors", include_str!("editors.rs")),
-            ("files", include_str!("files.rs")),
-            ("profile_form", include_str!("profile_form.rs")),
-            ("profiles", include_str!("profiles.rs")),
-            ("text_diff", include_str!("text_diff.rs")),
-            ("transfers", include_str!("transfers.rs")),
+            ("ssh/connect", include_str!("ssh/connect.rs")),
+            ("sftp/editors", include_str!("sftp/editors.rs")),
+            ("sftp/files", include_str!("sftp/files.rs")),
+            ("ssh/profile_form", include_str!("ssh/profile_form.rs")),
+            ("ssh/profiles", include_str!("ssh/profiles.rs")),
+            ("sftp/text_diff", include_str!("sftp/text_diff.rs")),
+            ("sftp/transfers", include_str!("sftp/transfers.rs")),
         ];
         let forbidden = ["crate::infra", "crate::ui", "crate::features", "crate::workspace", "crate::app", "gpui", "tokio", "std::fs", "std::process"];
         for (name, src) in sources {
