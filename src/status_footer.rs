@@ -101,6 +101,12 @@ pub fn short_uptime(raw: &str) -> String {
         .join(" ")
 }
 
+/// The timer is made inside the task: made on the gpui thread, outside any
+/// tokio runtime, it panics and aborts the app.
+fn fetch(id: String) -> tokio::task::JoinHandle<Result<anyhow::Result<RemoteSystemSnapshot>, tokio::time::error::Elapsed>> {
+    runtime().spawn(async move { tokio::time::timeout(SNAPSHOT_TIMEOUT, ssh::remote_system_snapshot(id)).await })
+}
+
 impl Workspace {
     /// Starts, restarts or stops the poll so it follows the visible session.
     /// Called every render; only acts when the wanted session changed.
@@ -119,10 +125,7 @@ impl Workspace {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     let id = id.clone();
-                    let snap = runtime()
-                        .spawn(tokio::time::timeout(SNAPSHOT_TIMEOUT, ssh::remote_system_snapshot(id)))
-                        .await;
-                    let footer = footer_from(snap);
+                    let footer = footer_from(fetch(id).await);
                     if this
                         .update(cx, |this, cx| {
                             this.footer = footer;
@@ -220,6 +223,13 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(1), never).await
         });
         assert!(matches!(footer_from(Ok(hung)), Footer::Unavailable));
+    }
+
+    /// Like the gpui thread: no tokio runtime here. An unknown session is an error, not a crash.
+    #[test]
+    fn fetch_from_outside_the_runtime() {
+        let r = runtime().block_on(fetch("no-such-session".into()));
+        assert!(matches!(footer_from(r), Footer::Unavailable));
     }
 
     #[test]
