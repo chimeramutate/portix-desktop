@@ -441,6 +441,14 @@ pub mod sftp {
         Ok(())
     }
 
+    pub async fn sftp_write(id: String, path: String, data: Vec<u8>) -> anyhow::Result<()> {
+        if !on() {
+            return real::sftp_write(id, path, data).await;
+        }
+        live(&id)?;
+        Ok(fs::write(server_path(&path), data)?)
+    }
+
     pub async fn sftp_chmod(id: String, path: String, mode: u32) -> anyhow::Result<()> {
         if !on() {
             return real::sftp_chmod(id, path, mode).await;

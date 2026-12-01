@@ -51,8 +51,11 @@ fn items(m: &FileMenu, n: usize, one_dir: bool) -> Vec<(&'static str, bool, Acti
         ("Upload", n >= 1, |this, id, w, cx| this.send_selection(id, false, w, cx))
     };
     let mut list: Vec<(&'static str, bool, Action)> = Vec::new();
-    if one_dir {
-        list.push(("Open", true, |this, id, w, cx| this.open_selected_dir(id, w, cx)));
+    if n == 1 {
+        list.push(("Open", true, |this, id, w, cx| this.open_selected_row(id, w, cx)));
+    }
+    if n == 1 && !one_dir {
+        list.push(("Open With\u{2026}", true, |this, id, w, cx| this.open_with(id, w, cx)));
     }
     list.extend([
         send,
@@ -133,15 +136,6 @@ impl Workspace {
         if let Some(m) = &mut self.file_menu {
             m.highlight = next_enabled(&enabled, m.highlight, delta);
             cx.notify();
-        }
-    }
-
-    fn open_selected_dir(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
-        let [path] = pane.selected.as_slice() else { return };
-        if pane.known().any(|e| e.is_dir && e.path == *path) {
-            let path = path.clone();
-            self.load_pane(tab, remote, path, window, cx);
         }
     }
 
@@ -240,7 +234,7 @@ mod tests {
     fn one_remote_folder() {
         let got = labels(&menu(true, true), &["/h/app"]);
         assert_eq!(got[0], ("Open", true));
-        assert_eq!(got[1], ("Download", true));
+        assert_eq!(got[1], ("Download", true), "a folder has no Open With");
         assert!(got.contains(&("Permissions", true)));
         assert!(got.contains(&("New file", true)));
     }
@@ -257,7 +251,7 @@ mod tests {
     #[test]
     fn local_rows_upload_and_have_no_permissions() {
         let got = labels(&menu(false, true), &["/h/a.txt"]);
-        assert_eq!(got[0], ("Upload", true));
+        assert_eq!(got[..3], [("Open", true), ("Open With\u{2026}", true), ("Upload", true)]);
         assert!(!got.iter().any(|(l, _)| *l == "Permissions"));
     }
 }

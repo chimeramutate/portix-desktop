@@ -1,11 +1,13 @@
 //! The Files view: a tab per SFTP session, each with a local and a remote pane.
 
 mod dialog;
+mod edit;
 mod menu;
 mod pane;
 mod search;
 mod transfer;
 
+pub use edit::EditCopy;
 pub use menu::FileMenu;
 use pane::{actions_row, pane_view};
 
@@ -106,6 +108,12 @@ pub enum FileDialog {
     Permissions { tab: u64, path: String, mode: u32, input: Entity<TextInput>, error: Option<String>, busy: bool },
     /// Asks about `pending[0]`; the rest wait their turn. Never empty.
     Replace { tab: u64, direction: Direction, target_dir: String, pending: Vec<Entry> },
+    /// Open With: one button per app.
+    OpenWith { tab: u64, remote: bool, file: Entry, editors: Vec<crate::editors::Editor> },
+    /// A remote file the default app might run as a program.
+    Runnable { tab: u64, file: Entry, editor: crate::editors::Editor },
+    /// A watched copy was saved: write it over the remote file?
+    Upload { tab: u64, edit: u64, name: String, remote_path: String, error: Option<String>, busy: bool },
 }
 
 impl FileDialog {
@@ -115,24 +123,28 @@ impl FileDialog {
             | FileDialog::Move { tab, .. }
             | FileDialog::Delete { tab, .. }
             | FileDialog::Permissions { tab, .. }
-            | FileDialog::Replace { tab, .. } => *tab,
+            | FileDialog::Replace { tab, .. }
+            | FileDialog::OpenWith { tab, .. }
+            | FileDialog::Runnable { tab, .. }
+            | FileDialog::Upload { tab, .. } => *tab,
         }
     }
 
     fn input(&self) -> Option<&Entity<TextInput>> {
         match self {
             FileDialog::Name { input, .. } | FileDialog::Move { input, .. } | FileDialog::Permissions { input, .. } => Some(input),
-            FileDialog::Delete { .. } | FileDialog::Replace { .. } => None,
+            _ => None,
         }
     }
 
     /// The inline error and busy flag of dialogs that run an operation and stay open.
     fn state(&mut self) -> Option<(&mut Option<String>, &mut bool)> {
         match self {
-            FileDialog::Name { error, busy, .. } | FileDialog::Move { error, busy, .. } | FileDialog::Permissions { error, busy, .. } => {
-                Some((error, busy))
-            }
-            FileDialog::Delete { .. } | FileDialog::Replace { .. } => None,
+            FileDialog::Name { error, busy, .. }
+            | FileDialog::Move { error, busy, .. }
+            | FileDialog::Permissions { error, busy, .. }
+            | FileDialog::Upload { error, busy, .. } => Some((error, busy)),
+            _ => None,
         }
     }
 }
@@ -277,6 +289,7 @@ impl Workspace {
             remote,
             focused_remote: false,
             lost: false,
+            notice: None,
         });
         self.active_files = self.files.len() - 1;
         self.view = View::Files;
@@ -372,6 +385,7 @@ impl Workspace {
             return;
         }
         let tab = self.files.remove(ix);
+        self.drop_edits(tab.id, cx);
         self.queue.cancel_tab(tab.id);
         self.file_dialogs.retain(|d| d.tab() != tab.id);
         disconnect_sftp(tab.sftp_id);

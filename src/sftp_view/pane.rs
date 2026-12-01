@@ -29,6 +29,7 @@ pub(super) fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<
             let b = button(p, ("file-op", id as usize * 16 + ix), label, false);
             if enabled { b.on_click(cx.listener(move |this, _, w, cx| f(this, id, w, cx))) } else { b.opacity(0.4).cursor_default() }
         }))
+        .children(tab.notice.clone().map(|n| div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(p.muted)).child(n)))
 }
 
 pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -219,6 +220,9 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() == 2 && entry.is_dir {
                         return this.load_pane(id, remote, entry.path.clone(), window, cx);
+                    }
+                    if event.click_count() == 2 {
+                        return this.open_file(id, remote, entry.clone(), None, false, window, cx);
                     }
                     if let Some(pane) = this.pane_mut(id, remote) {
                         select(&mut pane.selected, &entry, event.modifiers().platform);

@@ -1,6 +1,7 @@
 mod connect;
 mod demo;
 mod dialogs;
+mod editors;
 mod files;
 mod find_bar;
 mod form_widgets;
@@ -89,6 +90,8 @@ pub struct FilesTab {
     pub focused_remote: bool,
     /// The remote session is gone: the remote pane offers Reconnect.
     pub lost: bool,
+    /// The last Open or upload result, shown by the actions.
+    pub notice: Option<String>,
 }
 
 fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
@@ -119,6 +122,9 @@ struct Workspace {
     queue: transfers::Queue,
     /// Files view dialogs, first one shown; the rest wait their turn.
     file_dialogs: Vec<sftp_view::FileDialog>,
+    /// Remote files open in local apps, watched for saves.
+    edits: Vec<sftp_view::EditCopy>,
+    next_edit_id: u64,
     /// The Files right-click menu, when open.
     file_menu: Option<sftp_view::FileMenu>,
     menu_focus: FocusHandle,
@@ -169,6 +175,8 @@ impl Workspace {
             queue: transfers::Queue::default(),
             file_dialogs: Vec::new(),
             file_menu: None,
+            edits: Vec::new(),
+            next_edit_id: 1,
             menu_focus: cx.focus_handle(),
             open_error: None,
             attempts: Attempts::default(),

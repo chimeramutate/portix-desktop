@@ -8,10 +8,11 @@ impl Workspace {
         }
         let muted = |s: String| div().text_sm().text_color(rgb(p.muted)).child(s).into_any_element();
         let error = |e: &Option<String>| e.clone().map(|e| div().text_sm().text_color(rgb(p.danger)).child(e).into_any_element());
-        let (title, body, primary): (String, Vec<gpui::AnyElement>, &str) = match self.file_dialogs.first()? {
+        let mut cancel = "Cancel";
+        let (title, body, primary): (String, Vec<gpui::AnyElement>, Option<&str>) = match self.file_dialogs.first()? {
             FileDialog::Replace { direction, pending, .. } => {
                 let e = pending.first()?;
-                (replace_title(*direction == Direction::Upload, e.is_dir).into(), vec![muted(e.name.clone())], "Replace")
+                (replace_title(*direction == Direction::Upload, e.is_dir).into(), vec![muted(e.name.clone())], Some("Replace"))
             }
             FileDialog::Name { op, original, input, error: e, .. } => {
                 let name = original.as_ref().map(|o| o.name.clone()).unwrap_or_default();
@@ -21,16 +22,16 @@ impl Workspace {
                     NameOp::NewFolder => ("New folder".into(), "Create"),
                     NameOp::NewFile => ("New file".into(), "Create"),
                 };
-                (title, [Some(field(p, "Name", input.clone().into_any_element()).into_any_element()), error(e)].into_iter().flatten().collect(), primary)
+                (title, [Some(field(p, "Name", input.clone().into_any_element()).into_any_element()), error(e)].into_iter().flatten().collect(), Some(primary))
             }
             FileDialog::Move { sources, input, error: e, .. } => {
                 let title = if let [one] = sources.as_slice() { format!("Move {}", base_name(one)) } else { format!("Move {} items", sources.len()) };
-                (title, [Some(field(p, "Target folder", input.clone().into_any_element()).into_any_element()), error(e)].into_iter().flatten().collect(), "Move")
+                (title, [Some(field(p, "Target folder", input.clone().into_any_element()).into_any_element()), error(e)].into_iter().flatten().collect(), Some("Move"))
             }
             FileDialog::Delete { remote, paths, .. } => {
                 let title = if let [one] = paths.as_slice() { format!("Delete {}?", base_name(one)) } else { format!("Delete {} items?", paths.len()) };
                 let text = if *remote { "This will delete the remote item permanently." } else { "This will delete the local item permanently." };
-                (title, vec![muted(text.into())], "Delete")
+                (title, vec![muted(text.into())], Some("Delete"))
             }
             FileDialog::Permissions { path, mode, input, error: e, .. } => {
                 let mode = files::parse_mode(&input.read(cx).text()).unwrap_or(*mode);
@@ -47,10 +48,34 @@ impl Workspace {
                 let mut body: Vec<_> = rows.collect();
                 body.push(field(p, "Numeric mode", input.clone().into_any_element()).into_any_element());
                 body.extend(error(e));
-                (format!("Permissions of {}", base_name(path)), body, "Apply")
+                (format!("Permissions of {}", base_name(path)), body, Some("Apply"))
+            }
+            FileDialog::OpenWith { file, editors, .. } => {
+                // One button per app; Enter on a focused one opens with it.
+                let apps = editors.iter().enumerate().map(|(ix, e)| {
+                    button(p, ("open-with", ix), e.name, false)
+                        .w_full()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.choose_editor(ix, window, cx)))
+                        .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| this.choose_editor(ix, window, cx)))
+                        .into_any_element()
+                });
+                (format!("Open {} with", file.name), apps.collect(), None)
+            }
+            FileDialog::Runnable { file, .. } => (
+                "Run this file?".into(),
+                vec![
+                    div().text_sm().font_weight(FontWeight::MEDIUM).child(file.name.clone()).into_any_element(),
+                    muted("It comes from the server and your system may run it as a program on this computer. Open it only if you trust the file.".into()),
+                ],
+                Some("Open anyway"),
+            ),
+            FileDialog::Upload { name, remote_path, error: e, .. } => {
+                cancel = "Not now";
+                let text = format!("{name} was saved in the editor. Write it over {remote_path} on the server?");
+                ("Upload changes?".into(), [Some(muted(text)), error(e)].into_iter().flatten().collect(), Some("Upload"))
             }
         };
-        let buttons = [("Cancel", false), (primary, true)].into_iter().enumerate().map(|(ix, (label, confirm))| {
+        let buttons = [Some((cancel, false)), primary.map(|p| (p, true))].into_iter().flatten().enumerate().map(|(ix, (label, confirm))| {
             button(p, ("file-dialog", ix), label, confirm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.answer_file_dialog(confirm, window, cx)))
                 // Enter on a focused button runs that button, not the primary one.
@@ -135,6 +160,14 @@ impl Workspace {
         self.push_file_dialog(FileDialog::Name { op, remote, tab, dir, original, input, error: None, busy: false }, window, cx);
     }
 
+    fn choose_editor(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FileDialog::OpenWith { tab, remote, file, editors }) = self.file_dialogs.first() else { return };
+        let Some(editor) = editors.get(ix).copied() else { return };
+        let (tab, remote, file) = (*tab, *remote, file.clone());
+        self.close_file_dialog(window, cx);
+        self.open_file(tab, remote, file, Some(editor), false, window, cx);
+    }
+
     pub(super) fn open_move(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
         if pane.selected.is_empty() {
@@ -207,7 +240,16 @@ impl Workspace {
         let key = d.input().map(|i| i.entity_id());
         let text = d.input().map(|i| i.read(cx).text()).unwrap_or_default();
         let (remote, task) = match d {
-            FileDialog::Replace { .. } => return,
+            FileDialog::Replace { .. } | FileDialog::OpenWith { .. } => return,
+            FileDialog::Runnable { tab, file, editor } => {
+                let (tab, file, editor) = (*tab, file.clone(), *editor);
+                self.close_file_dialog(window, cx);
+                return self.open_file(tab, true, file, Some(editor), true, window, cx);
+            }
+            FileDialog::Upload { edit, .. } => {
+                let edit = *edit;
+                return self.upload_copy(edit, window, cx);
+            }
             FileDialog::Name { op, remote, dir, original, .. } => {
                 let name = match files::valid_name(&text) {
                     Ok(n) => n.to_string(),
