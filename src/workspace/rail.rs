@@ -1,19 +1,11 @@
-//! The navigation rail: the SSH module (Profiles, Terminals, Files), a divider,
-//! then the other modules, each separate from SSH profiles.
+//! The navigation rail: the SSH module (Profiles, Terminals, Files). A later
+//! module (RDP, Kubernetes, Elastic) gets its own place below a divider when
+//! it is built, never fields on an SSH profile.
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
-use gpui::{Context, Focusable, div, prelude::*, px, rgb};
+use gpui::{Context, Focusable, prelude::*};
 
 use super::{TITLE, View, Workspace};
-
-/// Modules other than SSH, as in the Flutter app. Each gets its own folder and
-/// settings when ported, never fields on a profile. Until then they are shown
-/// so the layout matches, disabled so they never open an empty screen.
-const OTHER_MODULES: [(Icon, &str); 3] = [
-    (Icon::Computer, "RDP (not in this build yet)"),
-    (Icon::Cube, "Kubernetes (not in this build yet)"),
-    (Icon::ManageSearch, "Kibana (not in this build yet)"),
-];
 
 impl Workspace {
     pub(super) fn rail(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -66,10 +58,5 @@ impl Workspace {
                         }
                     })),
             )
-            // SSH above, other modules below.
-            .child(div().mx_3().my_2().h(px(1.)).bg(rgb(p.border)))
-            .children(OTHER_MODULES.iter().enumerate().map(|(ix, (icon, label))| {
-                ui::rail_item(p, ("rail", ix), *icon, *label, false, false)
-            }))
     }
 }
