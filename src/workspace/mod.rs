@@ -4,6 +4,7 @@
 mod rail;
 mod render;
 mod terminals;
+mod toast;
 
 use std::path::PathBuf;
 
@@ -14,6 +15,7 @@ use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHa
 use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
 use crate::features::ssh::profiles::card_menu;
+use crate::features::ssh::profiles::item::Layout;
 use crate::features::ssh::profiles::panel::ProfilePanel;
 use crate::domain::ssh::profiles::Profile;
 use crate::domain::ssh::split;
@@ -126,6 +128,13 @@ pub struct Workspace {
     pub(crate) menu_focus: FocusHandle,
     /// A profile card's "⋯" menu, when open.
     pub(crate) card_menu: Option<card_menu::CardMenu>,
+    /// An import or export running: what the progress bar says.
+    pub(crate) profile_busy: Option<String>,
+    /// Profiles as gallery cards or list rows.
+    pub(crate) layout: Layout,
+    /// The note in the corner after something worked, and how many were made.
+    pub(crate) toast: Option<toast::Toast>,
+    toast_made: u64,
     /// (title, detail) of the last failed open.
     pub(crate) open_error: Option<(String, String)>,
     pub(crate) attempts: Attempts,
@@ -156,6 +165,7 @@ impl Workspace {
             settings::get(&settings::path(&store), settings::TERMINAL_OPACITY).and_then(|s| s.parse().ok()).unwrap_or(1.),
         );
         window.set_background_appearance(opacity::appearance(opacity));
+        let layout = Layout::from_setting(settings::get(&settings::path(&store), settings::PROFILE_VIEW).as_deref());
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
         Self {
@@ -192,6 +202,10 @@ impl Workspace {
             next_edit_id: 1,
             menu_focus: cx.focus_handle(),
             card_menu: None,
+            profile_busy: None,
+            layout,
+            toast: None,
+            toast_made: 0,
             open_error: None,
             attempts: Attempts::default(),
             asking: None,

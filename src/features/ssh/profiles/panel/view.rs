@@ -250,7 +250,8 @@ impl Workspace {
                 .child(danger_button(p, "confirm-yes", yes).on_click(cx.listener(|this, _, w, cx| {
                     let Some(panel) = this.panel.as_mut().filter(|p| !p.busy) else { return };
                     match panel.confirm.take() {
-                        Some(Confirm::Discard { then }) => this.open_panel(then, w, cx),
+                        Some(Confirm::Discard { then: Some(then) }) => this.open_panel(then, w, cx),
+                        Some(Confirm::Discard { then: None }) => this.close_panel(w, cx),
                         Some(Confirm::Delete) => this.panel_delete_confirmed(w, cx),
                         None => {}
                     }
@@ -303,7 +304,24 @@ impl Workspace {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.muted))
-                        .child(if editing.is_some() { "EDIT PROFILE" } else { "NEW PROFILE" }),
+                        .child(div().flex_1().child(if editing.is_some() { "EDIT PROFILE" } else { "NEW PROFILE" }))
+                        .child(
+                            div()
+                                .id("panel-close")
+                                .tab_index(0)
+                                .size(px(24.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_sm()
+                                .hover(|h| h.bg(rgb(p.surface_card)).text_color(rgb(p.text)))
+                                .focus(|f| f.border_1().border_color(rgb(p.accent)))
+                                .tooltip(portix_ui::tooltip("Close (Esc)".into()))
+                                .child("\u{d7}")
+                                .on_click(cx.listener(|this, _, w, cx| this.request_close_panel(w, cx))),
+                        ),
                 )
                 .children(bar)
                 .child(

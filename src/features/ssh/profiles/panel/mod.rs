@@ -60,8 +60,8 @@ pub enum Target {
 }
 
 pub enum Confirm {
-    /// `then`: what to open after Discard.
-    Discard { then: Target },
+    /// `then`: what to open after Discard; None closes the panel.
+    Discard { then: Option<Target> },
     Delete,
 }
 
@@ -310,7 +310,7 @@ impl Workspace {
                 return;
             }
             if panel.dirty(cx) {
-                panel.confirm = Some(Confirm::Discard { then });
+                panel.confirm = Some(Confirm::Discard { then: Some(then) });
                 cx.notify();
                 return;
             }
@@ -332,9 +332,24 @@ impl Workspace {
         if panel.open_dropdown.take().is_some() || panel.confirm.take().is_some() {
             return cx.notify();
         }
-        if !panel.busy {
-            self.close_panel(window, cx);
+        self.request_close_panel(window, cx);
+    }
+
+    /// ×, Escape, or a click outside the panel: closes it, but asks first
+    /// when the draft has changes, so a stray click loses nothing. Cancel
+    /// closes without asking; it says what it does.
+    pub(crate) fn request_close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        if panel.busy {
+            return;
         }
+        if panel.dirty(cx) {
+            // An open Delete question gives way: the changes are what is at stake now.
+            panel.open_dropdown = None;
+            panel.confirm = Some(Confirm::Discard { then: None });
+            return cx.notify();
+        }
+        self.close_panel(window, cx);
     }
 
     fn panel_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {

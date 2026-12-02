@@ -1,0 +1,106 @@
+//! A short note in the window's bottom-right corner when something worked:
+//! what happened, the file it touched, and a way to see that file. It goes
+//! after a few seconds. Failures and warnings stay in the banner instead,
+//! where they wait to be read.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use portix_ui::{self as ui, Palette, gpui};
+use gpui::{AnyElement, Context, FontWeight, div, img, prelude::*, px, rgb};
+
+use super::Workspace;
+use crate::infra::runtime::runtime;
+use crate::infra::sftp::apps;
+use crate::ui::form_widgets::small_button;
+use crate::ui::icons::{Glyph, glyph};
+
+const SHOWN: Duration = Duration::from_secs(6);
+
+pub struct Toast {
+    title: String,
+    detail: String,
+    /// The file to show in Finder, and the full path for the tooltip.
+    file: Option<PathBuf>,
+    id: u64,
+}
+
+impl Workspace {
+    pub(crate) fn toast(&mut self, title: String, detail: String, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.toast_made += 1;
+        let id = self.toast_made;
+        self.toast = Some(Toast { title, detail, file, id });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHOWN).await;
+            // Only this toast; a newer one keeps its own time.
+            let _ = this.update(cx, |this, cx| {
+                if this.toast.as_ref().is_some_and(|t| t.id == id) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toast_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.toast.as_ref()?;
+        let file = t.file.clone();
+        let close = div()
+            .id("toast-close")
+            .px_1()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_color(rgb(p.muted))
+            .hover(|h| h.bg(rgb(p.surface_card)))
+            .tooltip(ui::tooltip("Dismiss".into()))
+            .child("\u{d7}")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toast = None;
+                cx.notify();
+            }));
+        let detail = div().text_xs().text_color(rgb(p.muted)).child(t.detail.clone());
+        let detail = match &t.file {
+            Some(f) => detail.id("toast-detail").tooltip(ui::tooltip(f.display().to_string().into())).into_any_element(),
+            None => detail.into_any_element(),
+        };
+        Some(
+            div()
+                .absolute()
+                .right_4()
+                .bottom_4()
+                .w(px(340.))
+                .occlude()
+                .flex()
+                .items_start()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                // Floats over the content, so it needs an edge to read as on top.
+                .shadow_md()
+                .child(img(glyph(Glyph::Check, p.green)).size(px(18.)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t.title.clone()))
+                        .child(detail)
+                        .when_some(file, |d, f| {
+                            d.child(div().pt_1().child(small_button(p, "toast-reveal", "Show in Finder").on_click(move |_, _, _| {
+                                let f = f.clone();
+                                runtime().spawn_blocking(move || apps::reveal(&f));
+                            })))
+                        }),
+                )
+                .child(close)
+                .into_any_element(),
+        )
+    }
+}

@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde_json::Value;
@@ -102,7 +103,13 @@ pub fn write_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Res
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    let done = fs::File::create(&tmp)
+    // Hosts and user names are nobody else's business: this user only, from the first byte.
+    let _ = fs::remove_file(&tmp);
+    let done = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
         .and_then(|_| fs::rename(&tmp, path));
     if let Err(e) = done {
@@ -110,6 +117,23 @@ pub fn write_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Res
         return Err(e.to_string());
     }
     Ok(())
+}
+
+/// Adds imported profiles after the ones here; the list as it now reads.
+pub fn append(path: &Path, new: Vec<serde_json::Map<String, Value>>) -> Result<Vec<Profile>, String> {
+    let mut list = read_raw(path)?;
+    list.extend(new.into_iter().map(Value::Object));
+    write_atomic(path, &list)?;
+    load_profiles(path)
+}
+
+/// Now in UTC, `2026-12-02T10:04:05Z`, for an export's `exportedAt`.
+pub fn utc_now() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+    // SAFETY: gmtime_r writes only into `tm`, which outlives the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::gmtime_r(&t, &mut tm) };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 /// A missing file means no profiles yet; any other failure is reported, not
@@ -241,6 +265,9 @@ mod tests {
         write_atomic(&p, &[json!({"id":"a"})]).unwrap();
         assert!(fs::read_to_string(&p).unwrap().starts_with("[\n  {"));
         assert!(!d.join("sub").join("profiles.json.tmp").exists());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600, "this user only");
+        assert!(utc_now().ends_with('Z') && utc_now().len() == 20);
     }
 
     #[test]
