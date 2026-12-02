@@ -135,6 +135,8 @@ pub struct Workspace {
     /// Profiles as gallery cards or list rows.
     pub(crate) layout: Layout,
     pub(crate) extensions: Extensions,
+    /// The saved theme's name: an extension's theme is applied once extensions load.
+    pub(crate) wanted_theme: String,
     /// The content area's width at the last render, for what fits in a row.
     pub(crate) content_width: f32,
     /// The note in the corner after something worked, and how many were made.
@@ -165,7 +167,9 @@ impl Workspace {
             Ok(list) => (list, None),
             Err(e) => (Vec::new(), Some(e)),
         };
-        let theme = Theme::named(&settings::get(&settings::path(&store), settings::TERMINAL_THEME).unwrap_or_default());
+        let wanted_theme = settings::get(&settings::path(&store), settings::TERMINAL_THEME).unwrap_or_default();
+        // An extension's theme is not known yet; it is applied when extensions load.
+        let theme = Theme::named(&wanted_theme);
         let opacity = clamp_opacity(
             settings::get(&settings::path(&store), settings::TERMINAL_OPACITY).and_then(|s| s.parse().ok()).unwrap_or(1.),
         );
@@ -173,6 +177,8 @@ impl Workspace {
         let layout = Layout::from_setting(settings::get(&settings::path(&store), settings::PROFILE_VIEW).as_deref());
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
+        // Extensions load in the background; their terminal themes join the picker.
+        cx.spawn(async move |this, cx| drop(this.update(cx, |this, cx| this.reload_extensions(cx)))).detach();
         Self {
             grid_focus,
             files_focus: cx.focus_handle().tab_stop(true),
@@ -210,6 +216,7 @@ impl Workspace {
             profile_busy: None,
             layout,
             extensions: Extensions::default(),
+            wanted_theme,
             content_width: 0.,
             toast: None,
             toast_made: 0,

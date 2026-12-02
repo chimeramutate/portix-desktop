@@ -27,11 +27,20 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_terminal_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+    /// Colors every terminal with `theme`; nothing is saved.
+    pub(crate) fn apply_terminal_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         for s in &self.sessions {
             s.view.update(cx, |v, cx| v.set_theme(theme, cx));
         }
+        cx.notify();
+    }
+
+    /// The user's choice: applied, saved, and remembered for when an
+    /// extension that has it loads later.
+    fn set_terminal_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.apply_terminal_theme(theme, cx);
+        self.wanted_theme = theme.name.to_owned();
         if let Err(e) = settings::set(&settings::path(&self.store), settings::TERMINAL_THEME, theme.name) {
             self.open_error = Some(("Theme not saved".into(), e));
         }
@@ -60,24 +69,27 @@ impl Workspace {
             return None;
         }
         // Dark and light apart: a light theme is a different decision, not one more card.
-        let group = |light: bool, cx: &mut Context<Self>| {
-            let cards = PRESETS
+        // Built-in themes first, then those switched-on extensions add; ids keep cards apart.
+        let all: Vec<(usize, Theme)> = PRESETS.iter().copied().chain(self.extensions.themes.iter().copied()).enumerate().collect();
+        let builtin = PRESETS.len();
+        let group = |title: &'static str, keep: &dyn Fn(usize, &Theme) -> bool, cx: &mut Context<Self>| {
+            let cards = all
                 .iter()
-                .enumerate()
-                .filter(|(_, t)| t.is_light() == light)
-                .map(|(i, t)| {
-                    let t = *t;
-                    card(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx)))
-                })
+                .filter(|(i, t)| keep(*i, t))
+                .map(|&(i, t)| card(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx))))
                 .collect::<Vec<_>>();
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(if light { "Light" } else { "Dark" }))
-                .child(div().flex().flex_wrap().gap_3().children(cards))
+            (!cards.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(title))
+                    .child(div().flex().flex_wrap().gap_3().children(cards))
+            })
         };
-        let (dark, light) = (group(false, cx), group(true, cx));
+        let dark = group("Dark", &|i, t| i < builtin && !t.is_light(), cx);
+        let light = group("Light", &|i, t| i < builtin && t.is_light(), cx);
+        let from_extensions = group("From extensions", &|i, _| i >= builtin, cx);
         let close = div()
             .id("theme-close")
             .px_2()
@@ -114,7 +126,7 @@ impl Workspace {
             )
             .child(self.opacity_row(p, cx))
             .child(div().h(px(1.)).flex_none().bg(rgb(p.border)))
-            .child(div().id("theme-grid").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_4().child(dark).child(light));
+            .child(div().id("theme-grid").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_4().children(dark).children(light).children(from_extensions));
         Some(
             div()
                 .id("theme-overlay")

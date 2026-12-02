@@ -4,9 +4,8 @@
 use portix_ui::{self as ui, Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, Stateful, Div, div, img, prelude::*, px, rgb};
 
-use super::Pending;
 use crate::app::actions::DialogCancel;
-use crate::domain::extensions::manifest::Permission;
+use crate::domain::extensions::manifest::{Capability, Manifest};
 use crate::infra::extensions::Installed;
 use crate::ui::dialogs;
 use crate::ui::form_widgets::{button, danger_button, icon_button};
@@ -37,16 +36,16 @@ fn size_label(bytes: u64) -> String {
     if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / 1048576.) } else { format!("{} KB", (bytes + 1023) >> 10) }
 }
 
-/// Each permission on its own line, as the user will grant it.
-fn permissions(p: &'static Palette, list: &[Permission]) -> Div {
+/// Each capability on its own line, as the user will grant it.
+fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
     let rows: Vec<Div> = if list.is_empty() {
         vec![div().text_sm().text_color(rgb(p.muted)).child("Nothing beyond drawing its own view.")]
     } else {
         list.iter()
             .map(|perm| {
                 let icon = match perm {
-                    Permission::Storage => Glyph::Download,
-                    Permission::Network(_) => Glyph::Wifi,
+                    Capability::Storage => Glyph::Download,
+                    Capability::Network(_) => Glyph::Wifi,
                 };
                 div()
                     .flex()
@@ -54,10 +53,43 @@ fn permissions(p: &'static Palette, list: &[Permission]) -> Div {
                     .gap_2()
                     .text_sm()
                     .child(img(glyph(icon, p.muted)).size(px(16.)).flex_none())
-                    .child(div().min_w_0().truncate().font_family(if matches!(perm, Permission::Network(_)) { "Menlo" } else { ".SystemUIFont" }).child(perm.describe()))
+                    .child(div().min_w_0().truncate().font_family(if matches!(perm, Capability::Network(_)) { "Menlo" } else { ".SystemUIFont" }).child(perm.describe()))
             })
             .collect()
     };
+    div().flex().flex_col().gap(px(6.)).children(rows)
+}
+
+/// What it adds to Portix, one line each; views say when they will run.
+fn contributions(p: &'static Palette, m: &Manifest) -> Div {
+    let mut rows: Vec<Div> = Vec::new();
+    if !m.terminal_themes.is_empty() {
+        let n = m.terminal_themes.len();
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .child(img(glyph(Glyph::Palette, p.muted)).size(px(16.)).flex_none())
+                .child(format!("{n} terminal theme{}, in the theme picker", if n == 1 { "" } else { "s" })),
+        );
+    }
+    for v in &m.views {
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .child(img(glyph(Glyph::Extension, p.muted)).size(px(16.)).flex_none())
+                .child(format!("A \"{}\" view", v.label))
+                .child(div().text_xs().text_color(rgb(p.muted)).child("runs in a later Portix build")),
+        );
+    }
+    if rows.is_empty() {
+        rows.push(div().text_sm().text_color(rgb(p.muted)).child("Nothing yet."));
+    }
     div().flex().flex_col().gap(px(6.)).children(rows)
 }
 
@@ -108,9 +140,9 @@ impl Workspace {
         ui::side_panel(p, "Extensions")
             .child(
                 div().px_3().pb_2().child(
-                    icon_button(p, "ext-install", Glyph::Add, if e.busy { "Working\u{2026}" } else { "Install from file\u{2026}" }, false)
+                    icon_button(p, "ext-install", Glyph::Add, if e.busy { "Working\u{2026}" } else { "Install dev extension\u{2026}" }, false)
                         .w_full()
-                        .tooltip(ui::tooltip("Install an extension from a .wasm file".into()))
+                        .tooltip(ui::tooltip("Install an extension from its folder (the one with extension.toml)".into()))
                         .on_click(cx.listener(|this, _, window, cx| this.pick_extension_file(window, cx))),
                 ),
             )
@@ -144,10 +176,10 @@ impl Workspace {
                         .text_center()
                         .text_sm()
                         .text_color(rgb(p.muted))
-                        .child("Extensions add tools to Portix, such as Kubernetes or Kibana. Install one from a .wasm file; you see what it asks to do before anything is installed."),
+                        .child("Extensions add to Portix: terminal themes today, tools such as Kubernetes or Kibana later. Install one from its folder; you see what it adds and asks to do before anything is installed."),
                 )
                 .child(
-                    icon_button(p, "ext-install-empty", Glyph::Add, "Install from file\u{2026}", true)
+                    icon_button(p, "ext-install-empty", Glyph::Add, "Install dev extension\u{2026}", true)
                         .on_click(cx.listener(|this, _, window, cx| this.pick_extension_file(window, cx))),
                 )
                 .into_any_element();
@@ -158,7 +190,7 @@ impl Workspace {
     fn extension_page(&self, i: &Installed, p: &'static Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let m = &i.manifest;
         let (toggle_id, remove_id, on) = (m.id.clone(), m.id.clone(), i.enabled);
-        let byline = [Some(format!("Version {}", m.version)), (!m.author.is_empty()).then(|| m.author.clone()), Some(size_label(i.size))]
+        let byline = [Some(format!("Version {}", m.version)), (!m.authors.is_empty()).then(|| m.authors.join(", ")), Some(size_label(i.size))]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -216,21 +248,23 @@ impl Workspace {
                     ),
             )
             .when(!m.description.is_empty(), |d| d.child(div().flex().flex_col().gap_2().child(section("About")).child(div().text_sm().child(m.description.clone()))))
-            .child(div().flex().flex_col().gap_2().child(section("What it may do")).child(permissions(p, &m.permissions)))
+            .child(div().flex().flex_col().gap_2().child(section("What it adds")).child(contributions(p, m)))
+            .child(div().flex().flex_col().gap_2().child(section("What it may do")).child(capabilities(p, &m.capabilities)))
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(p.muted))
-                    .child("It never sees your SSH profiles, terminals, passwords or keys. Running extensions comes in a later Portix build; for now they are installed and kept ready."),
+                    .child("It never sees your SSH profiles, terminals, passwords or keys."),
             )
     }
 
     /// The install question, or the uninstall one, over the whole window.
     pub(crate) fn extension_dialog(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let e = &self.extensions;
-        let (title, body, yes, danger): (String, Vec<AnyElement>, &str, bool) = if let Some(Pending { manifest: m, replaces, .. }) = &e.pending {
+        let (title, body, yes, danger): (String, Vec<AnyElement>, &str, bool) = if let Some(pending) = &e.pending {
+            let (m, replaces): (&Manifest, &Option<String>) = (pending.manifest(), &pending.replaces);
             let mut body = vec![
-                div().text_xs().text_color(rgb(p.muted)).child(format!("Version {}{}", m.version, if m.author.is_empty() { String::new() } else { format!(" \u{b7} {}", m.author) })).into_any_element(),
+                div().text_xs().text_color(rgb(p.muted)).child(format!("Version {}{}", m.version, if m.authors.is_empty() { String::new() } else { format!(" \u{b7} {}", m.authors.join(", ")) })).into_any_element(),
             ];
             if let Some(old) = replaces {
                 body.push(div().text_sm().child(format!("Replaces the installed version {old}.")).into_any_element());
@@ -238,8 +272,10 @@ impl Workspace {
             if !m.description.is_empty() {
                 body.push(div().text_sm().child(m.description.clone()).into_any_element());
             }
+            body.push(div().text_sm().font_weight(FontWeight::MEDIUM).child("It adds:").into_any_element());
+            body.push(contributions(p, m).into_any_element());
             body.push(div().text_sm().font_weight(FontWeight::MEDIUM).child("It asks to:").into_any_element());
-            body.push(permissions(p, &m.permissions).into_any_element());
+            body.push(capabilities(p, &m.capabilities).into_any_element());
             body.push(div().text_xs().text_color(rgb(p.muted)).child("Install only extensions you trust. It never sees your SSH profiles, passwords or keys.").into_any_element());
             (format!("Install {}?", m.name), body, "Install", false)
         } else if let Some(id) = &e.confirm_remove {

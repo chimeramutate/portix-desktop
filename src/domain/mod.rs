@@ -14,6 +14,7 @@ mod tests {
     fn domain_stays_pure() {
         let sources = [
             ("extensions/manifest", include_str!("extensions/manifest.rs")),
+            ("extensions/theme", include_str!("extensions/theme.rs")),
             ("ssh/connect", include_str!("ssh/connect.rs")),
             ("sftp/editors", include_str!("sftp/editors.rs")),
             ("sftp/files", include_str!("sftp/files.rs")),

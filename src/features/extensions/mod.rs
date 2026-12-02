@@ -1,30 +1,69 @@
-//! The Extensions view, as in VS Code: the installed extensions with a switch
-//! each, a page per extension, and Install from file. Installing first shows
-//! what the extension asks to do; nothing is written until the user agrees.
+//! The Extensions view, in the style of Zed: the installed extensions with a
+//! switch each, a page per extension, and Install dev extension, which takes
+//! an extension's folder. Installing first shows what it adds and what it
+//! asks to do; nothing is written until the user agrees.
 //!
+//! What needs no code works now: terminal themes join the theme picker.
+//! Views run `extension.wasm`, which comes with the WebAssembly runtime.
 //! Extensions are separate from SSH: they never get profiles, terminals or
-//! secrets. Running them comes with the WebAssembly runtime; this build
-//! installs, lists, switches and removes them.
+//! secrets.
 
 mod view;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
+use portix_terminal::portix::theme::{PRESETS, Theme};
 use portix_ui::gpui;
 use gpui::{Context, PathPromptOptions, Window};
 
 use crate::domain::extensions::manifest::Manifest;
-use crate::infra::extensions::{self, Broken, Installed};
+use crate::domain::extensions::theme::ThemeFile;
+use crate::infra::extensions::{self, Broken, Candidate, Installed};
 use crate::infra::runtime::runtime;
 use crate::infra::ssh::backend;
 use crate::workspace::{View, Workspace};
 
-/// A file the user picked, read and checked, waiting for Install or Cancel.
+/// A folder the user picked, read and checked, waiting for Install or Cancel.
 pub struct Pending {
-    pub manifest: Manifest,
-    bytes: Vec<u8>,
+    candidate: Candidate,
     /// The version it would replace.
     pub replaces: Option<String>,
+}
+
+impl Pending {
+    pub fn manifest(&self) -> &Manifest {
+        &self.candidate.manifest
+    }
+}
+
+/// A theme name for the terminal's `Theme`, which keeps `&'static str` names.
+/// ponytail: each distinct name is leaked once and reused; fine for a few
+/// dozen themes, switch `Theme::name` to an owned string if that grows.
+fn intern(name: String) -> &'static str {
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.get(name.as_str()) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.into_boxed_str());
+    names.insert(n);
+    n
+}
+
+/// Extension themes as terminal themes. A name a built-in theme or another
+/// extension already uses gets the extension's name, so a choice is never ambiguous.
+pub fn terminal_themes(found: Vec<(String, ThemeFile)>) -> Vec<Theme> {
+    let mut taken: Vec<String> = PRESETS.iter().map(|t| t.name.to_owned()).collect();
+    found
+        .into_iter()
+        .map(|(ext, t)| {
+            let name = if taken.contains(&t.name) { format!("{} ({ext})", t.name) } else { t.name.clone() };
+            taken.push(name.clone());
+            Theme { name: intern(name), foreground: t.foreground, background: t.background, ansi: t.ansi }
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -37,6 +76,8 @@ pub struct Extensions {
     /// Uninstall asked; waiting for a yes.
     pub confirm_remove: Option<String>,
     pub busy: bool,
+    /// Terminal themes the switched-on extensions add.
+    pub themes: Vec<Theme>,
 }
 
 fn root() -> PathBuf {
@@ -49,16 +90,32 @@ impl Workspace {
         self.reload_extensions(cx);
     }
 
-    /// Reads the folder again, off the UI thread.
-    fn reload_extensions(&mut self, cx: &mut Context<Self>) {
+    /// Reads the folder again, off the UI thread, with the themes of the
+    /// switched-on extensions; the saved theme comes back if one of them has it.
+    pub(crate) fn reload_extensions(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let (installed, broken) = runtime().spawn_blocking(|| extensions::list(&root())).await.unwrap_or_default();
+            let read = runtime()
+                .spawn_blocking(|| {
+                    let root = root();
+                    let (installed, broken) = extensions::list(&root);
+                    let themes = extensions::themes(&root, &installed);
+                    (installed, broken, themes)
+                })
+                .await;
+            let Ok((installed, broken, found)) = read else { return };
             let _ = this.update(cx, |this, cx| {
                 let e = &mut this.extensions;
                 if e.selected.as_ref().is_none_or(|s| !installed.iter().any(|i| &i.manifest.id == s)) {
                     e.selected = installed.first().map(|i| i.manifest.id.clone());
                 }
                 (e.installed, e.broken) = (installed, broken);
+                e.themes = terminal_themes(found);
+                let wanted = this.wanted_theme.clone();
+                if let Some(t) = this.extensions.themes.iter().find(|t| t.name == wanted).copied() {
+                    if this.theme.name != t.name {
+                        this.apply_terminal_theme(t, cx);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -69,15 +126,15 @@ impl Workspace {
         if self.extensions.busy {
             return;
         }
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Install".into()) });
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Install".into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             let read = runtime()
                 .spawn_blocking(move || {
-                    let (manifest, bytes) = extensions::read_candidate(&path)?;
-                    let replaces = extensions::installed_version(&root(), &manifest.id);
-                    Ok::<_, String>(Pending { manifest, bytes, replaces })
+                    let candidate = extensions::read_folder(&path)?;
+                    let replaces = extensions::installed_version(&root(), &candidate.manifest.id);
+                    Ok::<_, String>(Pending { candidate, replaces })
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -87,7 +144,7 @@ impl Workspace {
                         this.extensions.pending = Some(p);
                         window.focus(&this.dialog_focus);
                     }
-                    Err(e) => this.open_error = Some(("Cannot install this file".into(), e)),
+                    Err(e) => this.open_error = Some(("Cannot install this folder".into(), e)),
                 }
                 cx.notify();
             });
@@ -99,9 +156,10 @@ impl Workspace {
         let Some(p) = self.extensions.pending.take() else { return };
         self.extensions.busy = true;
         cx.notify();
-        let (id, name, version) = (p.manifest.id.clone(), p.manifest.name.clone(), p.manifest.version.clone());
+        let m = p.manifest();
+        let (id, name, version) = (m.id.clone(), m.name.clone(), m.version.clone());
         cx.spawn(async move |this, cx| {
-            let result = runtime().spawn_blocking(move || extensions::install(&root(), &p.manifest, &p.bytes)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let result = runtime().spawn_blocking(move || extensions::install(&root(), &p.candidate)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.extensions.busy = false;
                 match result {
@@ -127,8 +185,9 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = result {
                     this.open_error = Some(("Could not save the switch".into(), e));
-                    this.reload_extensions(cx);
                 }
+                // Its themes come or go with the switch.
+                this.reload_extensions(cx);
             });
         })
         .detach();

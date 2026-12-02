@@ -17,6 +17,8 @@ portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "1a1b718
 portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "68f2c4eeb29db50525b85cc46c15b8997ddd27c5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Extension manifests are TOML, as in Zed; already in the lock through another crate.
+toml = "0.8"
 portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 # ponytail: below 0.2.191, which dropped ENOATTR on Linux that gpui's xattr 0.2.3 needs; lift once gpui moves to xattr 1.
