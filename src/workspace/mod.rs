@@ -14,6 +14,7 @@ use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHa
 
 use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
+use crate::features::extensions::Extensions;
 use crate::features::ssh::profiles::card_menu;
 use crate::features::ssh::profiles::item::Layout;
 use crate::features::ssh::profiles::panel::ProfilePanel;
@@ -48,6 +49,7 @@ pub enum View {
     Profiles,
     Terminals,
     Files,
+    Extensions,
 }
 
 /// `name` is the profile name only: the remote title is never shown.
@@ -132,6 +134,7 @@ pub struct Workspace {
     pub(crate) profile_busy: Option<String>,
     /// Profiles as gallery cards or list rows.
     pub(crate) layout: Layout,
+    pub(crate) extensions: Extensions,
     /// The content area's width at the last render, for what fits in a row.
     pub(crate) content_width: f32,
     /// The note in the corner after something worked, and how many were made.
@@ -206,6 +209,7 @@ impl Workspace {
             card_menu: None,
             profile_busy: None,
             layout,
+            extensions: Extensions::default(),
             content_width: 0.,
             toast: None,
             toast_made: 0,

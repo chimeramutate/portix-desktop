@@ -2,6 +2,7 @@
 //! profiles.json and settings.json, the Keychain, local apps and the async runtime.
 //! Depends on `domain`, never on the UI.
 
+pub mod extensions;
 pub mod runtime;
 pub mod settings;
 pub mod sftp;

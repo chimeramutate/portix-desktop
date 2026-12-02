@@ -119,6 +119,7 @@ impl Render for Workspace {
                     )
                     .when(show_panel && profiles_view, |row| row.child(self.side_panel(p, cx)))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
+                    .when(show_panel && self.view == View::Extensions, |row| row.child(self.extensions_panel(p, cx)))
                     // The banner sits above either view: a Keychain error comes
                     // after a connect, when Terminals is showing.
                     .child(
@@ -132,6 +133,7 @@ impl Render for Workspace {
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(_) if terminals => self.terminals_view(p, cx),
+                                _ if self.view == View::Extensions => self.extensions_view(p, cx),
                                 _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
                                     self.files_view(&self.files[self.active_files], p, cx)
                                 }
@@ -145,6 +147,7 @@ impl Render for Workspace {
             .children(self.card_menu_view(p, cx))
             .children(self.toast_view(p, cx))
             .children(self.theme_picker(p, cx))
+            .children(self.extension_dialog(p, cx))
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
                 let (cancel, primary) = session::dialog_keys(asking);
