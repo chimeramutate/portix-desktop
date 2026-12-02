@@ -18,16 +18,16 @@ use portix_terminal::portix::theme::{PRESETS, Theme};
 use portix_ui::gpui;
 use gpui::{Context, PathPromptOptions, Window};
 
-use crate::domain::extensions::manifest::Manifest;
-use crate::domain::extensions::theme::ThemeFile;
-use crate::infra::extensions::{self, Broken, Candidate, Installed};
+use portix_extension::manifest::Manifest;
+use portix_extension::theme::ThemeFile;
+use crate::infra::extensions::{self, Broken, Installed, Package};
 use crate::infra::runtime::runtime;
 use crate::infra::ssh::backend;
 use crate::workspace::{View, Workspace};
 
 /// A folder the user picked, read and checked, waiting for Install or Cancel.
 pub struct Pending {
-    candidate: Candidate,
+    candidate: Package,
     /// The version it would replace.
     pub replaces: Option<String>,
 }

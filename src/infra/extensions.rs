@@ -9,14 +9,13 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::domain::extensions::manifest::{MANIFEST, Manifest, WASM};
-use crate::domain::extensions::theme::ThemeFile;
+use portix_extension::manifest::{MANIFEST, Manifest, id_ok};
+pub use portix_extension::package::{Package, read_folder};
+use portix_extension::package::{MAX_THEME, read_file};
+use portix_extension::theme::ThemeFile;
+
 use crate::infra::ssh::store;
 
-/// An extension's code is a small program; anything bigger is not one.
-pub const MAX_WASM: u64 = 50 << 20;
-const MAX_MANIFEST: u64 = 64 << 10;
-const MAX_THEME: u64 = 256 << 10;
 const STATE: &str = "state.json";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,65 +33,12 @@ pub struct Broken {
     pub error: String,
 }
 
-/// A folder the user picked, read and checked in memory; nothing written yet.
-pub struct Candidate {
-    pub manifest: Manifest,
-    /// (path inside the extension, bytes): exactly what install writes.
-    files: Vec<(String, Vec<u8>)>,
-}
-
-/// Names the files, never their bytes.
-impl std::fmt::Debug for Candidate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Candidate").field("id", &self.manifest.id).field("files", &self.files.iter().map(|(p, _)| p).collect::<Vec<_>>()).finish()
-    }
-}
-
 pub fn root(home: &Path) -> PathBuf {
     home.join(".portix/extensions")
 }
 
 fn ensure(dir: &Path) -> Result<(), String> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())
-}
-
-/// A regular file no bigger than `max`; a link is refused, since it could point anywhere.
-fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a plain file.", path.display()));
-    }
-    if meta.len() > max {
-        return Err(format!("{} is larger than {} KB.", path.display(), max >> 10));
-    }
-    fs::read(path).map_err(|e| e.to_string())
-}
-
-/// Reads and checks an extension folder: its manifest, each theme it names,
-/// and its code when it has some.
-pub fn read_folder(dir: &Path) -> Result<Candidate, String> {
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Err(format!("{} is not a folder.", dir.display()));
-    }
-    let toml = read_file(&dir.join(MANIFEST), MAX_MANIFEST).map_err(|_| format!("{} has no {MANIFEST}, so it is not a Portix extension.", dir.display()))?;
-    let manifest = Manifest::parse(&String::from_utf8(toml.clone()).map_err(|_| format!("{MANIFEST} is not UTF-8 text."))?)?;
-    let mut files = vec![(MANIFEST.to_owned(), toml)];
-    for t in &manifest.terminal_themes {
-        let bytes = read_file(&dir.join(t), MAX_THEME)?;
-        ThemeFile::parse(&bytes).map_err(|e| format!("{t}: {e}"))?;
-        files.push((t.clone(), bytes));
-    }
-    let wasm_path = dir.join(WASM);
-    if fs::symlink_metadata(&wasm_path).is_ok() {
-        let bytes = read_file(&wasm_path, MAX_WASM)?;
-        if !bytes.starts_with(b"\0asm") {
-            return Err(format!("{WASM} is not a WebAssembly file."));
-        }
-        files.push((WASM.to_owned(), bytes));
-    } else if manifest.has_code() {
-        return Err(format!("It declares a view but has no {WASM}; build the extension first."));
-    }
-    Ok(Candidate { manifest, files })
 }
 
 fn state(root: &Path) -> BTreeMap<String, bool> {
@@ -117,13 +63,13 @@ pub fn installed_version(root: &Path, id: &str) -> Option<String> {
 
 /// Writes the candidate as extension `id`, replacing an older version in one
 /// step. A new one starts switched on: the user just accepted what it asks.
-pub fn install(root: &Path, c: &Candidate) -> Result<(), String> {
+pub fn install(root: &Path, c: &Package) -> Result<(), String> {
     ensure(root)?;
     let id = &c.manifest.id;
     let staging = root.join(format!(".{id}.new"));
     let _ = fs::remove_dir_all(&staging);
     ensure(&staging)?;
-    for (rel, bytes) in &c.files {
+    for (rel, bytes) in c.files() {
         let path = staging.join(rel);
         if let Some(parent) = path.parent() {
             ensure(parent)?;
@@ -154,7 +100,7 @@ pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<(), String> {
 
 pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     // A folder name is never trusted to stay inside the root.
-    if !crate::domain::extensions::manifest::id_ok(id) {
+    if !id_ok(id) {
         return Err(format!("\"{id}\" is not an extension id."));
     }
     let mut s = state(root);
@@ -253,25 +199,6 @@ mod tests {
         assert!(uninstall(&root, "../etc").is_err());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
-        fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn refuses_links_missing_code_and_bad_themes() {
-        let d = dir("refuse");
-        let src = source(&d, "0.1.0");
-        fs::remove_file(src.join("themes/osaka.json")).unwrap();
-        std::os::unix::fs::symlink("/etc/hosts", src.join("themes/osaka.json")).unwrap();
-        assert!(read_folder(&src).unwrap_err().contains("not a plain file"), "a link could point anywhere");
-        fs::remove_file(src.join("themes/osaka.json")).unwrap();
-        fs::write(src.join("themes/osaka.json"), "{}").unwrap();
-        assert!(read_folder(&src).is_err());
-        fs::write(src.join("themes/osaka.json"), theme_json("Osaka")).unwrap();
-        fs::write(src.join(MANIFEST), "id = \"osaka\"\nname = \"Osaka\"\nversion = \"0.1.0\"\nschema_version = 1\n[views.main]\nlabel = \"Main\"\n").unwrap();
-        assert!(read_folder(&src).unwrap_err().contains("no extension.wasm"));
-        fs::write(src.join(WASM), b"MZ not wasm").unwrap();
-        assert!(read_folder(&src).unwrap_err().contains("not a WebAssembly"));
-        assert!(read_folder(&d.join("nowhere")).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 

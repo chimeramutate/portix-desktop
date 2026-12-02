@@ -4487,6 +4487,7 @@ dependencies = [
  "chrono",
  "cocoa 0.26.0",
  "libc",
+ "portix-extension",
  "portix-ssh",
  "portix-terminal",
  "portix-ui",
@@ -4496,6 +4497,16 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "portix-extension"
+version = "0.1.0"
+source = "git+https://github.com/chimeramutate/portix-extension?rev=bb1b3a2420889dfbb9a6bad657192af14aaee822#bb1b3a2420889dfbb9a6bad657192af14aaee822"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

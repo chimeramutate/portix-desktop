@@ -5,7 +5,7 @@ use portix_ui::{self as ui, Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, Stateful, Div, div, img, prelude::*, px, rgb};
 
 use crate::app::actions::DialogCancel;
-use crate::domain::extensions::manifest::{Capability, Manifest};
+use portix_extension::manifest::{Capability, Manifest};
 use crate::infra::extensions::Installed;
 use crate::ui::dialogs;
 use crate::ui::form_widgets::{button, danger_button, icon_button};

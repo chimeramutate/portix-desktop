@@ -2,7 +2,6 @@
 //! as plain data and functions. Nothing here touches the disk, the network,
 //! the Keychain or the UI; `tests::domain_stays_pure` holds that line.
 
-pub mod extensions;
 pub mod sftp;
 pub mod ssh;
 
@@ -13,8 +12,6 @@ mod tests {
     #[test]
     fn domain_stays_pure() {
         let sources = [
-            ("extensions/manifest", include_str!("extensions/manifest.rs")),
-            ("extensions/theme", include_str!("extensions/theme.rs")),
             ("ssh/connect", include_str!("ssh/connect.rs")),
             ("sftp/editors", include_str!("sftp/editors.rs")),
             ("sftp/files", include_str!("sftp/files.rs")),
