@@ -1,0 +1,331 @@
+use super::*;
+
+impl Workspace {
+    pub(crate) fn render_panel(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let panel = self.panel.as_ref()?;
+        let draft = panel.current(cx);
+        let editing = panel.editing.clone();
+        let muted = |s: String| div().text_xs().text_color(rgb(p.muted)).child(s);
+        let row = || div().flex().flex_wrap().gap_1();
+        let rule = || div().h(px(1.)).flex_none().bg(rgb(p.border));
+
+        // Identity
+        let group_chips = row().children(self.groups().into_iter().enumerate().map(|(ix, (g, _))| {
+            let input = panel.inputs.group.clone();
+            suggestion(p, ("group-suggest", ix), &g, g == draft.group).on_click(cx.listener(
+                move |_, _: &ClickEvent, _, cx| {
+                    input.update(cx, |i, cx| {
+                        i.set_text(&g);
+                        cx.notify();
+                    })
+                },
+            ))
+        }));
+        let set_tags = |tags: Vec<String>, input: &Entity<TextInput>, cx: &mut App| {
+            input.update(cx, |i, cx| {
+                i.set_text(&tags.join(", "));
+                cx.notify();
+            })
+        };
+        let tag_chips = row().children(draft.tags.iter().enumerate().map(|(ix, t)| {
+            let (input, tags, t) = (panel.inputs.tags.clone(), draft.tags.clone(), t.clone());
+            let remove = on(cx, move |_, _, cx| set_tags(tags.iter().filter(|x| **x != t).cloned().collect(), &input, cx));
+            chip(p, ("tag", ix), &draft.tags[ix], Some(Box::new(remove)))
+        }));
+        let mut others: Vec<String> = Vec::new();
+        for t in self.profiles.iter().filter(|x| Some(&x.id) != editing.as_ref()).flat_map(|x| &x.tags) {
+            if !draft.tags.contains(t) && !others.contains(t) {
+                others.push(t.clone());
+            }
+        }
+        let tag_suggest = row().children(others.into_iter().enumerate().map(|(ix, t)| {
+            let input = panel.inputs.tags.clone();
+            suggestion(p, ("tag-suggest", ix), &t, false).on_click(cx.listener(
+                move |_, _: &ClickEvent, _, cx| {
+                    input.update(cx, |i, cx| {
+                        let text = i.text();
+                        i.set_text(&if text.trim().is_empty() { t.clone() } else { format!("{text}, {t}") });
+                        cx.notify();
+                    })
+                },
+            ))
+        }));
+        let identity = section(p, "Identity", "How the profile shows in the list.")
+            .gap_3()
+            .child(field(p, "Name", panel.inputs.name.clone().into_any_element()))
+            .child(field(p, "Group", panel.inputs.group.clone().into_any_element()).child(group_chips))
+            .child(
+                field(p, "Tags", panel.inputs.tags.clone().into_any_element())
+                    .child(muted("Separate tags with commas.".into()))
+                    .child(tag_chips)
+                    .child(tag_suggest),
+            )
+            .child(field(
+                p,
+                "Color",
+                swatches(p, &draft.color, on_arg(cx, |this, name: &'static str, _, cx| this.edit_panel(cx, |p| p.draft.color = name.into()))).into_any_element(),
+            ));
+
+        let endpoint = section(p, "Endpoint", "Where to connect.")
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(field(p, "Host", panel.inputs.host.clone().into_any_element()).flex_1().min_w_0())
+                    .child(field(p, "Port", panel.inputs.port.clone().into_any_element()).w(px(84.)).flex_none()),
+            )
+            .child(field(p, "Username", panel.inputs.username.clone().into_any_element()));
+
+        // Authentication
+        let is_pw = draft.auth == AuthMethod::Password;
+        let auth_toggle = segmented(
+            p,
+            "auth",
+            &["SSH Key", "Password"],
+            is_pw as usize,
+            on_arg(cx, |this, ix: usize, _, cx| {
+                this.edit_panel(cx, |p| {
+                    p.draft.auth = if ix == 1 { AuthMethod::Password } else { AuthMethod::SshKey };
+                    p.open_dropdown = None;
+                })
+            }),
+        );
+        let mut auth = section(p, "Authentication", "How Portix signs in.").gap_3().child(auth_toggle);
+        if is_pw {
+            let show_hint = panel.had_saved && panel.inputs.password.read(cx).is_empty();
+            let input = div().relative().child(panel.inputs.password.clone()).when(show_hint, |d| {
+                // Drawn over the empty input; it has no hitbox, so clicks reach the input.
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .px_2()
+                        .py(px(7.))
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child("Saved. Leave empty to keep it."),
+                )
+            });
+            auth = auth.child(field(p, "Password", input.into_any_element()));
+        } else {
+            let mut keys = vec![String::new()];
+            keys.extend(panel.keypairs.iter().cloned());
+            if !keys.contains(&draft.key_path) {
+                keys.push(draft.key_path.clone());
+            }
+            let label = |k: &str| if k.is_empty() { "ssh-agent (no key file)".to_owned() } else { k.to_owned() };
+            let key_dropdown = dropdown(
+                p,
+                "key",
+                &label(&draft.key_path),
+                panel.open_dropdown == Some("key"),
+                keys.iter().map(|k| label(k)).collect(),
+                on(cx, |this, _, cx| this.toggle_dropdown("key", cx)),
+                on_arg(cx, move |this, ix: usize, _, cx| {
+                    let k = keys[ix].clone();
+                    this.edit_panel(cx, |p| {
+                        p.draft.key_path = k;
+                        p.open_dropdown = None;
+                    })
+                }),
+            );
+            let key_buttons = div()
+                .flex()
+                .gap_2()
+                .child(button(p, "browse", "Browse\u{2026}", false).on_click(cx.listener(|this, _, w, cx| this.panel_browse(w, cx))))
+                .child(
+                    button(p, "generate", "Generate ed25519", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.panel_open_generate(cx))),
+                );
+            auth = auth.child(field(p, "Key", key_dropdown.into_any_element())).child(key_buttons);
+            if let Some(form) = &panel.generate {
+                auth = auth.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .child(field(p, "File name in ~/.ssh", form.name.clone().into_any_element()))
+                        .child(field(p, "Comment", form.comment.clone().into_any_element()))
+                        .child(field(p, "Passphrase (optional)", form.passphrase.clone().into_any_element()))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    button(p, "generate-cancel", "Cancel", false)
+                                        .on_click(cx.listener(|this, _, _, cx| this.panel_close_generate(cx))),
+                                )
+                                .child(
+                                    button(p, "generate-run", "Create key", true)
+                                        .on_click(cx.listener(|this, _, w, cx| this.panel_generate(w, cx))),
+                                ),
+                        ),
+                );
+            }
+        }
+        let jumps: Vec<(String, String)> = jump_options(editing.as_deref(), &self.profiles)
+            .into_iter()
+            .map(|x| (x.id.clone(), x.name.clone()))
+            .collect();
+        let jump_label = jumps
+            .iter()
+            .find(|(id, _)| *id == draft.jump_id)
+            .map_or_else(|| if draft.jump_id.is_empty() { "None (direct)".into() } else { draft.jump_id.clone() }, |(_, n)| n.clone());
+        let mut jump_names = vec!["None (direct)".to_owned()];
+        jump_names.extend(jumps.iter().map(|(_, n)| n.clone()));
+        auth = auth.child(field(
+            p,
+            "Jump host",
+            dropdown(
+                p,
+                "jump",
+                &jump_label,
+                panel.open_dropdown == Some("jump"),
+                jump_names,
+                on(cx, |this, _, cx| this.toggle_dropdown("jump", cx)),
+                on_arg(cx, move |this, ix: usize, _, cx| {
+                    let id = if ix == 0 { String::new() } else { jumps[ix - 1].0.clone() };
+                    this.edit_panel(cx, |p| {
+                        p.draft.jump_id = id;
+                        p.open_dropdown = None;
+                    })
+                }),
+            )
+            .into_any_element(),
+        ));
+
+        let advanced = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .id("advanced")
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .rounded(px(6.))
+                    .focus(|f| f.bg(rgb(p.surface_dark)))
+                    .child(if panel.advanced { "\u{25BE} Advanced" } else { "\u{25B8} Advanced" })
+                    .on_click(cx.listener(|this, _, _, cx| this.edit_panel(cx, |p| p.advanced = !p.advanced))),
+            )
+            .when(panel.advanced, |d| {
+                d.child(field(p, "Startup command", panel.inputs.startup_command.clone().into_any_element()))
+                    .child(field(p, "Font size", panel.inputs.font_size.clone().into_any_element()))
+                    .child(checkbox(
+                        p,
+                        "forward-agent",
+                        "Forward SSH agent",
+                        draft.forward_agent,
+                        on(cx, |this, _, cx| this.edit_panel(cx, |p| p.draft.forward_agent ^= true)),
+                    ))
+            });
+
+        let bar = panel.confirm.as_ref().map(|c| {
+            let (text, yes, no) = match c {
+                Confirm::Discard { .. } => ("Unsaved changes.".to_owned(), "Discard", "Keep editing"),
+                Confirm::Delete => {
+                    let name = self.profiles.iter().find(|x| Some(&x.id) == editing.as_ref()).map_or("", |x| &x.name);
+                    (format!("Delete {name}?"), "Delete", "Cancel")
+                }
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface_dark))
+                .child(div().flex_1().text_sm().child(text))
+                // Both answers throw something away: red, not the accent.
+                .child(danger_button(p, "confirm-yes", yes).on_click(cx.listener(|this, _, w, cx| {
+                    let Some(panel) = this.panel.as_mut().filter(|p| !p.busy) else { return };
+                    match panel.confirm.take() {
+                        Some(Confirm::Discard { then }) => this.open_panel(then, w, cx),
+                        Some(Confirm::Delete) => this.panel_delete_confirmed(w, cx),
+                        None => {}
+                    }
+                })))
+                .child(
+                    button(p, "confirm-no", no, false)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_panel(cx, |p| p.confirm = None))),
+                )
+        });
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .when(editing.is_some(), |d| {
+                d.child(danger_button(p, "panel-delete", "Delete").on_click(cx.listener(|this, _, _, cx| this.panel_delete(cx))))
+            })
+            .child(div().flex_1())
+            .child(button(p, "panel-cancel", "Cancel", false).on_click(cx.listener(|this, _, w, cx| {
+                if !this.panel.as_ref().is_some_and(|p| p.busy) {
+                    this.close_panel(w, cx)
+                }
+            })))
+            .child(
+                button(p, "panel-save", if panel.busy { "Saving\u{2026}" } else { "Save" }, true)
+                    .on_click(cx.listener(|this, _, w, cx| this.panel_save(w, cx))),
+            );
+
+        Some(
+            div()
+                .key_context("ProfilePanel")
+                .on_action(cx.listener(|this, _: &PanelCancel, w, cx| this.panel_cancel(w, cx)))
+                .w(px(PANEL_WIDTH))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(rgb(p.surface))
+                .border_l_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .h(px(36.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.muted))
+                        .child(if editing.is_some() { "EDIT PROFILE" } else { "NEW PROFILE" }),
+                )
+                .children(bar)
+                .child(
+                    div()
+                        .id("profile-panel-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(identity)
+                        .child(rule())
+                        .child(endpoint)
+                        .child(rule())
+                        .child(auth)
+                        .child(rule())
+                        .child(advanced),
+                )
+                .children(panel.notice.clone().map(|n| div().px_4().py_2().text_sm().text_color(rgb(p.text)).child(n)))
+                .child(footer),
+        )
+    }
+}

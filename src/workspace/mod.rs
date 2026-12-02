@@ -1,0 +1,222 @@
+//! The window's state: profiles, terminal sessions, Files tabs, dialogs,
+//! and which view shows. Each feature module adds its own `impl Workspace`.
+
+mod rail;
+mod render;
+mod terminals;
+
+use std::path::PathBuf;
+
+use portix_terminal::portix::theme::{Theme, clamp_opacity};
+use portix_terminal::portix::view::TerminalView;
+use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
+
+use crate::domain::ssh::connect::Attempts;
+use crate::ui::dialogs::DialogEvent;
+use crate::features::ssh::profiles::card_menu;
+use crate::features::ssh::profiles::panel::ProfilePanel;
+use crate::domain::ssh::profiles::Profile;
+use crate::domain::ssh::split;
+use crate::infra::settings;
+use crate::infra::ssh::store;
+use crate::features::ssh::session::Asking;
+use crate::infra::ssh::backend;
+use crate::features::ssh::terminals::find_bar;
+use crate::features::ssh::connecting::Connects;
+use crate::features::ssh::sftp;
+use crate::features::ssh::terminals::footer;
+use crate::features::ssh::terminals::{opacity, typing};
+use crate::domain::sftp::transfers;
+
+pub use terminals::font_size;
+
+const TITLE: &str = "SSH profiles";
+
+/// The visible title says when nothing on screen is real.
+pub fn title() -> &'static str {
+    if backend::on() { "SSH profiles (demo)" } else { TITLE }
+}
+
+pub fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
+    profiles.iter().find(|p| p.id == id)
+}
+
+#[derive(PartialEq)]
+pub enum View {
+    Profiles,
+    Terminals,
+    Files,
+}
+
+/// `name` is the profile name only: the remote title is never shown.
+pub struct TermSession {
+    pub(crate) name: String,
+    pub(crate) view: Entity<TerminalView>,
+    /// portix-ssh session id, disconnected when the tab closes.
+    pub(crate) ssh_id: String,
+    /// Font size the profile asked for; zoom reset returns to it.
+    pub(crate) profile_font: f32,
+    pub(crate) find: Option<find_bar::FindBar>,
+    /// Profile this tab was opened from; Duplicate reconnects to it.
+    pub(crate) profile_id: String,
+}
+
+/// One SFTP connection's tab.
+pub struct FilesTab {
+    pub id: u64,
+    pub name: String,
+    pub profile_id: String,
+    pub sftp_id: String,
+    pub local: sftp::Pane,
+    pub remote: sftp::Pane,
+    /// The pane clicked last; file actions work on its selection.
+    pub focused_remote: bool,
+    /// The remote session is gone: the remote pane offers Reconnect.
+    pub lost: bool,
+    /// The last Open or upload result, shown by the actions.
+    pub notice: Option<String>,
+}
+
+pub struct Workspace {
+    pub(crate) grid_focus: FocusHandle,
+    /// The Files view, focused when a file dialog closes so Tab and window keys keep working.
+    pub(crate) files_focus: FocusHandle,
+    pub(crate) store: PathBuf,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) load_error: Option<String>,
+    /// `None` shows all profiles.
+    pub(crate) group: Option<String>,
+    /// Index into the visible (filtered) profiles.
+    pub(crate) selected: usize,
+    /// Grid columns at the last render, for Up/Down.
+    pub(crate) cols: usize,
+    pub(crate) panel_collapsed: bool,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) view: View,
+    pub(crate) sessions: Vec<TermSession>,
+    pub(crate) active_session: usize,
+    /// Sessions shown side by side.
+    pub(crate) groups: split::Groups,
+    /// A divider is being dragged; drop strips stay hidden.
+    pub(crate) resizing: bool,
+    /// Where keystrokes go; shared with the terminals' write sinks.
+    pub(crate) typing: typing::Shared,
+    /// The workspace whose panes all get what is typed in any of them.
+    pub(crate) broadcast: Option<u64>,
+    /// Colors of every terminal, from settings.json.
+    pub(crate) theme: Theme,
+    pub(crate) theme_picker: bool,
+    /// Terminal background opacity; below 1 the window blurs what is behind it.
+    pub(crate) opacity: f32,
+    pub(crate) slider: opacity::Slider,
+    /// Connects in progress, for the loading screen.
+    pub(crate) connects: Connects,
+    pub(crate) connect_focus: FocusHandle,
+    pub(crate) files: Vec<FilesTab>,
+    pub(crate) active_files: usize,
+    pub(crate) next_files_id: u64,
+    pub(crate) queue: transfers::Queue,
+    /// Files view dialogs, first one shown; the rest wait their turn.
+    pub(crate) file_dialogs: Vec<sftp::FileDialog>,
+    /// Remote files open in local apps, watched for saves.
+    pub(crate) edits: Vec<sftp::EditCopy>,
+    pub(crate) next_edit_id: u64,
+    /// The Files right-click menu, when open.
+    pub(crate) file_menu: Option<sftp::FileMenu>,
+    pub(crate) menu_focus: FocusHandle,
+    /// A profile card's "⋯" menu, when open.
+    pub(crate) card_menu: Option<card_menu::CardMenu>,
+    /// (title, detail) of the last failed open.
+    pub(crate) open_error: Option<(String, String)>,
+    pub(crate) attempts: Attempts,
+    /// The open connect dialog, if any.
+    pub(crate) asking: Option<Asking>,
+    /// Focused by dialogs without an input, so Enter and Escape still work.
+    pub(crate) dialog_focus: FocusHandle,
+    /// The profile side panel; kept across view and group switches.
+    pub(crate) panel: Option<ProfilePanel>,
+    pub(crate) footer: footer::Footer,
+    /// ssh id the footer poll is for.
+    pub(crate) polled: Option<String>,
+    pub(crate) poll: Option<gpui::Task<()>>,
+    pub(crate) _appearance: Subscription,
+    pub(crate) _dialog_events: Subscription,
+}
+
+impl EventEmitter<DialogEvent> for Workspace {}
+
+impl Workspace {
+    pub fn new(store: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (profiles, load_error) = match store::load_profiles(&store) {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let theme = Theme::named(&settings::get(&settings::path(&store), settings::TERMINAL_THEME).unwrap_or_default());
+        let opacity = clamp_opacity(
+            settings::get(&settings::path(&store), settings::TERMINAL_OPACITY).and_then(|s| s.parse().ok()).unwrap_or(1.),
+        );
+        window.set_background_appearance(opacity::appearance(opacity));
+        let grid_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&grid_focus);
+        Self {
+            grid_focus,
+            files_focus: cx.focus_handle().tab_stop(true),
+            store,
+            profiles,
+            load_error,
+            group: None,
+            selected: 0,
+            cols: 1,
+            panel_collapsed: false,
+            scroll: ScrollHandle::new(),
+            view: View::Profiles,
+            sessions: Vec::new(),
+            active_session: 0,
+            groups: split::Groups::default(),
+            resizing: false,
+            typing: Default::default(),
+            broadcast: None,
+            theme,
+            theme_picker: false,
+            opacity,
+            slider: Default::default(),
+            connects: Connects::default(),
+            connect_focus: cx.focus_handle(),
+            files: Vec::new(),
+            active_files: 0,
+            next_files_id: 0,
+            queue: transfers::Queue::default(),
+            file_dialogs: Vec::new(),
+            file_menu: None,
+            edits: Vec::new(),
+            next_edit_id: 1,
+            menu_focus: cx.focus_handle(),
+            card_menu: None,
+            open_error: None,
+            attempts: Attempts::default(),
+            asking: None,
+            dialog_focus: cx.focus_handle(),
+            panel: None,
+            footer: footer::Footer::Loading,
+            polled: None,
+            poll: None,
+            _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            _dialog_events: cx.subscribe_in(&cx.entity(), window, |this, _, e: &DialogEvent, window, cx| {
+                this.on_dialog(e, window, cx)
+            }),
+        }
+    }
+
+    pub(crate) fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.visible().get(self.selected).map(|p| (*p).clone()) else {
+            return;
+        };
+        self.connect_profile(profile, window, cx);
+    }
+
+    pub(crate) fn show_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = View::Profiles;
+        window.focus(&self.grid_focus);
+        cx.notify();
+    }
+}
