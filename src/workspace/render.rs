@@ -6,7 +6,7 @@ use gpui::{ClickEvent, Context, MouseButton, Render, Window, WindowControlArea, 
 use super::{View, Workspace, title};
 use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
-use crate::ui::form_widgets::icon_button;
+use crate::ui::form_widgets::{icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
 use crate::features::ssh::profiles::card_menu::MenuFor;
 use crate::features::ssh::profiles::item::Layout;
@@ -20,11 +20,14 @@ impl Render for Workspace {
         let width = f32::from(window.viewport_size().width);
         let terminals = self.view == View::Terminals;
         let profiles_view = self.view == View::Profiles;
+        // Below this the full top-bar buttons would run into the centred title.
+        let compact = width < 960.;
         let show_panel = !self.panel_collapsed && width >= ui::SIDE_PANEL_MIN_WINDOW_WIDTH;
         let form = self.panel.is_some() && profiles_view;
         let content_width = width - ui::RAIL_WIDTH - if show_panel { ui::SIDE_PANEL_WIDTH } else { 0. }
             - if form { PANEL_WIDTH } else { 0. }
             - 32.;
+        self.content_width = content_width;
         // Cards stay roughly 300-400px wide, as in the Flutter gallery.
         // Rows stack, so arrow keys move one at a time in the list.
         self.cols = match self.layout {
@@ -65,15 +68,23 @@ impl Render for Workspace {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
                             div().absolute().right_3().top_0().h_full().flex().items_center().gap_2().child(self.layout_switch(p, cx).occlude()).child(
-                                icon_button(p, "profile-files", Glyph::Download, match &self.profile_busy {
-                                    Some(l) if l.starts_with("Import") => "Importing\u{2026}",
-                                    Some(_) => "Exporting\u{2026}",
-                                    None => "Import / Export",
-                                }, false)
+                                // Narrow windows get icons only, so the buttons stay clear of the title.
+                                if compact {
+                                    icon_only_button(p, "profile-files", Glyph::Download, false).w(px(26.))
+                                } else {
+                                    icon_button(p, "profile-files", Glyph::Download, match &self.profile_busy {
+                                        Some(l) if l.starts_with("Import") => "Importing\u{2026}",
+                                        Some(_) => "Exporting\u{2026}",
+                                        None => "Import / Export",
+                                    }, false)
+                                }
                                     .occlude()
                                     .h(px(26.))
                                     .text_xs()
-                                    .tooltip(ui::tooltip("Import or export profiles as a file".into()))
+                                    .tooltip(ui::tooltip(match &self.profile_busy {
+                                        Some(l) => l.clone().into(),
+                                        None => "Import or export profiles as a file".into(),
+                                    }))
                                     .when(self.profile_busy.is_some(), |b| b.opacity(0.6).cursor_default())
                                     .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
                                         if this.profile_busy.is_none() {
@@ -82,7 +93,11 @@ impl Render for Workspace {
                                     })),
                             )
                             .child(
-                                icon_button(p, "new-profile", Glyph::Add, "New profile", true)
+                                if compact {
+                                    icon_only_button(p, "new-profile", Glyph::Add, true).w(px(26.))
+                                } else {
+                                    icon_button(p, "new-profile", Glyph::Add, "New profile", true)
+                                }
                                     .occlude()
                                     .h(px(26.))
                                     .text_xs()

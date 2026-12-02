@@ -132,6 +132,8 @@ pub struct Workspace {
     pub(crate) profile_busy: Option<String>,
     /// Profiles as gallery cards or list rows.
     pub(crate) layout: Layout,
+    /// The content area's width at the last render, for what fits in a row.
+    pub(crate) content_width: f32,
     /// The note in the corner after something worked, and how many were made.
     pub(crate) toast: Option<toast::Toast>,
     toast_made: u64,
@@ -204,6 +206,7 @@ impl Workspace {
             card_menu: None,
             profile_busy: None,
             layout,
+            content_width: 0.,
             toast: None,
             toast_made: 0,
             open_error: None,

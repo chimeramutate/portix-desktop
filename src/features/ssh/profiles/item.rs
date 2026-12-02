@@ -35,6 +35,12 @@ impl Layout {
     }
 }
 
+/// Which optional row columns fit in `width` px: (group and tags, sign-in).
+/// The name, address and actions always show; these go first when narrow.
+pub fn row_columns(width: f32) -> (bool, bool) {
+    (width >= 620., width >= 830.)
+}
+
 /// Flutter's ProfileOsIcon: the OS logo on a tile, or the colored server icon.
 fn profile_icon(p: &Palette, asset: &str, color: u32, size: f32) -> gpui::AnyElement {
     match os_logo(asset) {
@@ -244,6 +250,7 @@ impl Workspace {
                 .child(div().truncate().text_sm().child(title))
                 .child(div().truncate().text_xs().text_color(rgb(p.muted)).when(mono, |d| d.font_family("Menlo")).child(detail))
         };
+        let (show_group, show_auth) = row_columns(self.content_width);
         let tags = if it.tags.is_empty() { "No tags".to_owned() } else { it.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ") };
         let row = ui::card(p, ("profile", it.ix), it.selected)
             .h(px(56.))
@@ -253,9 +260,11 @@ impl Workspace {
             .px_3()
             .when(it.selected && focused, |c| c.border_2().px(px(11.)))
             .child(profile_icon(p, &it.os_icon, profile_color(p, &it.color), 30.))
-            .child(div().flex_1().min_w_0().flex().child(name_and_endpoint(it, p)))
-            .child(column(it.group.clone(), tags, false).w(px(170.)).flex_none())
-            .child(column(it.auth.0.to_owned(), it.auth.1.clone(), it.auth.0 == "Key auth" && it.auth.1 != "ssh-agent").w(px(190.)).flex_none())
+            .child(div().flex_1().min_w(px(120.)).flex().child(name_and_endpoint(it, p)))
+            .when(show_group, |r| r.child(column(it.group.clone(), tags, false).w(px(170.)).flex_none()))
+            .when(show_auth, |r| {
+                r.child(column(it.auth.0.to_owned(), it.auth.1.clone(), it.auth.0 == "Key auth" && it.auth.1 != "ssh-agent").w(px(190.)).flex_none())
+            })
             .child(div().flex().flex_none().items_center().gap_2().children(self.item_actions(it, p, cx)));
         self.item_events(row, it, cx)
     }
@@ -278,6 +287,13 @@ fn pills(it: &Item, p: &Palette) -> Vec<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_rows_drop_sign_in_then_group() {
+        assert_eq!(row_columns(1000.), (true, true));
+        assert_eq!(row_columns(700.), (true, false));
+        assert_eq!(row_columns(500.), (false, false));
+    }
 
     #[test]
     fn layout_setting_round_trips() {

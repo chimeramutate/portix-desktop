@@ -128,6 +128,12 @@ fn button_base(p: &Palette, id: impl Into<ElementId>, kind: Kind) -> Stateful<Di
         .focus(|f| f.border_color(rgb(p.text)))
 }
 
+/// `icon_button` without the label, square, for a narrow window; the label goes in the tooltip.
+pub fn icon_only_button(p: &Palette, id: impl Into<ElementId>, icon: Glyph, primary: bool) -> Stateful<Div> {
+    let color = if primary { p.bg } else { p.text };
+    button_base(p, id, if primary { Kind::Primary } else { Kind::Outline }).px_0().child(gpui::img(glyph(icon, color)).size(px(16.)))
+}
+
 /// Same size as `button`; for actions that destroy something.
 pub fn danger_button(p: &Palette, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
     let danger = p.danger;
