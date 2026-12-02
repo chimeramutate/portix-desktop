@@ -115,8 +115,8 @@ fn current(stage: Stage, password: bool) -> usize {
 }
 
 /// A ring with a gap, turning: the current step's progress mark.
-fn spinner(size: f32, color: u32) -> impl IntoElement {
-    div().size(px(size)).with_animation("connect-spin", Animation::new(Duration::from_millis(900)).repeat(), move |d, t| {
+pub(crate) fn spinner(id: &'static str, size: f32, color: u32) -> impl IntoElement {
+    div().size(px(size)).with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), move |d, t| {
         d.child(
             canvas(
                 |_, _, _| {},
@@ -202,7 +202,7 @@ impl Workspace {
                         .justify_center()
                         .rounded_full()
                         .when(!active, |d| d.border_1().border_color(rgb(edge)))
-                        .when(active, |d| d.child(div().absolute().inset_0().child(spinner(44., ring))))
+                        .when(active, |d| d.child(div().absolute().inset_0().child(spinner("connect-spin", 44., ring))))
                         .child(icon),
                 )
                 .child(

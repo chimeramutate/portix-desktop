@@ -3,6 +3,7 @@
 //! folder, never in a profile.
 
 pub mod connect;
+pub mod profile_file;
 pub mod profile_form;
 pub mod profiles;
 pub mod split;

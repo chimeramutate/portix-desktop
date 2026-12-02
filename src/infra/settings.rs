@@ -11,6 +11,8 @@ use crate::infra::ssh::store::write_atomic;
 pub const TERMINAL_THEME: &str = "general.terminal_theme";
 /// Desktop only: the terminal background's opacity, "0.3" to "1".
 pub const TERMINAL_OPACITY: &str = "general.terminal_opacity";
+/// Desktop only: profiles as "gallery" cards or a "list".
+pub const PROFILE_VIEW: &str = "general.profile_view";
 
 /// The settings file for the profiles file at `store`.
 pub fn path(store: &Path) -> PathBuf {

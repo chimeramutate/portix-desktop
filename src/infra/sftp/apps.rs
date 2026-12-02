@@ -34,6 +34,11 @@ pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} could not open the file", editor.name))) }
 }
 
+/// Shows `path` selected in a Finder window. Blocks; run it off the UI thread.
+pub fn reveal(path: &Path) -> io::Result<()> {
+    Command::new("/usr/bin/open").arg("-R").arg(path).status().map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

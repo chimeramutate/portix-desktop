@@ -8,6 +8,8 @@ use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabP
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::icon_button;
 use crate::ui::icons::Glyph;
+use crate::features::ssh::profiles::card_menu::MenuFor;
+use crate::features::ssh::profiles::item::Layout;
 use crate::features::ssh::profiles::panel::PANEL_WIDTH;
 use crate::features::ssh::session;
 
@@ -24,7 +26,11 @@ impl Render for Workspace {
             - if form { PANEL_WIDTH } else { 0. }
             - 32.;
         // Cards stay roughly 300-400px wide, as in the Flutter gallery.
-        self.cols = ((content_width / 320.) as usize).clamp(1, 6);
+        // Rows stack, so arrow keys move one at a time in the list.
+        self.cols = match self.layout {
+            Layout::Gallery => ((content_width / 320.) as usize).clamp(1, 6),
+            Layout::List => 1,
+        };
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -58,7 +64,24 @@ impl Render for Workspace {
                     .when(profiles_view && self.load_error.is_none(), |bar| {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
-                            div().absolute().right_3().top_0().h_full().flex().items_center().child(
+                            div().absolute().right_3().top_0().h_full().flex().items_center().gap_2().child(self.layout_switch(p, cx).occlude()).child(
+                                icon_button(p, "profile-files", Glyph::Download, match &self.profile_busy {
+                                    Some(l) if l.starts_with("Import") => "Importing\u{2026}",
+                                    Some(_) => "Exporting\u{2026}",
+                                    None => "Import / Export",
+                                }, false)
+                                    .occlude()
+                                    .h(px(26.))
+                                    .text_xs()
+                                    .tooltip(ui::tooltip("Import or export profiles as a file".into()))
+                                    .when(self.profile_busy.is_some(), |b| b.opacity(0.6).cursor_default())
+                                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                                        if this.profile_busy.is_none() {
+                                            this.open_card_menu(MenuFor::Profiles, e.position(), window, cx)
+                                        }
+                                    })),
+                            )
+                            .child(
                                 icon_button(p, "new-profile", Glyph::Add, "New profile", true)
                                     .occlude()
                                     .h(px(26.))
@@ -90,6 +113,7 @@ impl Render for Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .children(self.profile_busy_bar(p))
                             .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(_) if terminals => self.terminals_view(p, cx),
@@ -103,6 +127,8 @@ impl Render for Workspace {
                     .when(form, |row| row.children(self.render_panel(p, cx))),
             )
             .children(self.render_file_dialog(p, cx))
+            .children(self.card_menu_view(p, cx))
+            .children(self.toast_view(p, cx))
             .children(self.theme_picker(p, cx))
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
