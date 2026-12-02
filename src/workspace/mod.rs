@@ -13,6 +13,7 @@ use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHa
 
 use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
+use crate::features::ssh::profiles::card_menu;
 use crate::features::ssh::profiles::panel::ProfilePanel;
 use crate::domain::ssh::profiles::Profile;
 use crate::domain::ssh::split;
@@ -21,6 +22,7 @@ use crate::infra::ssh::store;
 use crate::features::ssh::session::Asking;
 use crate::infra::ssh::backend;
 use crate::features::ssh::terminals::find_bar;
+use crate::features::ssh::connecting::Connects;
 use crate::features::ssh::sftp;
 use crate::features::ssh::terminals::footer;
 use crate::features::ssh::terminals::{opacity, typing};
@@ -107,6 +109,9 @@ pub struct Workspace {
     /// Terminal background opacity; below 1 the window blurs what is behind it.
     pub(crate) opacity: f32,
     pub(crate) slider: opacity::Slider,
+    /// Connects in progress, for the loading screen.
+    pub(crate) connects: Connects,
+    pub(crate) connect_focus: FocusHandle,
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
     pub(crate) next_files_id: u64,
@@ -119,6 +124,8 @@ pub struct Workspace {
     /// The Files right-click menu, when open.
     pub(crate) file_menu: Option<sftp::FileMenu>,
     pub(crate) menu_focus: FocusHandle,
+    /// A profile card's "⋯" menu, when open.
+    pub(crate) card_menu: Option<card_menu::CardMenu>,
     /// (title, detail) of the last failed open.
     pub(crate) open_error: Option<(String, String)>,
     pub(crate) attempts: Attempts,
@@ -173,6 +180,8 @@ impl Workspace {
             theme_picker: false,
             opacity,
             slider: Default::default(),
+            connects: Connects::default(),
+            connect_focus: cx.focus_handle(),
             files: Vec::new(),
             active_files: 0,
             next_files_id: 0,
@@ -182,6 +191,7 @@ impl Workspace {
             edits: Vec::new(),
             next_edit_id: 1,
             menu_focus: cx.focus_handle(),
+            card_menu: None,
             open_error: None,
             attempts: Attempts::default(),
             asking: None,

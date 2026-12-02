@@ -7,11 +7,12 @@ impl Workspace {
         let editing = panel.editing.clone();
         let muted = |s: String| div().text_xs().text_color(rgb(p.muted)).child(s);
         let row = || div().flex().flex_wrap().gap_1();
+        let rule = || div().h(px(1.)).flex_none().bg(rgb(p.border));
 
         // Identity
         let group_chips = row().children(self.groups().into_iter().enumerate().map(|(ix, (g, _))| {
             let input = panel.inputs.group.clone();
-            chip(p, ("group-suggest", ix), &g, None).tab_index(0).cursor_pointer().on_click(cx.listener(
+            suggestion(p, ("group-suggest", ix), &g, g == draft.group).on_click(cx.listener(
                 move |_, _: &ClickEvent, _, cx| {
                     input.update(cx, |i, cx| {
                         i.set_text(&g);
@@ -39,7 +40,7 @@ impl Workspace {
         }
         let tag_suggest = row().children(others.into_iter().enumerate().map(|(ix, t)| {
             let input = panel.inputs.tags.clone();
-            chip(p, ("tag-suggest", ix), &t, None).tab_index(0).cursor_pointer().on_click(cx.listener(
+            suggestion(p, ("tag-suggest", ix), &t, false).on_click(cx.listener(
                 move |_, _: &ClickEvent, _, cx| {
                     input.update(cx, |i, cx| {
                         let text = i.text();
@@ -52,12 +53,13 @@ impl Workspace {
         let identity = section(p, "Identity", "How the profile shows in the list.")
             .gap_3()
             .child(field(p, "Name", panel.inputs.name.clone().into_any_element()))
-            .child(field(p, "Group", panel.inputs.group.clone().into_any_element()))
-            .child(group_chips)
-            .child(field(p, "Tags", panel.inputs.tags.clone().into_any_element()))
-            .child(muted("Separate tags with commas.".into()))
-            .child(tag_chips)
-            .child(tag_suggest)
+            .child(field(p, "Group", panel.inputs.group.clone().into_any_element()).child(group_chips))
+            .child(
+                field(p, "Tags", panel.inputs.tags.clone().into_any_element())
+                    .child(muted("Separate tags with commas.".into()))
+                    .child(tag_chips)
+                    .child(tag_suggest),
+            )
             .child(field(
                 p,
                 "Color",
@@ -66,8 +68,13 @@ impl Workspace {
 
         let endpoint = section(p, "Endpoint", "Where to connect.")
             .gap_3()
-            .child(field(p, "Host", panel.inputs.host.clone().into_any_element()))
-            .child(field(p, "Port", panel.inputs.port.clone().into_any_element()))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(field(p, "Host", panel.inputs.host.clone().into_any_element()).flex_1().min_w_0())
+                    .child(field(p, "Port", panel.inputs.port.clone().into_any_element()).w(px(84.)).flex_none()),
+            )
             .child(field(p, "Username", panel.inputs.username.clone().into_any_element()));
 
         // Authentication
@@ -239,7 +246,8 @@ impl Workspace {
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface_dark))
                 .child(div().flex_1().text_sm().child(text))
-                .child(button(p, "confirm-yes", yes, true).on_click(cx.listener(|this, _, w, cx| {
+                // Both answers throw something away: red, not the accent.
+                .child(danger_button(p, "confirm-yes", yes).on_click(cx.listener(|this, _, w, cx| {
                     let Some(panel) = this.panel.as_mut().filter(|p| !p.busy) else { return };
                     match panel.confirm.take() {
                         Some(Confirm::Discard { then }) => this.open_panel(then, w, cx),
@@ -261,11 +269,7 @@ impl Workspace {
             .border_t_1()
             .border_color(rgb(p.border))
             .when(editing.is_some(), |d| {
-                d.child(
-                    button(p, "panel-delete", "Delete", false)
-                        .text_color(rgb(p.danger))
-                        .on_click(cx.listener(|this, _, _, cx| this.panel_delete(cx))),
-                )
+                d.child(danger_button(p, "panel-delete", "Delete").on_click(cx.listener(|this, _, _, cx| this.panel_delete(cx))))
             })
             .child(div().flex_1())
             .child(button(p, "panel-cancel", "Cancel", false).on_click(cx.listener(|this, _, w, cx| {
@@ -311,10 +315,13 @@ impl Workspace {
                         .p_4()
                         .flex()
                         .flex_col()
-                        .gap_5()
+                        .gap_4()
                         .child(identity)
+                        .child(rule())
                         .child(endpoint)
+                        .child(rule())
                         .child(auth)
+                        .child(rule())
                         .child(advanced),
                 )
                 .children(panel.notice.clone().map(|n| div().px_4().py_2().text_sm().text_color(rgb(p.text)).child(n)))

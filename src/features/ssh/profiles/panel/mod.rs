@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::infra::runtime::runtime;
-use crate::ui::form_widgets::{button, checkbox, chip, dropdown, field, section, segmented, swatches};
+use crate::ui::form_widgets::{button, checkbox, chip, danger_button, dropdown, field, section, segmented, suggestion, swatches};
 use crate::domain::ssh::profile_form::{
     Draft, dependents_notice, is_dirty, jump_dependents, jump_options, parse_tags, valid_key_name,
 };
@@ -50,9 +50,18 @@ impl PanelInputs {
     }
 }
 
+/// What the panel opens on.
+#[derive(Clone, PartialEq)]
+pub enum Target {
+    New,
+    Edit(String),
+    /// A new profile filled in from this one.
+    Copy(String),
+}
+
 pub enum Confirm {
-    /// `then`: the profile to open after Discard; None = a new profile.
-    Discard { then: Option<String> },
+    /// `then`: what to open after Discard.
+    Discard { then: Target },
     Delete,
 }
 
@@ -206,24 +215,41 @@ impl Workspace {
         }
     }
 
-    /// Opens the panel on `id`, or on a new profile when None, dropping any draft.
-    fn open_panel(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let profile = id.as_ref().and_then(|id| self.profiles.iter().find(|p| &p.id == id)).cloned();
-        if id.is_some() && profile.is_none() {
+    /// Opens the panel on `target`, dropping any draft.
+    fn open_panel(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let find = |id: &String| self.profiles.iter().find(|p| &p.id == id).cloned();
+        let (profile, source) = match &target {
+            Target::New => (None, None),
+            Target::Edit(id) => (Some(find(id)), None),
+            Target::Copy(id) => (None, Some(find(id))),
+        };
+        // Gone since the click.
+        if matches!(profile, Some(None)) || matches!(source, Some(None)) {
             return;
         }
+        let (profile, source) = (profile.flatten(), source.flatten());
         if let Some(old) = self.panel.take() {
             old.wipe(cx);
         }
-        let (draft, had_saved) = match &profile {
-            Some(p) => {
+        let (draft, had_saved) = match (&profile, &source) {
+            (Some(p), _) => {
                 let mut d = Draft::from_profile(p);
                 // As the tags input will give them back, so untouched tags are no change.
                 d.tags = parse_tags(&d.tags.join(","));
                 (d, p.has_saved_password())
             }
-            None => (Draft::new_profile(), false),
+            (None, Some(src)) => {
+                let mut d = Draft::from_profile(src);
+                d.tags = parse_tags(&d.tags.join(","));
+                d.name = format!("{} copy", src.name);
+                (d, false)
+            }
+            (None, None) => (Draft::new_profile(), false),
         };
+        // Keychain entries belong to one profile id, so a copy starts without one.
+        let notice = (source.is_some() && draft.auth == AuthMethod::Password)
+            .then(|| "Saved passwords are not copied. Enter it before saving.".to_owned());
+        let id = profile.as_ref().map(|p| p.id.clone());
         let mut text = |s: &str, masked: bool| {
             let s = s.to_owned();
             cx.new(|cx| {
@@ -258,7 +284,7 @@ impl Workspace {
             open_dropdown: None,
             confirm: None,
             generate: None,
-            notice: None,
+            notice,
             busy: false,
             advanced: false,
             keypairs: Vec::new(),
@@ -274,8 +300,13 @@ impl Workspace {
 
     /// Card click, New profile, cmd-n, cmd-e: asks first when the draft has changes.
     pub(crate) fn request_panel(&mut self, then: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_target(then.map_or(Target::New, Target::Edit), window, cx)
+    }
+
+    pub(crate) fn request_target(&mut self, then: Target, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
-            if panel.busy || (then.is_some() && panel.editing == then) {
+            let same = matches!(&then, Target::Edit(id) if panel.editing.as_ref() == Some(id));
+            if panel.busy || same {
                 return;
             }
             if panel.dirty(cx) {
@@ -355,6 +386,14 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// The card menu's Delete: the panel opens on the profile and asks there.
+    pub(crate) fn request_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_target(Target::Edit(id.clone()), window, cx);
+        if self.panel.as_ref().is_some_and(|p| p.editing.as_ref() == Some(&id)) {
+            self.panel_delete(cx);
+        }
     }
 
     fn panel_delete(&mut self, cx: &mut Context<Self>) {

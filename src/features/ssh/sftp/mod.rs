@@ -388,7 +388,7 @@ impl Workspace {
             return;
         }
         let tab = self.files.remove(ix);
-        self.drop_edits(tab.id, cx);
+        self.drop_edits(tab.id, window, cx);
         self.queue.cancel_tab(tab.id);
         self.file_dialogs.retain(|d| d.tab() != tab.id);
         disconnect_sftp(tab.sftp_id);

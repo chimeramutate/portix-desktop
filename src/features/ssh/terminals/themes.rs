@@ -4,11 +4,12 @@
 
 use portix_terminal::portix::theme::{PRESETS, Theme};
 use portix_ui::{self as ui, Palette, gpui};
-use gpui::{AnyElement, Context, FontWeight, Focusable, MouseButton, MouseMoveEvent, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, FontWeight, Focusable, MouseButton, MouseMoveEvent, Window, div, prelude::*, px, relative, rgb};
 
 use crate::app::actions::DialogCancel;
 use crate::infra::settings;
-use crate::ui::icons::palette_icon;
+use crate::ui::form_widgets::INPUT_BORDER;
+use crate::ui::icons::{Glyph, glyph};
 use crate::workspace::Workspace;
 
 impl Workspace {
@@ -48,7 +49,7 @@ impl Workspace {
             .hover(|h| h.bg(rgb(p.surface_dark)))
             .focus(|f| f.bg(rgb(p.surface_dark)))
             .tooltip(ui::tooltip(format!("Terminal theme: {}", self.theme.name).into()))
-            .child(gpui::img(palette_icon(p.muted)).size(px(16.)))
+            .child(gpui::img(glyph(Glyph::Palette, p.muted)).size(px(16.)))
             .on_click(cx.listener(|this, _, window, cx| this.open_theme_picker(window, cx)))
             .into_any_element()
     }
@@ -58,10 +59,25 @@ impl Workspace {
         if !self.theme_picker {
             return None;
         }
-        let cards = PRESETS.iter().enumerate().map(|(i, t)| {
-            let t = *t;
-            card(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx)))
-        }).collect::<Vec<_>>();
+        // Dark and light apart: a light theme is a different decision, not one more card.
+        let group = |light: bool, cx: &mut Context<Self>| {
+            let cards = PRESETS
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.is_light() == light)
+                .map(|(i, t)| {
+                    let t = *t;
+                    card(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx)))
+                })
+                .collect::<Vec<_>>();
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(if light { "Light" } else { "Dark" }))
+                .child(div().flex().flex_wrap().gap_3().children(cards))
+        };
+        let (dark, light) = (group(false, cx), group(true, cx));
         let close = div()
             .id("theme-close")
             .px_2()
@@ -75,7 +91,7 @@ impl Workspace {
         let sheet = div()
             .id("theme-sheet")
             .w(px(760.))
-            .max_h(px(620.))
+            .max_h(relative(0.88))
             .p_4()
             .flex()
             .flex_col()
@@ -87,9 +103,18 @@ impl Workspace {
             .text_color(rgb(p.text))
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Terminal theme")).child(close))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Terminal theme"))
+                    .child(div().flex_1().text_sm().text_color(rgb(p.muted)).child(self.theme.name))
+                    .child(close),
+            )
             .child(self.opacity_row(p, cx))
-            .child(div().id("theme-grid").overflow_y_scroll().flex().flex_wrap().gap_3().children(cards));
+            .child(div().h(px(1.)).flex_none().bg(rgb(p.border)))
+            .child(div().id("theme-grid").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_4().child(dark).child(light));
         Some(
             div()
                 .id("theme-overlay")
@@ -129,7 +154,7 @@ fn card(i: usize, t: &Theme, selected: bool, p: &Palette) -> gpui::Stateful<gpui
         .id(("theme", i))
         .tab_index(0)
         .w(px(228.))
-        .p(px(10.))
+        .p(px(9.))
         .flex()
         .flex_col()
         .gap(px(6.))
@@ -137,9 +162,10 @@ fn card(i: usize, t: &Theme, selected: bool, p: &Palette) -> gpui::Stateful<gpui
         .cursor_pointer()
         .bg(rgb(t.background))
         .text_color(rgb(t.foreground))
+        // Always 2 px, so choosing a theme never shifts the grid.
+        .border_2()
         .border_color(rgb(if selected { p.accent } else { p.border }))
-        .when(selected, |d| d.border_2())
-        .when(!selected, |d| d.border_1())
+        .when(!selected, |d| d.hover(|h| h.border_color(rgb(INPUT_BORDER))))
         .focus(|f| f.border_color(rgb(p.accent)))
         .child(
             div()

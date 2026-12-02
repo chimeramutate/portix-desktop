@@ -1,12 +1,13 @@
 //! The window's layout: top bar, rail, side panel, the active view, and dialogs on top.
 
 use portix_ui::{self as ui, gpui};
-use gpui::{ClickEvent, Context, FontWeight, MouseButton, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, MouseButton, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
 
 use super::{View, Workspace, title};
 use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
-use crate::ui::form_widgets::button;
+use crate::ui::form_widgets::icon_button;
+use crate::ui::icons::Glyph;
 use crate::features::ssh::profiles::panel::PANEL_WIDTH;
 use crate::features::ssh::session;
 
@@ -57,11 +58,12 @@ impl Render for Workspace {
                     .when(profiles_view && self.load_error.is_none(), |bar| {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
-                            div().absolute().right_2().top_0().h_full().flex().items_center().child(
-                                button(p, "new-profile", "New profile", true)
+                            div().absolute().right_3().top_0().h_full().flex().items_center().child(
+                                icon_button(p, "new-profile", Glyph::Add, "New profile", true)
                                     .occlude()
-                                    .py(px(2.))
-                                    .font_weight(FontWeight::NORMAL)
+                                    .h(px(26.))
+                                    .text_xs()
+                                    .tooltip(ui::tooltip("New profile (\u{2318}N)".into()))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.request_panel(None, window, cx)
                                     })),
@@ -83,6 +85,7 @@ impl Render for Workspace {
                     // after a connect, when Terminals is showing.
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -94,7 +97,8 @@ impl Render for Workspace {
                                     self.files_view(&self.files[self.active_files], p, cx)
                                 }
                                 _ => self.grid(p, window, cx).into_any_element(),
-                            })),
+                            }))
+                            .children(self.connecting_screen(&self.connect_focus.clone(), p, cx)),
                     )
                     .when(form, |row| row.children(self.render_panel(p, cx))),
             )

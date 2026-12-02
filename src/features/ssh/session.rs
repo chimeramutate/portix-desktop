@@ -2,7 +2,7 @@
 //! retry, and the terminal bridge. Pure decisions live in `connect`.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::infra::ssh::backend::{sftp, ssh};
 use portix_ssh::application::session_manager::SessionIo;
@@ -17,9 +17,10 @@ use gpui::{AppContext, Context, Focusable, Window};
 use crate::domain::ssh::connect::{self, Outcome, Secrets};
 use crate::infra::runtime::runtime;
 use crate::ui::dialogs::{self, Dialog, DialogEvent};
-use crate::domain::ssh::profiles::{AuthMethod, Profile};
+use crate::domain::ssh::profiles::{AuthMethod, Profile, endpoint_label};
 use crate::ui::text_input::TextInput;
 use crate::infra::ssh::keychain;
+use crate::features::ssh::connecting::{Connecting, Stage};
 use crate::features::ssh::terminals::typing::{self, lock};
 use crate::workspace::{TermSession, View, Workspace, font_size};
 
@@ -111,6 +112,25 @@ impl Workspace {
         if let Err(e) = self.attempts.begin(&keys) {
             return self.banner(&target.name, e);
         }
+        let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
+        let endpoint = endpoint_label(&target.username, &target.host, target.port);
+        self.connects.begin(Connecting {
+            keys: keys.clone(),
+            name: target.name.clone(),
+            endpoint: match via {
+                Some(v) => format!("{endpoint}  via {v}"),
+                None => endpoint,
+            },
+            files: matches!(kind, ConnectKind::Sftp { .. }),
+            password: target.auth_method == AuthMethod::Password,
+            os_icon: target.os_icon_asset.clone(),
+            color: target.color.clone(),
+            stage: Stage::Credentials,
+            started: Instant::now(),
+            cancelled: false,
+        });
+        window.focus(&self.connect_focus);
+        self.tick_connects(window, cx);
         let all = self.profiles.clone();
         // Password hops only (jump hosts too). Key passphrases are read only
         // after the key turns out to be encrypted, so plain keys never touch Keychain.
@@ -157,6 +177,9 @@ impl Workspace {
 
     /// Asks for the next missing hop password, or connects.
     fn advance(&mut self, mut attempt: Attempt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connects.is_cancelled(&attempt.keys) {
+            return self.give_up_quietly(attempt);
+        }
         let missing = connect::chain(&attempt.target, &attempt.all).ok().and_then(|c| {
             c.into_iter()
                 .find(|p| p.auth_method == AuthMethod::Password && !attempt.secrets.passwords.contains_key(&p.id))
@@ -171,6 +194,7 @@ impl Workspace {
             Ok(p) => p,
             Err(e) => return self.give_up(attempt, e),
         };
+        self.connects.set_stage(&attempt.keys, Stage::Connecting);
         let trust = attempt.trust.take();
         let kind = attempt.kind;
         let task = runtime().spawn(async move {
@@ -191,8 +215,18 @@ impl Workspace {
 
     fn connected(&mut self, mut attempt: Attempt, result: ConnectResult, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        if self.connects.is_cancelled(&attempt.keys) {
+            if let Ok(Ok(opened)) = result {
+                match opened {
+                    Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
+                    Opened::Sftp(id) => drop(runtime().spawn(sftp::sftp_disconnect(id))),
+                }
+            }
+            return self.give_up_quietly(attempt);
+        }
         let err = match result {
             Ok(Ok(opened)) => {
+                self.connects.end(&attempt.keys);
                 if self.attempts.finish(&attempt.keys) {
                     match opened {
                         Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
@@ -314,6 +348,7 @@ impl Workspace {
     }
 
     fn ask(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
+        self.connects.set_stage(&asking.attempt.keys, Stage::Waiting);
         // An earlier attempt is still waiting on its dialog.
         if self.asking.is_some() {
             return self.give_up(asking.attempt, "another connect is waiting for input".into());
@@ -380,6 +415,7 @@ impl Workspace {
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
     /// or prompt answers for every hop, so nothing leaks into the next connect.
     fn give_up_quietly(&mut self, attempt: Attempt) {
+        self.connects.end(&attempt.keys);
         self.attempts.finish(&attempt.keys);
         for (host, port) in &attempt.keys {
             host_keys::forget_pending_host_key(host, *port);
@@ -450,6 +486,7 @@ impl Workspace {
     /// Cmd-Q: later connects are dropped, open sessions get 2 s to disconnect.
     pub(crate) fn shutdown(&mut self) {
         self.attempts.shutdown();
+        self.remove_all_copies();
         let ids: Vec<String> = self.sessions.drain(..).map(|s| s.ssh_id).collect();
         let sftp_ids: Vec<String> = self.files.drain(..).map(|t| {
             self.queue.cancel_tab(t.id);

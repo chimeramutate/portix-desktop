@@ -184,8 +184,16 @@ fn fingerprint() -> String {
 }
 
 /// The pause a real handshake takes, so the "connecting" state is visible.
-async fn handshake() {
-    tokio::time::sleep(Duration::from_millis(500)).await;
+/// A host that never answers takes as long as a real timeout starts to feel,
+/// so the loading screen's slow state can be seen.
+async fn handshake(profile: &SshProfile) {
+    let mut hop = Some(profile);
+    let mut down = false;
+    while let Some(h) = hop {
+        down |= h.host == DOWN_HOST;
+        hop = h.jump_host.as_deref();
+    }
+    tokio::time::sleep(if down { Duration::from_secs(12) } else { Duration::from_millis(500) }).await;
 }
 
 /// One shell command; None ends the session.
@@ -294,7 +302,7 @@ pub mod ssh {
         if !on() {
             return real::connect(profile, cols, rows).await;
         }
-        handshake().await;
+        handshake(&profile).await;
         reach(&profile)?;
         let id = next_id("ssh");
         let (out_tx, output) = mpsc::channel(64);
@@ -388,7 +396,7 @@ pub mod sftp {
         if !on() {
             return real::sftp_connect(profile).await;
         }
-        handshake().await;
+        handshake(&profile).await;
         reach(&profile)?;
         let id = next_id("sftp");
         SFTP.lock().unwrap().push(id.clone());

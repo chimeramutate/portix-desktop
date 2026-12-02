@@ -620,7 +620,7 @@ impl Render for TextInput {
             .py(px(6.))
             .rounded(px(6.))
             .border_1()
-            .border_color(rgb(if focused { p.accent } else { p.border }))
+            .border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER }))
             .bg(rgb(p.surface_dark))
             .text_sm()
             .line_height(px(20.))

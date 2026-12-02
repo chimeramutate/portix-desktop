@@ -1,7 +1,9 @@
 //! Stateless builders for the profile form, styled like `dialogs.rs`.
 //! The caller owns all state (selection, dropdown open flag).
 
-use portix_ui::{Palette, gpui};
+use portix_ui::{self as ui, Palette, gpui};
+
+use crate::ui::icons::{Glyph, glyph};
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb,
     transparent_black,
@@ -20,21 +22,25 @@ pub fn profile_color(p: &Palette, name: &str) -> u32 {
 
 const COLORS: [&str; 5] = ["green", "cyan", "blue", "pink", "amber"];
 
+/// Input and control outlines: 3:1 or more against every surface in both
+/// themes (DESIGN.md), where `p.border` is only a divider at 1.35:1.
+pub const INPUT_BORDER: u32 = 0x64748B;
+
 pub fn section(p: &Palette, title: &str, subtitle: &str) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_1()
         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text)).child(title.to_owned()))
-        .child(div().text_xs().text_color(rgb(p.muted)).child(subtitle.to_owned()))
+        .child(div().pb_1().text_xs().text_color(rgb(p.muted)).child(subtitle.to_owned()))
 }
 
 pub fn field(p: &Palette, label: &str, input: AnyElement) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(div().text_sm().text_color(rgb(p.muted)).child(label.to_owned()))
+        .gap(px(6.))
+        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.to_owned()))
         .child(input)
 }
 
@@ -73,24 +79,85 @@ pub fn segmented(
         .overflow_hidden()
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(p.border))
+        .border_color(rgb(INPUT_BORDER))
         .children(items)
 }
 
+/// 32 px tall: primary is the one accent fill on a screen, the rest are outlined.
 pub fn button(p: &Palette, id: impl Into<ElementId>, label: &str, primary: bool) -> Stateful<Div> {
+    button_base(p, id, if primary { Kind::Primary } else { Kind::Outline }).child(label.to_owned())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Primary,
+    Outline,
+    Danger,
+}
+
+/// `button` with a Material glyph before the label, in the label's color.
+pub fn icon_button(p: &Palette, id: impl Into<ElementId>, icon: Glyph, label: &str, primary: bool) -> Stateful<Div> {
+    let color = if primary { p.bg } else { p.text };
+    button_base(p, id, if primary { Kind::Primary } else { Kind::Outline }).gap(px(6.)).pl_2().child(gpui::img(glyph(icon, color)).size(px(16.))).child(label.to_owned())
+}
+
+/// gpui allows one hover style per element, so each kind sets its own here and
+/// callers never add another.
+fn button_base(p: &Palette, id: impl Into<ElementId>, kind: Kind) -> Stateful<Div> {
+    let (accent, bg, card, danger) = (p.accent, p.bg, p.surface_card, p.danger);
     div()
         .id(id)
         .tab_index(0)
+        .h(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
         .px_3()
-        .py(px(6.))
         .rounded(px(6.))
         .cursor_pointer()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .border_1()
-        .border_color(rgb(if primary { p.accent } else { p.border }))
-        .when(primary, |b| b.bg(rgb(p.accent)).text_color(rgb(p.bg)))
+        .border_color(rgb(if kind == Kind::Primary { p.accent } else { p.border }))
+        .map(|b| match kind {
+            Kind::Primary => b.bg(rgb(accent)).text_color(rgb(bg)).hover(move |h| h.bg(ui::alpha(accent, 0.85))),
+            Kind::Outline => b.text_color(rgb(p.text)).hover(move |h| h.bg(rgb(card))),
+            Kind::Danger => b.text_color(rgb(danger)).hover(move |h| h.bg(ui::alpha(danger, 0.12))),
+        })
         .focus(|f| f.border_color(rgb(p.text)))
+}
+
+/// Same size as `button`; for actions that destroy something.
+pub fn danger_button(p: &Palette, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
+    let danger = p.danger;
+    button_base(p, id, Kind::Danger)
+        .gap(px(6.))
+        .pl_2()
+        .child(gpui::img(glyph(Glyph::Delete, danger)).size(px(16.)))
+        .child(label.to_owned())
+}
+
+/// 24 px tall, for actions inside a card or a row.
+pub fn small_button(p: &Palette, id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
+    let card = p.surface_card;
+    div()
+        .id(id)
+        .tab_index(0)
+        .h(px(24.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .px_2()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(p.text))
+        .border_1()
+        .border_color(rgb(p.border))
+        .hover(move |h| h.bg(rgb(card)))
+        .focus(|f| f.border_color(rgb(p.accent)))
         .child(label.to_owned())
 }
 
@@ -187,6 +254,32 @@ pub fn chip(
     }
 }
 
+/// Something that can be added: `+ label`, dashed apart from chosen chips.
+/// `on` marks the suggestion that matches the current value.
+pub fn suggestion(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> {
+    let card = p.surface_card;
+    div()
+        .id(id)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(2.))
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .border_dashed()
+        .border_color(rgb(if on { p.accent } else { INPUT_BORDER }))
+        .text_xs()
+        .text_color(rgb(if on { p.text } else { p.muted }))
+        .hover(move |h| h.bg(rgb(card)))
+        .focus(|f| f.border_color(rgb(p.accent)))
+        .when(on, |d| d.child("\u{2713}"))
+        .when(!on, |d| d.child("+"))
+        .child(label.to_owned())
+}
+
 /// A button showing `current` that toggles a list of `options` below it.
 pub fn dropdown(
     p: &Palette,
@@ -229,11 +322,12 @@ pub fn dropdown(
                 .py(px(6.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgb(p.border))
+                .border_color(rgb(INPUT_BORDER))
+                .bg(rgb(p.surface_dark))
                 .cursor_pointer()
                 .text_sm()
                 .text_color(rgb(p.text))
-                .focus(|f| f.border_color(rgb(p.text)))
+                .focus(|f| f.border_color(rgb(p.accent)))
                 .child(current.to_owned())
                 .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
                 .on_click(move |_: &ClickEvent, w, cx| on_toggle(w, cx)),

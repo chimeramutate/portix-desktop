@@ -1,13 +1,14 @@
 //! The Profiles view: group list and the profile card grid.
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
-use gpui::{ClickEvent, Context, FontWeight, Window, div, img, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, Window, div, img, prelude::*, px, rgb};
 
 use crate::app::actions::{Down, EditProfile, Left, NewProfile, Open, Right, Up};
-use crate::ui::form_widgets::{button, profile_color};
+use crate::ui::form_widgets::{profile_color, small_button};
 use crate::ui::icons::os_logo;
-use crate::domain::ssh::profiles::Profile;
+use crate::domain::ssh::profiles::{Profile, endpoint_label};
 use crate::features::ssh::session;
+use super::card_menu::more_button;
 use crate::workspace::{Workspace, title};
 
 /// Flutter's ProfileOsIcon: the OS logo on a card tile, or the colored server icon.
@@ -138,8 +139,19 @@ impl Workspace {
                     None => (profile.name.clone(), profile.group.clone(), profile.color.clone()),
                 };
                 let id = profile.id.clone();
+                let endpoint = match &live {
+                    Some(d) => endpoint_label(&d.username, &d.host, d.port.trim().parse().ok()),
+                    None => endpoint_label(&profile.username, &profile.host, profile.port),
+                };
+                let via = profile
+                    .jump_profile_id
+                    .as_ref()
+                    .and_then(|j| self.profiles.iter().find(|x| &x.id == j))
+                    .map(|j| format!("via {}", j.name));
+                let tags = profile.tags.iter().take(2).map(|t| ui::pill(p.muted, format!("#{t}")));
+                let (ssh_id, sftp_id, menu_id, right_id) = (id.clone(), id.clone(), id.clone(), id.clone());
                 ui::card(p, ("profile", ix), selected)
-                    .h(px(108.))
+                    .h(px(104.))
                     .flex()
                     .flex_col()
                     .justify_between()
@@ -155,31 +167,63 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(name),
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(match &via {
+                                                Some(v) => format!("{endpoint}  {v}"),
+                                                None => endpoint,
+                                            }),
+                                    ),
                             )
-                            .when(selected, |row| {
-                                let (id, sftp_id) = (id.clone(), id.clone());
-                                row.child(button(p, ("edit", ix), "Edit", false).on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.request_panel(Some(id.clone()), window, cx);
-                                    },
-                                )))
-                                .child(button(p, ("sftp", ix), "Open SFTP", false).on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
-                                            let kind = session::ConnectKind::Sftp { reconnect: None, from: None };
-                                            this.connect_profile_as(profile, kind, window, cx);
-                                        }
-                                    },
-                                )))
-                            }),
+                            .child(more_button(p, ix).on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_card_menu(menu_id.clone(), e.position(), window, cx);
+                            }))),
                     )
-                    .child(div().flex().child(ui::pill(p.muted, group)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .gap_1()
+                                    .overflow_hidden()
+                                    .child(ui::pill(p.muted, group))
+                                    .children(tags),
+                            )
+                            .child(small_button(p, ("sftp", ix), "Files").tooltip(ui::tooltip("Open the file browser".into())).on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
+                                        let kind = session::ConnectKind::Sftp { reconnect: None, from: None };
+                                        this.connect_profile_as(profile, kind, window, cx);
+                                    }
+                                }),
+                            ))
+                            .child(small_button(p, ("ssh", ix), "Terminal").tooltip(ui::tooltip("Open a terminal (Enter)".into())).on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(profile) = this.profiles.iter().find(|p| p.id == ssh_id).cloned() {
+                                        this.connect_profile(profile, window, cx);
+                                    }
+                                }),
+                            )),
+                    )
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        this.open_card_menu(right_id.clone(), e.position, window, cx);
+                    }))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         window.focus(&this.grid_focus);
                         // Double-click connects the saved profile, panel or not.
@@ -195,6 +239,7 @@ impl Workspace {
                         cx.notify();
                     }))
             }))
+            .children(self.card_menu_view(p, cx))
             .into_any_element()
     }
 }
