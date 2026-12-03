@@ -20,7 +20,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{host, process};
+use self::portix::extension::{host, process, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -44,6 +44,8 @@ struct State {
     limits: StoreLimits,
     capabilities: Vec<Capability>,
     log: Vec<String>,
+    /// Where its `storage` settings live.
+    data: PathBuf,
 }
 
 impl WasiView for State {
@@ -71,12 +73,25 @@ impl process::Host for State {
     }
 }
 
+impl storage::Host for State {
+    fn get(&mut self, key: String) -> Option<String> {
+        self.capabilities.contains(&Capability::Storage).then(|| crate::infra::extensions::storage_get(&self.data, &key)).flatten()
+    }
+
+    fn set(&mut self, key: String, value: String) -> Result<(), String> {
+        if !self.capabilities.contains(&Capability::Storage) {
+            return Err("This extension may not keep settings: it did not ask for the storage capability.".into());
+        }
+        crate::infra::extensions::storage_set(&self.data, &key, &value)
+    }
+}
+
 struct Loaded {
     store: Store<State>,
     bindings: Extension,
 }
 
-fn load(wasm: &PathBuf, capabilities: &[Capability]) -> Result<Loaded, String> {
+fn load(wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path) -> Result<Loaded, String> {
     let bytes = std::fs::read(wasm).map_err(|e| format!("Could not read {}: {e}", wasm.display()))?;
     let component = Component::new(engine(), &bytes).map_err(|e| format!("extension.wasm is not a Portix extension component: {e}"))?;
     let mut linker = Linker::<State>::new(engine());
@@ -89,6 +104,7 @@ fn load(wasm: &PathBuf, capabilities: &[Capability]) -> Result<Loaded, String> {
         limits: StoreLimitsBuilder::new().memory_size(MEMORY).instances(16).build(),
         capabilities: capabilities.to_vec(),
         log: Vec::new(),
+        data: data.to_path_buf(),
     };
     let mut store = Store::new(engine(), state);
     store.limiter(|s| &mut s.limits);
@@ -118,13 +134,14 @@ pub struct Runner {
 
 impl Runner {
     /// Starts the thread; the code is compiled on the first call.
-    pub fn start(id: &str, wasm: PathBuf, capabilities: Vec<Capability>) -> Runner {
+    /// `data` is the file its `storage` settings go in, used only if it has that capability.
+    pub fn start(id: &str, wasm: PathBuf, capabilities: Vec<Capability>, data: PathBuf) -> Runner {
         let (jobs, rx) = mpsc::channel::<Job>();
         let _ = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
             let mut loaded: Option<Loaded> = None;
             for job in rx {
                 if loaded.is_none() {
-                    match load(&wasm, &capabilities) {
+                    match load(&wasm, &capabilities, &data) {
                         Ok(l) => loaded = Some(l),
                         Err(e) => {
                             match job {
@@ -193,7 +210,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*) echo 'line one'; echo 'line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*) echo 'line one'; echo 'line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display()
         );
         let kubectl = bin.join("kubectl");
@@ -204,17 +221,41 @@ mod tests {
         unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
 
         let wasm = folder.join("extension.wasm");
-        let r = Runner::start("kubernetes", wasm.clone(), pkg.manifest.capabilities.clone());
+        let data = bin.join("data.json");
+        let r = Runner::start("kubernetes", wasm.clone(), pkg.manifest.capabilities.clone(), data.clone());
         let tree = r.render("pods").blocking_recv().unwrap().unwrap();
         portix_extension::ui::Node::parse(&tree).unwrap();
         assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains("prod"), "{tree}");
         r.event("pods", "pods", "web-1").blocking_recv().unwrap().unwrap();
         assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("line two"), "logs open after picking a pod");
+        // A kubeconfig file: kubectl reads it, Portix keeps its path, its context joins the list.
+        let rancher = bin.join("rancher.yaml");
+        std::fs::write(&rancher, "apiVersion: v1\n").unwrap();
+        r.event("pods", "add-kubeconfig", &rancher.to_string_lossy()).blocking_recv().unwrap().unwrap();
+        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
+        assert!(tree.contains("rancher-prod (rancher.yaml)") && tree.contains("Remove rancher.yaml"), "{tree}");
+        assert!(!tree.contains(&bin.to_string_lossy().to_string()), "the view shows the file name, never its full path");
+        assert!(std::fs::read_to_string(&data).unwrap().contains("rancher.yaml"), "the path is in the extension's settings");
+        r.event("pods", "add-kubeconfig", &bin.join("broken.yaml").to_string_lossy()).blocking_recv().unwrap().unwrap();
+        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("is not a kubeconfig kubectl can read"));
+
+        // A fresh start remembers the file.
+        let again = Runner::start("kubernetes", wasm.clone(), pkg.manifest.capabilities.clone(), data.clone());
+        assert!(again.render("pods").blocking_recv().unwrap().unwrap().contains("rancher-prod (rancher.yaml)"));
+
         let ran = std::fs::read_to_string(&calls).unwrap();
-        assert!(ran.lines().all(|l| l.starts_with("config ") || l.contains(" get ") || l.contains(" logs ")), "only reading commands ran:\n{ran}");
+        assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ")), "only reading commands ran:\n{ran}");
+        assert!(ran.contains("--kubeconfig") && ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
+
+        // Without the storage capability, nothing is kept.
+        let caps: Vec<Capability> = pkg.manifest.capabilities.iter().filter(|c| **c != Capability::Storage).cloned().collect();
+        let no_storage = Runner::start("kubernetes", wasm.clone(), caps, bin.join("other.json"));
+        no_storage.event("pods", "add-kubeconfig", &rancher.to_string_lossy()).blocking_recv().unwrap().unwrap();
+        assert!(no_storage.render("pods").blocking_recv().unwrap().unwrap().contains("may not keep settings"));
+        assert!(!bin.join("other.json").exists());
 
         // Without its capabilities, no kubectl call gets through.
-        let denied = Runner::start("kubernetes", wasm, vec![]);
+        let denied = Runner::start("kubernetes", wasm, vec![], data);
         assert!(denied.render("pods").blocking_recv().unwrap().unwrap().contains("may not run"));
         std::fs::remove_dir_all(&bin).unwrap();
     }

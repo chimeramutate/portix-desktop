@@ -20,17 +20,29 @@ interface process {
     run: func(command: string, args: list<string>) -> result<output, string>;
 }
 
+/// Small settings kept on this computer, for an extension that asked for the
+/// `storage` capability; without it every call fails. Values are text, and
+/// Portix keeps at most 64 KB per extension.
+interface storage {
+    get: func(key: string) -> option<string>;
+
+    /// Keeps `value` under `key`; an empty value removes the key.
+    set: func(key: string, value: string) -> result<_, string>;
+}
+
 /// An extension: views it draws, as UI trees Portix renders.
 world extension {
     import host;
     import process;
+    import storage;
 
     /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
     /// JSON in the layout of the `ui` module of the portix-extension crate.
     export render: func(view: string) -> string;
 
     /// The user acted on element `id` in `view`: a button press (empty
-    /// `value`), a choice in a select or a row in a table (its id).
+    /// `value`), a choice in a select, a row in a table (its id), or a file
+    /// picked with a `file` element (its path).
     /// Portix calls `render` again afterwards.
     export event: func(view: string, id: string, value: string);
 }

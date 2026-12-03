@@ -6,10 +6,11 @@ use std::collections::HashMap;
 
 use portix_extension::ui::{Node, Status, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, PathPromptOptions, div, prelude::*, px, rgb};
 
 use super::root;
 use crate::infra::extension_host::Runner;
+use crate::infra::extensions;
 use crate::ui::form_widgets::{button, dropdown};
 use crate::workspace::{View, Workspace};
 
@@ -70,7 +71,7 @@ impl Workspace {
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
         let capabilities = installed.manifest.capabilities.clone();
         let pages = &mut self.extensions.pages;
-        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities));
+        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext)));
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
         pages.pages.entry(key.clone()).or_default().busy = true;
@@ -159,6 +160,22 @@ impl Workspace {
                 let (k, bid) = (key.clone(), id.clone());
                 button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx)))
+                    .into_any_element()
+            }
+            // The system's file dialog; the chosen path goes to the extension as the event value.
+            Node::File { id, label } => {
+                let (k, fid) = (key.clone(), id.clone());
+                button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+                        let (k, fid) = (k.clone(), fid.clone());
+                        cx.spawn(async move |this, cx| {
+                            let Ok(Ok(Some(paths))) = picked.await else { return };
+                            let Some(path) = paths.into_iter().next() else { return };
+                            let _ = this.update(cx, |this, cx| this.extension_call(k, Some((fid, path.to_string_lossy().into_owned())), cx));
+                        })
+                        .detach();
+                    }))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => {

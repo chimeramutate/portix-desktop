@@ -110,6 +110,44 @@ pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<(), String> {
     save_state(root, &s)
 }
 
+/// Most bytes of settings one extension keeps.
+pub const STORAGE_MAX: usize = 64 << 10;
+
+/// An extension's own settings (the `storage` capability): beside the
+/// extensions, not inside one, so an update keeps them.
+pub fn data_file(root: &Path, id: &str) -> PathBuf {
+    root.parent().unwrap_or(root).join("extension-data").join(format!("{id}.json"))
+}
+
+fn read_data(file: &Path) -> BTreeMap<String, String> {
+    fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn storage_get(file: &Path, key: &str) -> Option<String> {
+    read_data(file).remove(key)
+}
+
+/// Keeps `value` under `key`; an empty value removes it.
+pub fn storage_set(file: &Path, key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
+        return Err("A settings key is 1 to 200 characters, without control characters.".into());
+    }
+    let mut data = read_data(file);
+    if value.is_empty() {
+        data.remove(key);
+    } else {
+        data.insert(key.to_owned(), value.to_owned());
+    }
+    let size: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if size > STORAGE_MAX {
+        return Err(format!("Settings are limited to {} KB per extension.", STORAGE_MAX >> 10));
+    }
+    if let Some(dir) = file.parent() {
+        ensure(dir)?;
+    }
+    store::write_atomic(file, &data)
+}
+
 pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     // A folder name is never trusted to stay inside the root.
     if !id_ok(id) {
@@ -118,6 +156,7 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     let mut s = state(root);
     s.remove(id);
     save_state(root, &s)?;
+    let _ = fs::remove_file(data_file(root, id));
     match fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
@@ -235,5 +274,30 @@ mod tests {
         assert!(ok.is_empty());
         assert_eq!(broken.len(), 2);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn settings_stay_until_uninstall_and_are_capped() {
+        let d = std::env::temp_dir().join(format!("portix-ext-data-{}", std::process::id()));
+        let root = d.join("extensions");
+        let file = data_file(&root, "kubernetes");
+        assert_eq!(file, d.join("extension-data/kubernetes.json"));
+        assert_eq!(storage_get(&file, "files"), None);
+        storage_set(&file, "files", "[\"a.yaml\"]").unwrap();
+        assert_eq!(storage_get(&file, "files").as_deref(), Some("[\"a.yaml\"]"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "this user only");
+        }
+        assert!(storage_set(&file, "big", &"x".repeat(STORAGE_MAX)).is_err());
+        assert!(storage_set(&file, "", "x").is_err());
+        assert!(storage_set(&file, "a\nb", "x").is_err());
+        storage_set(&file, "files", "").unwrap();
+        assert_eq!(storage_get(&file, "files"), None, "an empty value removes the key");
+        storage_set(&file, "files", "x").unwrap();
+        uninstall(&root, "kubernetes").unwrap();
+        assert!(!file.exists(), "uninstall removes the settings");
+        fs::remove_dir_all(&d).unwrap();
     }
 }
