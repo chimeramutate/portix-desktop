@@ -1,9 +1,11 @@
-//! The navigation rail: the SSH module (Profiles, Terminals, Files). A later
-//! module (RDP, Kubernetes, Elastic) gets its own place below a divider when
-//! it is built, never fields on an SSH profile.
+//! The navigation rail: the SSH module (Profiles, Terminals, Files), a
+//! divider, then Extensions, where tools such as Kubernetes or Kibana are
+//! added, never as fields on an SSH profile.
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
-use gpui::{Context, Focusable, prelude::*};
+use gpui::{Context, Focusable, div, img, prelude::*, px, rgb};
+
+use crate::ui::icons::{Glyph, glyph, svg_tinted};
 
 use super::{TITLE, View, Workspace};
 
@@ -58,5 +60,77 @@ impl Workspace {
                         }
                     })),
             )
+            // Tools added to Portix, apart from SSH: each view of a switched-on extension, then Extensions.
+            .child(div().mx_3().my_2().h(px(1.)).bg(rgb(p.border)))
+            .children(self.extension_rail_items(p, cx))
+            .child(glyph_rail_item(p, "rail-extensions", Glyph::Extension, "Extensions", self.view == View::Extensions).on_click(cx.listener(
+                |this, _, _, cx| {
+                    if this.view == View::Extensions {
+                        this.panel_collapsed = !this.panel_collapsed;
+                        cx.notify();
+                    } else {
+                        this.show_extensions(cx);
+                    }
+                },
+            )))
     }
+}
+
+impl Workspace {
+    fn extension_rail_items(&self, p: &'static Palette, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+        let current = self.extensions.pages.current.as_ref().filter(|_| self.view == View::ExtensionView);
+        let mut items = Vec::new();
+        for i in self.extensions.installed.iter().filter(|i| i.enabled) {
+            for v in &i.manifest.views {
+                let key = (i.manifest.id.clone(), v.id.clone());
+                let selected = current == Some(&key);
+                let id: &'static str = Box::leak(format!("rail-ext-{}-{}", key.0, key.1).into_boxed_str());
+                let label: &'static str = Box::leak(v.label.clone().into_boxed_str());
+                // The extension's own icon, or a generic one when it brought none.
+                let icon = i.icons.get(&v.id).cloned();
+                let image = move |color: u32| match &icon {
+                    Some(bytes) => svg_tinted(bytes, color),
+                    None => glyph(Glyph::Extension, color),
+                };
+                items.push(image_rail_item(p, id, &image, label, selected).on_click(cx.listener(move |this, _, _, cx| this.show_extension_view(key.clone(), cx))));
+            }
+        }
+        items
+    }
+}
+
+/// `ui::rail_item` for a Material glyph, which portix-ui's own icons lack.
+/// Same size, marker and focus ring.
+fn glyph_rail_item(p: &'static Palette, id: &'static str, icon: Glyph, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    image_rail_item(p, id, &move |color| glyph(icon, color), label, selected)
+}
+
+/// A rail item drawn from any image, in the color the item's state asks for.
+fn image_rail_item(p: &'static Palette, id: &'static str, icon: &dyn Fn(u32) -> std::sync::Arc<gpui::Image>, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    let card = p.surface_dark;
+    div()
+        .id(id)
+        .relative()
+        .size(px(ui::RAIL_WIDTH))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tab_index(0)
+        .cursor_pointer()
+        .rounded(px(8.))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .focus(|s| s.border_color(rgb(p.accent)))
+        .tooltip(ui::tooltip(label.into()))
+        .when(selected, |item| item.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(rgb(p.accent))))
+        .child(
+            div()
+                .size(px(36.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .hover(move |h| h.bg(rgb(card)))
+                .child(img(icon(if selected { p.text } else { p.muted })).size(px(22.))),
+        )
 }

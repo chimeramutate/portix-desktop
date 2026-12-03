@@ -1,0 +1,239 @@
+//! Installed extensions on disk: `~/.portix/extensions/<id>/`, each a copy of
+//! the folder the user installed (only the files its manifest names), and
+//! `state.json` beside them saying which are switched on. The folder is this
+//! user's only.
+
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use portix_extension::manifest::{MANIFEST, Manifest, id_ok};
+pub use portix_extension::package::{Package, read_folder};
+use portix_extension::package::{MAX_THEME, read_file};
+use portix_extension::theme::ThemeFile;
+
+use crate::infra::ssh::store;
+
+const STATE: &str = "state.json";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Installed {
+    pub manifest: Manifest,
+    pub enabled: bool,
+    /// Bytes on disk.
+    pub size: u64,
+    /// Each view's icon file, by view id, when it has one.
+    pub icons: BTreeMap<String, Vec<u8>>,
+}
+
+/// A folder that is not a working extension, and why: shown, not hidden.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Broken {
+    pub folder: String,
+    pub error: String,
+}
+
+pub fn root(home: &Path) -> PathBuf {
+    home.join(".portix/extensions")
+}
+
+fn ensure(dir: &Path) -> Result<(), String> {
+    let mut b = DirBuilder::new();
+    b.recursive(true);
+    // Windows: the profile folder is already this user's only.
+    #[cfg(unix)]
+    b.mode(0o700);
+    b.create(dir).map_err(|e| e.to_string())
+}
+
+fn state(root: &Path) -> BTreeMap<String, bool> {
+    fs::read(root.join(STATE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_state(root: &Path, s: &BTreeMap<String, bool>) -> Result<(), String> {
+    ensure(root)?;
+    store::write_atomic(&root.join(STATE), s)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())
+}
+
+/// The installed version of `id`, if any.
+pub fn installed_version(root: &Path, id: &str) -> Option<String> {
+    let text = fs::read_to_string(root.join(id).join(MANIFEST)).ok()?;
+    Manifest::parse(&text).ok().map(|m| m.version)
+}
+
+/// Writes the candidate as extension `id`, replacing an older version in one
+/// step. A new one starts switched on: the user just accepted what it asks.
+pub fn install(root: &Path, c: &Package) -> Result<(), String> {
+    ensure(root)?;
+    let id = &c.manifest.id;
+    let staging = root.join(format!(".{id}.new"));
+    let _ = fs::remove_dir_all(&staging);
+    ensure(&staging)?;
+    for (rel, bytes) in c.files() {
+        let path = staging.join(rel);
+        if let Some(parent) = path.parent() {
+            ensure(parent)?;
+        }
+        write_new(&path, bytes)?;
+    }
+    let (target, old) = (root.join(id), root.join(format!(".{id}.old")));
+    let _ = fs::remove_dir_all(&old);
+    if target.exists() {
+        fs::rename(&target, &old).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = fs::rename(&staging, &target) {
+        // Put the old version back rather than leave none.
+        let _ = fs::rename(&old, &target);
+        return Err(e.to_string());
+    }
+    let _ = fs::remove_dir_all(&old);
+    let mut s = state(root);
+    s.entry(id.clone()).or_insert(true);
+    save_state(root, &s)
+}
+
+pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<(), String> {
+    let mut s = state(root);
+    s.insert(id.to_owned(), on);
+    save_state(root, &s)
+}
+
+pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
+    // A folder name is never trusted to stay inside the root.
+    if !id_ok(id) {
+        return Err(format!("\"{id}\" is not an extension id."));
+    }
+    let mut s = state(root);
+    s.remove(id);
+    save_state(root, &s)?;
+    match fs::remove_dir_all(root.join(id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    fs::read_dir(dir).map_or(0, |es| {
+        es.flatten().map(|e| e.metadata().map_or(0, |m| if m.is_dir() { dir_size(&e.path()) } else { m.len() })).sum()
+    })
+}
+
+/// Every installed extension by name, and the folders that are not one.
+pub fn list(root: &Path) -> (Vec<Installed>, Vec<Broken>) {
+    let s = state(root);
+    let (mut ok, mut broken) = (Vec::new(), Vec::new());
+    let Ok(entries) = fs::read_dir(root) else { return (ok, broken) };
+    for e in entries.flatten() {
+        let folder = e.file_name().to_string_lossy().into_owned();
+        if folder.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match fs::read_to_string(e.path().join(MANIFEST)).map_err(|e| e.to_string()).and_then(|t| Manifest::parse(&t)) {
+            Ok(m) if m.id != folder => broken.push(Broken { folder, error: format!("its manifest says it is \"{}\"", m.id) }),
+            Ok(m) => {
+                let icons = m
+                    .views
+                    .iter()
+                    .filter_map(|v| Some((v.id.clone(), read_file(&e.path().join(v.icon.as_ref()?), portix_extension::package::MAX_ICON).ok()?)))
+                    .collect();
+                ok.push(Installed { enabled: s.get(&m.id).copied().unwrap_or(false), size: dir_size(&e.path()), manifest: m, icons })
+            }
+            Err(error) => broken.push(Broken { folder, error }),
+        }
+    }
+    ok.sort_by_key(|i| i.manifest.name.to_lowercase());
+    (ok, broken)
+}
+
+/// The terminal themes of the switched-on extensions, as (extension name,
+/// theme). A theme file that no longer reads is left out.
+pub fn themes(root: &Path, installed: &[Installed]) -> Vec<(String, ThemeFile)> {
+    installed
+        .iter()
+        .filter(|i| i.enabled)
+        .flat_map(|i| {
+            i.manifest.terminal_themes.iter().filter_map(move |t| {
+                let bytes = read_file(&root.join(&i.manifest.id).join(t), MAX_THEME).ok()?;
+                ThemeFile::parse(&bytes).ok().map(|th| (i.manifest.name.clone(), th))
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("portix-ext-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn theme_json(name: &str) -> String {
+        let ansi: Vec<String> = (0..16).map(|_| "\"#112233\"".to_owned()).collect();
+        format!(r##"{{"name":"{name}","foreground":"#c0caf5","background":"#1a1b26","ansi":[{}]}}"##, ansi.join(","))
+    }
+
+    /// An extension folder with one theme, as a user would make it.
+    fn source(at: &Path, version: &str) -> PathBuf {
+        let src = at.join("src");
+        fs::create_dir_all(src.join("themes")).unwrap();
+        fs::write(src.join(MANIFEST), format!("id = \"osaka\"\nname = \"Osaka\"\nversion = \"{version}\"\nschema_version = 1\nterminal_themes = [\"themes/osaka.json\"]\n")).unwrap();
+        fs::write(src.join("themes/osaka.json"), theme_json("Osaka")).unwrap();
+        fs::write(src.join("notes.txt"), "not named by the manifest").unwrap();
+        src
+    }
+
+    #[test]
+    fn install_update_switch_themes_and_remove() {
+        let d = dir("cycle");
+        let root = d.join("extensions");
+        install(&root, &read_folder(&source(&d, "0.1.0")).unwrap()).unwrap();
+        assert!(!root.join("osaka/notes.txt").exists(), "only files the manifest names are copied");
+        let (list1, _) = list(&root);
+        assert_eq!((list1.len(), list1[0].enabled), (1, true));
+        assert_eq!(themes(&root, &list1)[0].1.name, "Osaka");
+        set_enabled(&root, "osaka", false).unwrap();
+        assert!(themes(&root, &list(&root).0).is_empty(), "a switched-off extension adds nothing");
+        fs::remove_dir_all(d.join("src")).unwrap();
+        install(&root, &read_folder(&source(&d, "0.2.0")).unwrap()).unwrap();
+        assert_eq!(installed_version(&root, "osaka").as_deref(), Some("0.2.0"));
+        assert!(!list(&root).0[0].enabled, "an update keeps the switch");
+        uninstall(&root, "osaka").unwrap();
+        assert!(list(&root).0.is_empty());
+        assert!(uninstall(&root, "../etc").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn broken_folders_are_reported() {
+        let root = dir("broken");
+        fs::create_dir_all(root.join("junk")).unwrap();
+        fs::write(root.join("junk").join(MANIFEST), "not toml [").unwrap();
+        fs::create_dir_all(root.join("liar")).unwrap();
+        fs::write(root.join("liar").join(MANIFEST), "id = \"other\"\nname = \"o\"\nversion = \"1.0.0\"\nschema_version = 1\n").unwrap();
+        let (ok, broken) = list(&root);
+        assert!(ok.is_empty());
+        assert_eq!(broken.len(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
