@@ -21,6 +21,11 @@ Portix is an SSH client for the desktop: terminals and SFTP files for your serve
 - Browse, upload, download, rename and change permissions, with a queue of transfers.
 - Open a remote file in a local app. When the connection ends, the local copy is deleted and its folder locked, so an app can't save it back.
 
+**Extensions**
+- Install tools and themes from the Store, in the style of Zed's extensions. [Kubernetes](https://github.com/chimeramutate/portix-kubernetes) is the first: pods and their logs, read-only, through your own `kubectl`.
+- An extension runs as WebAssembly in a sandbox. It gets no files, network or programs unless you accept the permission it asks for when you install it. It never runs over your SSH sessions.
+- Anyone can write one with [portix-extension](https://github.com/chimeramutate/portix-extension). The Store's list is [portix-extensions](https://github.com/chimeramutate/portix-extensions).
+
 **Demo mode**
 `portix --demo` runs the whole app on sample servers. It uses no network, no saved passwords and none of your files.
 
@@ -83,6 +88,8 @@ Portix is split into a few repositories:
 | [portix-terminal](https://github.com/chimeramutate/portix-terminal) | The terminal: a fork of alacritty_terminal with a gpui view |
 | [portix-ui](https://github.com/chimeramutate/portix-ui) | Shared widgets and colors |
 | [portix-gpui](https://github.com/chimeramutate/portix-gpui) | A fork of gpui, the UI framework |
+| [portix-extension](https://github.com/chimeramutate/portix-extension) | The kit and command-line tool for writing extensions |
+| [portix-extensions](https://github.com/chimeramutate/portix-extensions) | The Store's list of extensions |
 
 Inside this repository, from the inside out:
 - `src/domain`: the rules, as plain data and functions.
@@ -102,6 +109,7 @@ Thanks also to the crates Portix is built on:
 - [russh](https://github.com/Eugeny/russh) and russh-sftp for SSH and SFTP;
 - [tokio](https://tokio.rs) for async I/O;
 - [serde](https://serde.rs), [chrono](https://github.com/chronotope/chrono) and [zeroize](https://github.com/RustCrypto/utils);
+- [Wasmtime](https://wasmtime.dev) for the extension sandbox, [ureq](https://github.com/algesten/ureq) and [toml](https://github.com/toml-rs/toml) for the Store;
 - [security-framework](https://github.com/kornelski/rust-security-framework) for the macOS Keychain, and [windows-sys](https://github.com/microsoft/windows-rs) for the Windows Credential Manager;
 - [cargo-deb](https://github.com/kornelski/cargo-deb), [cargo-generate-rpm](https://github.com/cat-in-136/cargo-generate-rpm) and [Inno Setup](https://jrsoftware.org/isinfo.php) for the packages.
 

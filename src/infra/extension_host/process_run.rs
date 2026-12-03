@@ -18,6 +18,7 @@ pub struct Output {
 
 /// PATH as a login shell would have it: an app opened from the Dock gets
 /// only the system folders, where Homebrew and user tools are not.
+#[cfg(unix)]
 fn path() -> String {
     let mut dirs: Vec<String> = std::env::var("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(String::from).collect();
     let home = std::env::var("HOME").unwrap_or_default();
@@ -28,6 +29,19 @@ fn path() -> String {
     }
     dirs.join(":")
 }
+
+/// Windows apps get the user's full PATH already.
+#[cfg(windows)]
+fn path() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+/// Only what a command-line tool needs to find its own settings.
+#[cfg(unix)]
+const KEEP_ENV: &[&str] = &["HOME", "USER", "LANG", "KUBECONFIG"];
+/// Windows tools also need the system folder and the user's profile folders.
+#[cfg(windows)]
+const KEEP_ENV: &[&str] = &["SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "KUBECONFIG"];
 
 fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
@@ -44,8 +58,7 @@ pub fn run(command: &str, args: &[String]) -> Result<Output, String> {
     }
     let mut cmd = Command::new(command);
     cmd.args(args).env_clear().env("PATH", path()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // Only what a command-line tool needs to find its own settings.
-    for key in ["HOME", "USER", "LANG", "KUBECONFIG"] {
+    for key in KEEP_ENV {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
         }
@@ -71,7 +84,7 @@ pub fn run(command: &str, args: &[String]) -> Result<Output, String> {
     Ok(Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

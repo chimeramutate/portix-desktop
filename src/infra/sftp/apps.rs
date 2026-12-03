@@ -79,6 +79,17 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn().map(drop)
 }
 
+/// An https link in the default browser. The link is one argument, never a shell's.
+pub fn open_url(url: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let program = "/usr/bin/open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    Command::new(program).arg(url).spawn().map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -121,7 +121,7 @@ struct Card<'a> {
 fn open_link(url: &str) {
     if url.starts_with("https://") {
         let url = url.to_owned();
-        std::thread::spawn(move || drop(std::process::Command::new("/usr/bin/open").arg(url).status()));
+        std::thread::spawn(move || drop(crate::infra::sftp::apps::open_url(&url)));
     }
 }
 

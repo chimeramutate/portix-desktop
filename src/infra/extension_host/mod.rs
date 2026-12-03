@@ -176,11 +176,13 @@ impl Runner {
 /// Portix's copy of the interface must be the one extensions build against.
 #[cfg(test)]
 mod tests {
+    #[cfg_attr(windows, allow(unused_imports))]
     use super::*;
 
     /// Runs a real extension build with a fake kubectl that records each call:
     /// PORTIX_TEST_EXTENSION=path/to/extension-folder cargo test runs_a_real_extension -- --ignored
     /// (the folder holds extension.toml and the built extension.wasm).
+    #[cfg(unix)]
     #[test]
     #[ignore]
     fn runs_a_real_extension() {

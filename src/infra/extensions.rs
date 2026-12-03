@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,12 @@ pub fn root(home: &Path) -> PathBuf {
 }
 
 fn ensure(dir: &Path) -> Result<(), String> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())
+    let mut b = DirBuilder::new();
+    b.recursive(true);
+    // Windows: the profile folder is already this user's only.
+    #[cfg(unix)]
+    b.mode(0o700);
+    b.create(dir).map_err(|e| e.to_string())
 }
 
 fn state(root: &Path) -> BTreeMap<String, bool> {
@@ -53,7 +59,11 @@ fn save_state(root: &Path, s: &BTreeMap<String, bool>) -> Result<(), String> {
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())
 }
 
@@ -206,8 +216,11 @@ mod tests {
         uninstall(&root, "osaka").unwrap();
         assert!(list(&root).0.is_empty());
         assert!(uninstall(&root, "../etc").is_err());
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
