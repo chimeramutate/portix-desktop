@@ -119,7 +119,6 @@ impl Render for Workspace {
                     )
                     .when(show_panel && profiles_view, |row| row.child(self.side_panel(p, cx)))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
-                    .when(show_panel && self.view == View::Extensions, |row| row.child(self.extensions_panel(p, cx)))
                     // The banner sits above either view: a Keychain error comes
                     // after a connect, when Terminals is showing.
                     .child(

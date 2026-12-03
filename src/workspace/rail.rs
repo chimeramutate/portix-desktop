@@ -5,7 +5,7 @@
 use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{Context, Focusable, div, img, prelude::*, px, rgb};
 
-use crate::ui::icons::{Glyph, glyph};
+use crate::ui::icons::{Glyph, glyph, svg_tinted};
 
 use super::{TITLE, View, Workspace};
 
@@ -86,7 +86,13 @@ impl Workspace {
                 let selected = current == Some(&key);
                 let id: &'static str = Box::leak(format!("rail-ext-{}-{}", key.0, key.1).into_boxed_str());
                 let label: &'static str = Box::leak(v.label.clone().into_boxed_str());
-                items.push(glyph_rail_item(p, id, Glyph::Extension, label, selected).on_click(cx.listener(move |this, _, _, cx| this.show_extension_view(key.clone(), cx))));
+                // The extension's own icon, or a generic one when it brought none.
+                let icon = i.icons.get(&v.id).cloned();
+                let image = move |color: u32| match &icon {
+                    Some(bytes) => svg_tinted(bytes, color),
+                    None => glyph(Glyph::Extension, color),
+                };
+                items.push(image_rail_item(p, id, &image, label, selected).on_click(cx.listener(move |this, _, _, cx| this.show_extension_view(key.clone(), cx))));
             }
         }
         items
@@ -96,6 +102,11 @@ impl Workspace {
 /// `ui::rail_item` for a Material glyph, which portix-ui's own icons lack.
 /// Same size, marker and focus ring.
 fn glyph_rail_item(p: &'static Palette, id: &'static str, icon: Glyph, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    image_rail_item(p, id, &move |color| glyph(icon, color), label, selected)
+}
+
+/// A rail item drawn from any image, in the color the item's state asks for.
+fn image_rail_item(p: &'static Palette, id: &'static str, icon: &dyn Fn(u32) -> std::sync::Arc<gpui::Image>, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
     let card = p.surface_dark;
     div()
         .id(id)
@@ -120,6 +131,6 @@ fn glyph_rail_item(p: &'static Palette, id: &'static str, icon: Glyph, label: &'
                 .justify_center()
                 .rounded(px(8.))
                 .hover(move |h| h.bg(rgb(card)))
-                .child(img(glyph(icon, if selected { p.text } else { p.muted })).size(px(22.))),
+                .child(img(icon(if selected { p.text } else { p.muted })).size(px(22.))),
         )
 }

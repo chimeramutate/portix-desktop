@@ -115,6 +115,20 @@ pub fn glyph(glyph: Glyph, color: u32) -> Arc<Image> {
         .clone()
 }
 
+/// An SVG an extension brought, drawn in `color` where it says
+/// `currentColor`, else in its own colors. One image per (file, color).
+pub fn svg_tinted(bytes: &[u8], color: u32) -> Arc<Image> {
+    use std::hash::{Hash, Hasher};
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u32), Arc<Image>>>> = OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry((h.finish(), color))
+        .or_insert_with(|| svg(String::from_utf8_lossy(bytes).replace("currentColor", &format!("#{color:06x}")).as_bytes()))
+        .clone()
+}
+
 #[derive(Default)]
 struct Maps {
     name: HashMap<&'static str, &'static str>,

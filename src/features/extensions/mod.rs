@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 use portix_terminal::portix::theme::{PRESETS, Theme};
 use portix_ui::gpui;
-use gpui::{Context, PathPromptOptions, Window};
+use gpui::{AppContext, Context, PathPromptOptions, Window};
 
 use portix_extension::manifest::Manifest;
 use portix_extension::theme::ThemeFile;
@@ -69,6 +69,24 @@ pub fn terminal_themes(found: Vec<(String, ThemeFile)>) -> Vec<Theme> {
         .collect()
 }
 
+/// All, Installed or Not Installed, as in Zed.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Filter {
+    #[default]
+    All,
+    Installed,
+    NotInstalled,
+}
+
+/// The kind of extension the page shows.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Category {
+    #[default]
+    All,
+    Themes,
+    Views,
+}
+
 #[derive(Default)]
 pub struct Extensions {
     pub installed: Vec<Installed>,
@@ -83,6 +101,12 @@ pub struct Extensions {
     pub themes: Vec<Theme>,
     /// Running extensions and their views.
     pub pages: page::Pages,
+    /// The page's search box, made when the page first opens.
+    pub search: Option<gpui::Entity<crate::ui::text_input::TextInput>>,
+    pub filter: Filter,
+    pub category: Category,
+    /// The card showing its details.
+    pub expanded: Option<String>,
     /// The Store's list, or why there is none; None until first asked.
     pub store: Option<Result<Vec<Entry>, String>>,
     pub store_loading: bool,
@@ -93,12 +117,6 @@ impl Extensions {
     pub fn store_entry(&self, id: &str) -> Option<&Entry> {
         self.store.as_ref()?.as_ref().ok()?.iter().find(|e| e.id == id)
     }
-
-    /// Store entries worth showing: not installed, or in another version.
-    pub fn store_offers(&self) -> Vec<&Entry> {
-        let Some(Ok(list)) = &self.store else { return Vec::new() };
-        list.iter().filter(|e| self.installed.iter().find(|i| i.manifest.id == e.id).is_none_or(|i| i.manifest.version != e.version)).collect()
-    }
 }
 
 fn root() -> PathBuf {
@@ -108,6 +126,12 @@ fn root() -> PathBuf {
 impl Workspace {
     pub(crate) fn show_extensions(&mut self, cx: &mut Context<Self>) {
         self.view = View::Extensions;
+        if self.extensions.search.is_none() {
+            let input = cx.new(|cx| crate::ui::text_input::TextInput::new(false, cx));
+            // Typing filters the cards at once.
+            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            self.extensions.search = Some(input);
+        }
         self.reload_extensions(cx);
         if self.extensions.store.is_none() {
             self.load_store(cx);

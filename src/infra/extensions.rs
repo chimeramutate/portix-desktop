@@ -24,6 +24,8 @@ pub struct Installed {
     pub enabled: bool,
     /// Bytes on disk.
     pub size: u64,
+    /// Each view's icon file, by view id, when it has one.
+    pub icons: BTreeMap<String, Vec<u8>>,
 }
 
 /// A folder that is not a working extension, and why: shown, not hidden.
@@ -130,7 +132,14 @@ pub fn list(root: &Path) -> (Vec<Installed>, Vec<Broken>) {
         }
         match fs::read_to_string(e.path().join(MANIFEST)).map_err(|e| e.to_string()).and_then(|t| Manifest::parse(&t)) {
             Ok(m) if m.id != folder => broken.push(Broken { folder, error: format!("its manifest says it is \"{}\"", m.id) }),
-            Ok(m) => ok.push(Installed { enabled: s.get(&m.id).copied().unwrap_or(false), size: dir_size(&e.path()), manifest: m }),
+            Ok(m) => {
+                let icons = m
+                    .views
+                    .iter()
+                    .filter_map(|v| Some((v.id.clone(), read_file(&e.path().join(v.icon.as_ref()?), portix_extension::package::MAX_ICON).ok()?)))
+                    .collect();
+                ok.push(Installed { enabled: s.get(&m.id).copied().unwrap_or(false), size: dir_size(&e.path()), manifest: m, icons })
+            }
             Err(error) => broken.push(Broken { folder, error }),
         }
     }
