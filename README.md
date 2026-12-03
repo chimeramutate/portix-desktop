@@ -1,7 +1,110 @@
-# portix-desktop
+# Portix
 
-The Portix desktop app, written in Rust on [portix-ui](https://github.com/chimeramutate/portix-ui) (which sits on [portix-gpui](https://github.com/chimeramutate/portix-gpui)). It replaces the Flutter UI one feature at a time and reads the same `~/.portix/profiles.json`.
+Portix is an SSH client for the desktop: terminals and SFTP files for your servers, in one native app written in Rust. The UI is drawn on the GPU, and the same app runs on macOS, Linux and Windows.
+
+## What it does
+
+**Servers**
+- Saves servers as profiles, shown as a grid or a list, with a form to add or edit them.
+- Connects through jump hosts.
+- Checks host keys before trusting a server.
+- Saves passwords in the system's secret store: Keychain on macOS, the Secret Service (GNOME Keyring, KWallet) on Linux, Credential Manager on Windows.
+- Exports and imports profiles. An imported file is treated as untrusted.
+
+**Terminals**
+- Split a tab into 2, 3 or 4 panes, and type into all of them at once.
+- Color themes (Dracula and others) and a see-through background.
+- Find in the output and zoom.
+- While logs keep running you can still scroll back and select text: by word, by line or as a rectangle.
+
+**Files (SFTP)**
+- Browse, upload, download, rename and change permissions, with a queue of transfers.
+- Open a remote file in a local app. When the connection ends, the local copy is deleted and its folder locked, so an app can't save it back.
+
+**Demo mode**
+`portix --demo` runs the whole app on sample servers. It uses no network, no saved passwords and none of your files.
+
+Profiles live in `~/.portix/profiles.json`, readable by you only.
+
+## Install
+
+Download the file for your system from [Releases](https://github.com/chimeramutate/portix-desktop/releases):
+
+| System | File |
+|---|---|
+| macOS 12 or later (Apple silicon and Intel) | `Portix-<version>-macos-universal.dmg` |
+| Ubuntu 22.04+, Debian 12+ | `portix_<version>_amd64.deb` / `_arm64.deb` |
+| Fedora, RHEL, openSUSE | `portix-<version>-1.x86_64.rpm` / `.aarch64.rpm` |
+| Windows 10 and 11 (x64) | `Portix-<version>-windows-x64-setup.exe` |
 
 ```sh
-cargo run
+sudo apt install ./portix_*_amd64.deb      # Debian, Ubuntu
+sudo dnf install ./portix-*.x86_64.rpm     # Fedora
 ```
+
+The builds are not signed with a paid certificate yet:
+- **macOS:** the first time, right-click Portix.app and choose Open.
+- **Windows:** SmartScreen may ask you to confirm under "More info".
+
+On Linux, saving passwords needs `secret-tool`. The packages recommend it (`libsecret-tools` on Debian and Ubuntu, `libsecret` on Fedora).
+
+## Build from source
+
+You need Rust 1.95 or later.
+
+```sh
+cargo run              # the app
+cargo run -- --demo    # with sample data
+cargo test
+```
+
+On Linux, install the libraries the UI needs first. On Debian or Ubuntu:
+
+```sh
+sudo apt install pkg-config cmake libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+  libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev
+```
+
+Packages are built the same way CI builds them:
+- **macOS:** `scripts/bundle-macos.sh`
+- **Linux:** `cargo deb`, `cargo generate-rpm`
+- **Windows:** Inno Setup with `packaging/windows/portix.iss`
+
+The full steps are in [.github/workflows/build.yml](.github/workflows/build.yml).
+
+## How it is put together
+
+Portix is split into a few repositories:
+
+| Repository | What it is |
+|---|---|
+| [portix-desktop](https://github.com/chimeramutate/portix-desktop) | This app |
+| [portix-ssh](https://github.com/chimeramutate/portix-ssh) | SSH and SFTP sessions, host keys, jump hosts |
+| [portix-terminal](https://github.com/chimeramutate/portix-terminal) | The terminal: a fork of alacritty_terminal with a gpui view |
+| [portix-ui](https://github.com/chimeramutate/portix-ui) | Shared widgets and colors |
+| [portix-gpui](https://github.com/chimeramutate/portix-gpui) | A fork of gpui, the UI framework |
+
+Inside this repository, from the inside out:
+- `src/domain`: the rules, as plain data and functions.
+- `src/infra`: disk, network, the secret store and local apps.
+- `src/ui`: shared widgets.
+- `src/features`: the Profiles, Terminals and Files screens.
+- `src/workspace` and `src/app`: the window and startup.
+
+## Thanks
+
+Portix stands on other people's open source work. Two parts are forks, kept with their original licenses and credited here:
+
+- **[gpui](https://github.com/zed-industries/zed/tree/main/crates/gpui)** by Zed Industries, the GPU-accelerated UI framework of the [Zed](https://zed.dev) editor. [portix-gpui](https://github.com/chimeramutate/portix-gpui) is forked from gpui 0.2.2 (Apache-2.0).
+- **[alacritty_terminal](https://github.com/alacritty/alacritty)** by the Alacritty project, the terminal emulator core of Alacritty. [portix-terminal](https://github.com/chimeramutate/portix-terminal) is forked from alacritty_terminal 0.26.0 (Apache-2.0). Its FORK.md lists what changed.
+
+Thanks also to the crates Portix is built on:
+- [russh](https://github.com/Eugeny/russh) and russh-sftp for SSH and SFTP;
+- [tokio](https://tokio.rs) for async I/O;
+- [serde](https://serde.rs), [chrono](https://github.com/chronotope/chrono) and [zeroize](https://github.com/RustCrypto/utils);
+- [security-framework](https://github.com/kornelski/rust-security-framework) for the macOS Keychain, and [windows-sys](https://github.com/microsoft/windows-rs) for the Windows Credential Manager;
+- [cargo-deb](https://github.com/kornelski/cargo-deb), [cargo-generate-rpm](https://github.com/cat-in-136/cargo-generate-rpm) and [Inno Setup](https://jrsoftware.org/isinfo.php) for the packages.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE). The forked parts keep their upstream copyright notices.

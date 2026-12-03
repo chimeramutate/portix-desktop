@@ -16,7 +16,10 @@ impl Editor {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub const DEFAULT_APP: Editor = Editor { name: "Default macOS app", app: None };
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_APP: Editor = Editor { name: "Default app", app: None };
 
 /// The Flutter app's macOS code editors, in its order.
 pub const CODE_EDITORS: [Editor; 6] = [

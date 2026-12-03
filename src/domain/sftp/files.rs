@@ -33,30 +33,21 @@ pub fn size_label(e: &Entry) -> String {
     if e.is_dir || e.size == 0 { "-".into() } else { bytes_label(e.size) }
 }
 
-fn local_tm(t: i64) -> libc::tm {
-    let t = t as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    tm
-}
-
 pub fn date_label(unix: i64, now: i64) -> String {
     if unix <= 0 {
         return "-".into();
     }
-    let (d, n) = (local_tm(unix), local_tm(now));
-    if (d.tm_year, d.tm_yday) == (n.tm_year, n.tm_yday) {
-        return format!("Today {:02}:{:02}", d.tm_hour, d.tm_min);
+    use chrono::{Local, TimeZone};
+    let (Some(d), Some(n)) = (Local.timestamp_opt(unix, 0).single(), Local.timestamp_opt(now, 0).single()) else {
+        return "-".into();
+    };
+    if d.date_naive() == n.date_naive() {
+        return d.format("Today %H:%M").to_string();
     }
-    // mktime normalises day 0 / Jan 0 into the previous day, even across a year boundary.
-    let mut y = n;
-    y.tm_mday -= 1;
-    y.tm_isdst = -1;
-    unsafe { libc::mktime(&mut y) };
-    if (d.tm_year, d.tm_yday) == (y.tm_year, y.tm_yday) {
+    if n.date_naive().pred_opt() == Some(d.date_naive()) {
         return "Yesterday".into();
     }
-    format!("{:04}-{:02}-{:02}", d.tm_year + 1900, d.tm_mon + 1, d.tm_mday)
+    d.format("%Y-%m-%d").to_string()
 }
 
 pub fn perm_text(mode: u32) -> String {
@@ -120,10 +111,9 @@ mod tests {
     }
 
     fn local_noon() -> i64 {
-        let t = unsafe { libc::time(std::ptr::null_mut()) };
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&t, &mut tm) };
-        t - (tm.tm_hour as i64 * 3600 + tm.tm_min as i64 * 60 + tm.tm_sec as i64) + 12 * 3600
+        use chrono::{Local, TimeZone};
+        let noon = Local::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+        Local.from_local_datetime(&noon).earliest().unwrap().timestamp()
     }
 
     #[test]

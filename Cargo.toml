@@ -2,6 +2,9 @@
 name = "portix-desktop"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+description = "SSH terminals and SFTP files, in one fast native app."
+repository = "https://github.com/chimeramutate/portix-desktop"
 publish = false
 
 [[bin]]
@@ -11,13 +14,54 @@ path = "src/main.rs"
 [dependencies]
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
 portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "1a1b71894951f96d44730c646da257cc8070f13f" }
-portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "c689557e24b1f08caa0de4a85bdd6f93c57947d2" }
+portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "68f2c4eeb29db50525b85cc46c15b8997ddd27c5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-security-framework = "3"
-libc = "0.2"
+# ponytail: below 0.2.191, which dropped ENOATTR on Linux that gpui's xattr 0.2.3 needs; lift once gpui moves to xattr 1.
+libc = ">=0.2, <0.2.191"
 anyhow = "1"
+# Local dates in the file list; already in the lock through russh-sftp.
+chrono = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Saved passwords live in the Keychain.
+security-framework = "3"
 # The Dock icon when run outside an app bundle; already in the lock through gpui.
 cocoa = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+# Saved passwords in the Credential Manager, and whether a process still runs.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Threading"] }
+
+# `cargo deb --no-build` after `cargo build --release`: Debian and Ubuntu.
+[package.metadata.deb]
+name = "portix"
+maintainer = "The Portix Authors"
+copyright = "2026, The Portix Authors"
+section = "net"
+depends = "$auto"
+# secret-tool saves passwords; xdg-open opens downloaded files.
+recommends = "libsecret-tools, xdg-utils"
+extended-description = "Portix: SSH terminals with split panes and SFTP files, in a native GPU-drawn app."
+assets = [
+    ["target/release/portix", "usr/bin/", "755"],
+    ["packaging/linux/portix.desktop", "usr/share/applications/", "644"],
+    ["assets/app-icon/portix-512.png", "usr/share/icons/hicolor/512x512/apps/portix.png", "644"],
+    ["LICENSE", "usr/share/doc/portix/", "644"],
+]
+
+# `cargo generate-rpm` after `cargo build --release`: Fedora, RHEL, openSUSE.
+[package.metadata.generate-rpm]
+name = "portix"
+assets = [
+    { source = "target/release/portix", dest = "/usr/bin/portix", mode = "755" },
+    { source = "packaging/linux/portix.desktop", dest = "/usr/share/applications/portix.desktop", mode = "644" },
+    { source = "assets/app-icon/portix-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/portix.png", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/portix/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.recommends]
+libsecret = "*"
+xdg-utils = "*"

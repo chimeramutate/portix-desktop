@@ -186,7 +186,7 @@ async fn download_file(job: &Job, remote: String, local: PathBuf, progress: &mut
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::domain::sftp::transfers::Queue;

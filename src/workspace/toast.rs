@@ -93,7 +93,7 @@ impl Workspace {
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t.title.clone()))
                         .child(detail)
                         .when_some(file, |d, f| {
-                            d.child(div().pt_1().child(small_button(p, "toast-reveal", "Show in Finder").on_click(move |_, _, _| {
+                            d.child(div().pt_1().child(small_button(p, "toast-reveal", if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in folder" }).on_click(move |_, _, _| {
                                 let f = f.clone();
                                 runtime().spawn_blocking(move || apps::reveal(&f));
                             })))

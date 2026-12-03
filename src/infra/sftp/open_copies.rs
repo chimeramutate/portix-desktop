@@ -3,13 +3,21 @@
 //! file is deleted and its folder made read-only, so the app that had it can
 //! neither reopen it nor save it back. Folders are removed on quit, and
 //! leftovers of a crashed Portix at the next start.
+//!
+//! On Windows the temp folder is already this user's alone, and a locked
+//! copy's folder is removed outright: a read-only folder there still takes
+//! new files.
 
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder};
 use std::io;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
 fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
@@ -17,20 +25,34 @@ fn uid() -> u32 {
 
 /// This user's copies folder, inside the per-user temp folder.
 pub fn root() -> PathBuf {
-    std::env::temp_dir().join(format!("portix-open-{}", uid()))
+    #[cfg(unix)]
+    return std::env::temp_dir().join(format!("portix-open-{}", uid()));
+    #[cfg(windows)]
+    return std::env::temp_dir().join("portix-open");
+}
+
+fn mkdir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return DirBuilder::new().mode(0o700).create(path);
+    #[cfg(windows)]
+    return DirBuilder::new().create(path);
 }
 
 /// Creates `base` if missing, then insists it is a real folder (not a link)
 /// that this user owns and nobody else can enter. On a shared /tmp another
 /// user could have made it first; then nothing is written there.
 fn private(base: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(base) {
+    match mkdir(base) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
     let m = fs::symlink_metadata(base)?;
-    if !m.is_dir() || m.uid() != uid() || m.mode() & 0o077 != 0 {
+    #[cfg(unix)]
+    let shared = m.uid() != uid() || m.mode() & 0o077 != 0;
+    #[cfg(windows)]
+    let shared = false;
+    if !m.is_dir() || shared {
         return Err(io::Error::other(format!("{} is not a private folder", base.display())));
     }
     Ok(())
@@ -41,17 +63,26 @@ pub fn new_dir(base: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     private(base)?;
     let dir = base.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    DirBuilder::new().mode(0o700).create(&dir)?;
+    mkdir(&dir)?;
     Ok(dir)
 }
 
 /// Only this user may read or write the copy.
 pub fn seal(file: &Path) -> io::Result<()> {
-    fs::set_permissions(file, Permissions::from_mode(0o600))
+    #[cfg(unix)]
+    return fs::set_permissions(file, Permissions::from_mode(0o600));
+    #[cfg(windows)]
+    return file.metadata().map(drop);
 }
 
 /// Deletes everything in `dir` and makes it read-only, so a save from the app
 /// that had the copy fails instead of writing a new one.
+#[cfg(windows)]
+pub fn lock(dir: &Path) -> io::Result<()> {
+    remove(dir)
+}
+
+#[cfg(unix)]
 pub fn lock(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -63,10 +94,36 @@ pub fn lock(dir: &Path) -> io::Result<()> {
 
 /// Removes a copy's folder, locked or not.
 pub fn remove(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     let _ = fs::set_permissions(dir, Permissions::from_mode(0o700));
-    fs::remove_dir_all(dir)
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
+#[cfg(windows)]
+fn alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid as u32 == std::process::id() {
+        return true;
+    }
+    // SAFETY: the handle is checked, read once and closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if h.is_null() {
+            // Access denied means it runs, as another user.
+            return io::Error::last_os_error().raw_os_error() == Some(5);
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(h);
+        ok
+    }
+}
+
+#[cfg(unix)]
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     pid as u32 == std::process::id() || unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -100,7 +157,7 @@ pub fn remove_own(base: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -105,10 +106,12 @@ pub fn write_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Res
     let tmp = std::path::PathBuf::from(tmp);
     // Hosts and user names are nobody else's business: this user only, from the first byte.
     let _ = fs::remove_file(&tmp);
-    let done = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    // Windows: the profile folder is already this user's only.
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let done = opts
         .open(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
         .and_then(|_| fs::rename(&tmp, path));
@@ -129,11 +132,7 @@ pub fn append(path: &Path, new: Vec<serde_json::Map<String, Value>>) -> Result<V
 
 /// Now in UTC, `2026-12-02T10:04:05Z`, for an export's `exportedAt`.
 pub fn utc_now() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
-    // SAFETY: gmtime_r writes only into `tm`, which outlives the call.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::gmtime_r(&t, &mut tm) };
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// A missing file means no profiles yet; any other failure is reported, not
@@ -258,6 +257,7 @@ mod tests {
         assert_eq!(back[1], json!({"id":"b"}));
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_is_pretty_two_space() {
         let d = dir("pretty");
@@ -270,6 +270,7 @@ mod tests {
         assert!(utc_now().ends_with('Z') && utc_now().len() == 20);
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_write_keeps_old_file() {
         use std::os::unix::fs::PermissionsExt;
