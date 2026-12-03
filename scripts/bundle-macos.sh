@@ -3,16 +3,21 @@
 # The icon is assets/app-icon/portix-1024.png (transparent background),
 # turned into an .icns here with the macOS tools sips and iconutil.
 # Usage: scripts/bundle-macos.sh
+# PORTIX_BIN=path/to/portix bundles a binary already built (CI: a universal one).
 set -eu
 cd "$(dirname "$0")/.."
 
-cargo build --release
+bin=${PORTIX_BIN:-}
+if [ -z "$bin" ]; then
+  cargo build --release
+  bin=target/release/portix
+fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 app=target/release/Portix.app
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/portix "$app/Contents/MacOS/portix"
+cp "$bin" "$app/Contents/MacOS/portix"
 iconset=$(mktemp -d)/portix.iconset
 mkdir "$iconset"
 for size in 16 32 128 256 512; do

@@ -1,4 +1,5 @@
-//! The macOS apps on this computer that can open files, and launching them.
+//! The apps on this computer that can open files, and launching them: by
+//! name with `open` on macOS, the default app with `xdg-open` on Linux.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::process::Command;
 use crate::domain::sftp::editors::{CODE_EDITORS, DEFAULT_APP, Editor};
 
 /// The code editors installed in `apps` folders, then the default app.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn installed_in(apps: &[PathBuf]) -> Vec<Editor> {
     let mut found: Vec<Editor> = CODE_EDITORS
         .into_iter()
@@ -17,14 +19,22 @@ pub fn installed_in(apps: &[PathBuf]) -> Vec<Editor> {
 }
 
 /// Installed editors, looked up in /Applications and ~/Applications. Touches the disk.
+#[cfg(target_os = "macos")]
 pub fn installed() -> Vec<Editor> {
     let mut apps = vec![PathBuf::from("/Applications")];
     apps.extend(std::env::home_dir().map(|h| h.join("Applications")));
     installed_in(&apps)
 }
 
+/// Linux has no `.app` folders to look in: the desktop's default app opens files.
+#[cfg(not(target_os = "macos"))]
+pub fn installed() -> Vec<Editor> {
+    vec![DEFAULT_APP]
+}
+
 /// Opens `path` with `open`, which returns once the app has it. The path is
 /// one argument, never parsed by a shell. Blocks; run it off the UI thread.
+#[cfg(target_os = "macos")]
 pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
     let mut cmd = Command::new("/usr/bin/open");
     if let Some(app) = editor.app {
@@ -35,8 +45,22 @@ pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
 }
 
 /// Shows `path` selected in a Finder window. Blocks; run it off the UI thread.
+#[cfg(target_os = "macos")]
 pub fn reveal(path: &Path) -> io::Result<()> {
     Command::new("/usr/bin/open").arg("-R").arg(path).status().map(drop)
+}
+
+/// The default app for the file; the path is one argument, never a shell's.
+#[cfg(not(target_os = "macos"))]
+pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
+    let status = Command::new("xdg-open").arg(path).status()?;
+    if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} could not open the file", editor.name))) }
+}
+
+/// The folder holding `path`, in the file manager.
+#[cfg(not(target_os = "macos"))]
+pub fn reveal(path: &Path) -> io::Result<()> {
+    Command::new("xdg-open").arg(path.parent().unwrap_or(path)).status().map(drop)
 }
 
 #[cfg(test)]
@@ -49,6 +73,6 @@ mod tests {
         std::fs::create_dir_all(dir.join("Zed.app")).unwrap();
         let got: Vec<&str> = installed_in(std::slice::from_ref(&dir)).iter().map(|e| e.name).collect();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, ["Zed", "Default macOS app"]);
+        assert_eq!(got, ["Zed", DEFAULT_APP.name]);
     }
 }

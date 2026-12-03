@@ -1,0 +1,98 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # The portix-* crates are private: git (with the token below) fetches them.
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+
+jobs:
+  macos:
+    name: macOS (Apple silicon + Intel)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Access the private crates
+        run: git config --global url."https://x-access-token:${{ secrets.PORTIX_DEPS_TOKEN }}@github.com/chimeramutate/".insteadOf "https://github.com/chimeramutate/"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output target/release/portix-universal \
+            target/aarch64-apple-darwin/release/portix target/x86_64-apple-darwin/release/portix
+          lipo -info target/release/portix-universal
+      - name: Bundle Portix.app
+        run: |
+          PORTIX_BIN=target/release/portix-universal scripts/bundle-macos.sh
+          ditto -c -k --keepParent target/release/Portix.app Portix-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Portix-macos-universal
+          path: Portix-macos-universal.zip
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for gpui (X11, Wayland, Vulkan, fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      - name: Access the private crates
+        run: git config --global url."https://x-access-token:${{ secrets.PORTIX_DEPS_TOKEN }}@github.com/chimeramutate/".insteadOf "https://github.com/chimeramutate/"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          dir=portix-linux-${{ matrix.arch }}
+          mkdir -p "$dir"
+          cp target/release/portix "$dir/"
+          cp assets/app-icon/portix-1024.png "$dir/portix.png"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portix-linux-${{ matrix.arch }}
+          path: portix-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Attach the builds to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --generate-notes Portix-macos-universal.zip portix-linux-*.tar.gz

@@ -28,7 +28,10 @@ pub enum DialogEvent {
     ToggleSave,
 }
 
+#[cfg(target_os = "macos")]
 pub const SAVE_LABEL: &str = "Save to Keychain";
+#[cfg(not(target_os = "macos"))]
+pub const SAVE_LABEL: &str = "Save to keyring";
 
 pub fn actions(d: &Dialog) -> &'static [&'static str] {
     match d {

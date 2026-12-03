@@ -1,6 +1,7 @@
 //! Starting the app: demo mode, keys, menus, the Dock icon and the window.
 
 pub mod actions;
+#[cfg(target_os = "macos")]
 mod dock;
 mod menus;
 
@@ -19,6 +20,7 @@ pub fn run() {
     std::thread::spawn(|| crate::infra::sftp::open_copies::sweep(&crate::infra::sftp::open_copies::root()));
 
     ui::application().run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
         dock::set_icon();
         actions::bind_keys(cx);
         menus::install(cx);

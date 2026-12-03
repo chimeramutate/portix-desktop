@@ -1,9 +1,7 @@
-use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+//! Saved passwords: the Keychain on macOS, the Secret Service (GNOME Keyring,
+//! KWallet) through `secret-tool` on Linux.
 
 pub const SERVICE: &str = "Portix SSH Profile Password";
-
-/// errSecItemNotFound
-const NOT_FOUND: i32 = -25300;
 
 pub fn valid_account(id: &str) -> bool {
     !id.is_empty() && !id.chars().any(char::is_control)
@@ -19,11 +17,7 @@ pub fn read_password(id: &str) -> Result<Option<String>, String> {
     if crate::infra::ssh::backend::on() {
         return Ok(crate::infra::ssh::backend::secret(id));
     }
-    match get_generic_password(SERVICE, id) {
-        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "saved password is not UTF-8".into()),
-        Err(e) if e.code() == NOT_FOUND => Ok(None),
-        Err(e) => Err(format!("keychain read failed ({})", e.code())),
-    }
+    platform::read(id)
 }
 
 pub fn save_password(id: &str, secret: &str) -> Result<(), String> {
@@ -31,8 +25,7 @@ pub fn save_password(id: &str, secret: &str) -> Result<(), String> {
     if crate::infra::ssh::backend::on() {
         return Ok(crate::infra::ssh::backend::save_secret(id, secret));
     }
-    set_generic_password(SERVICE, id, secret.as_bytes())
-        .map_err(|e| format!("keychain write failed ({})", e.code()))
+    platform::save(id, secret)
 }
 
 /// A missing item is `Ok`: there is nothing left to remove.
@@ -41,9 +34,82 @@ pub fn delete_password(id: &str) -> Result<(), String> {
     if crate::infra::ssh::backend::on() {
         return Ok(crate::infra::ssh::backend::forget_secret(id));
     }
-    match delete_generic_password(SERVICE, id) {
-        Err(e) if e.code() != NOT_FOUND => Err(format!("keychain delete failed ({})", e.code())),
-        _ => Ok(()),
+    platform::delete(id)
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::SERVICE;
+    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+    /// errSecItemNotFound
+    const NOT_FOUND: i32 = -25300;
+
+    pub fn read(id: &str) -> Result<Option<String>, String> {
+        match get_generic_password(SERVICE, id) {
+            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "saved password is not UTF-8".into()),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err(format!("keychain read failed ({})", e.code())),
+        }
+    }
+
+    pub fn save(id: &str, secret: &str) -> Result<(), String> {
+        set_generic_password(SERVICE, id, secret.as_bytes()).map_err(|e| format!("keychain write failed ({})", e.code()))
+    }
+
+    pub fn delete(id: &str) -> Result<(), String> {
+        match delete_generic_password(SERVICE, id) {
+            Err(e) if e.code() != NOT_FOUND => Err(format!("keychain delete failed ({})", e.code())),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `secret-tool` from libsecret: the secret goes through stdin and stdout,
+/// never argv or the environment.
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::SERVICE;
+    use std::io::Write;
+    use std::process::{Command, Output, Stdio};
+
+    fn secret_tool(args: &[&str], id: &str, input: Option<&str>) -> Result<Output, String> {
+        let mut child = Command::new("secret-tool")
+            .args(args)
+            .args(["service", SERVICE, "account", id])
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => "secret-tool is missing: install libsecret-tools to save passwords".to_string(),
+                _ => format!("secret-tool did not start ({})", e.kind()),
+            })?;
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("keychain write failed ({})", e.kind()))?;
+        }
+        child.wait_with_output().map_err(|e| format!("secret-tool failed ({})", e.kind()))
+    }
+
+    pub fn read(id: &str) -> Result<Option<String>, String> {
+        let out = secret_tool(&["lookup"], id, None)?;
+        // lookup exits 1 with no output when there is no such item.
+        if out.stdout.is_empty() {
+            return if out.status.success() || out.status.code() == Some(1) { Ok(None) } else { Err("keychain read failed".into()) };
+        }
+        String::from_utf8(out.stdout).map(Some).map_err(|_| "saved password is not UTF-8".into())
+    }
+
+    pub fn save(id: &str, secret: &str) -> Result<(), String> {
+        let label = format!("Portix: {id}");
+        let out = secret_tool(&["store", "--label", &label], id, Some(secret))?;
+        if out.status.success() { Ok(()) } else { Err("keychain write failed".into()) }
+    }
+
+    pub fn delete(id: &str) -> Result<(), String> {
+        // clear succeeds, or exits 1 when nothing matched: both leave nothing behind.
+        let out = secret_tool(&["clear"], id, None)?;
+        if out.status.success() || out.status.code() == Some(1) { Ok(()) } else { Err("keychain delete failed".into()) }
     }
 }
 
@@ -66,9 +132,11 @@ mod tests {
     }
 
     /// Touches the real Keychain; run by hand with `--ignored`.
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn roundtrip() {
+        use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
         let id = format!("portix-test-{}", std::process::id());
         assert_eq!(get_generic_password("Portix SSH Test", &id).ok(), None);
         set_generic_password("Portix SSH Test", &id, b"s3cret").unwrap();
