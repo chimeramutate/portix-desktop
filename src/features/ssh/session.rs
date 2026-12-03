@@ -17,7 +17,7 @@ use gpui::{AppContext, Context, Focusable, Window};
 use crate::domain::ssh::connect::{self, Outcome, Secrets};
 use crate::infra::runtime::runtime;
 use crate::ui::dialogs::{self, Dialog, DialogEvent};
-use crate::domain::ssh::profiles::{AuthMethod, Profile, endpoint_label};
+use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use crate::ui::text_input::TextInput;
 use crate::infra::ssh::keychain;
 use crate::features::ssh::connecting::{Connecting, Stage};
@@ -113,14 +113,10 @@ impl Workspace {
             return self.banner(&target.name, e);
         }
         let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
-        let endpoint = endpoint_label(&target.username, &target.host, target.port);
         self.connects.begin(Connecting {
             keys: keys.clone(),
             name: target.name.clone(),
-            endpoint: match via {
-                Some(v) => format!("{endpoint}  via {v}"),
-                None => endpoint,
-            },
+            via: via.map(|v| format!("via {v}")),
             files: matches!(kind, ConnectKind::Sftp { .. }),
             password: target.auth_method == AuthMethod::Password,
             os_icon: target.os_icon_asset.clone(),

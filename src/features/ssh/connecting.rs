@@ -39,8 +39,8 @@ pub enum Stage {
 pub struct Connecting {
     pub keys: Keys,
     pub name: String,
-    /// `user@host:port`, and the jump host if any.
-    pub endpoint: String,
+    /// "via <jump profile>" if any; the user name and host are not shown.
+    pub via: Option<String>,
     pub files: bool,
     /// The target signs in with a password: the stepper gets a "Loading" step.
     pub password: bool,
@@ -259,7 +259,7 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if slow { p.amber } else { p.text })).child(title))
-                    .child(div().font_family("Menlo").text_xs().text_color(rgb(p.muted)).child(c.endpoint.clone()))
+                    .children(c.via.clone().map(|v| div().text_xs().text_color(rgb(p.muted)).child(v)))
                     .child(
                         div()
                             .text_xs()
@@ -313,7 +313,7 @@ mod tests {
         Connecting {
             keys: vec![(host.into(), 22)],
             name: host.into(),
-            endpoint: host.into(),
+            via: None,
             files: false,
             password: false,
             os_icon: String::new(),

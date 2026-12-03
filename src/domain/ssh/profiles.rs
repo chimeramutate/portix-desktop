@@ -73,21 +73,6 @@ impl Profile {
     }
 }
 
-/// `user@host:port` for a card: the port only when it is not 22, the user
-/// only when set, and "No host yet" for a profile without one.
-pub fn endpoint_label(username: &str, host: &str, port: Option<u32>) -> String {
-    let host = host.trim();
-    if host.is_empty() {
-        return "No host yet".into();
-    }
-    let user = username.trim();
-    let mut label = if user.is_empty() { host.to_owned() } else { format!("{user}@{host}") };
-    if let Some(port) = port.filter(|p| *p != 22) {
-        label.push_str(&format!(":{port}"));
-    }
-    label
-}
-
 /// Flutter writes `"tags": null` for some profiles.
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(Option::deserialize(d)?.unwrap_or_default())
@@ -102,14 +87,6 @@ fn default_group() -> String {
 mod tests {
     use super::*;
 
-
-    #[test]
-    fn endpoint_label_drops_defaults() {
-        assert_eq!(endpoint_label("deploy", "web-1", Some(22)), "deploy@web-1");
-        assert_eq!(endpoint_label("deploy", "web-1", Some(2222)), "deploy@web-1:2222");
-        assert_eq!(endpoint_label(" ", " web-1 ", None), "web-1");
-        assert_eq!(endpoint_label("root", "", Some(22)), "No host yet");
-    }
 
     fn parse(json: &str) -> Profile {
         serde_json::from_str(json).unwrap()
