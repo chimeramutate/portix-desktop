@@ -1,0 +1,3 @@
+# The extension interface must match portix-extension byte for byte, also
+# when Git on Windows would turn line endings into CRLF.
+*.wit text eol=lf
