@@ -7,7 +7,7 @@ use portix_ui::{self as ui, Palette, gpui};
 use gpui::{ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, Stateful, Div, div, img, prelude::*, px, rgb};
 
 use super::card_menu::{MenuFor, more_button};
-use crate::domain::ssh::profiles::{AuthMethod, Profile, endpoint_label};
+use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use crate::features::ssh::session;
 use crate::ui::form_widgets::{profile_color, small_button};
 use crate::infra::settings;
@@ -66,10 +66,12 @@ pub struct Item {
     pub group: String,
     pub color: String,
     pub os_icon: String,
-    /// `user@host:port`, and "via <jump host>" when there is one.
-    pub endpoint: String,
+    /// "via <jump profile>" when there is one. User names and hosts are never
+    /// shown outside the edit form: anyone looking at the screen could read them.
+    pub via: Option<String>,
     pub tags: Vec<String>,
-    /// "Key auth" or "Password", and the key file, "ssh-agent" or "Saved in Keychain".
+    /// "Key auth" or "Password", and "Key file", "ssh-agent", "Password saved"
+    /// or "Asked on connect"; never the key's path, which holds the home folder name.
     pub auth: (&'static str, String),
     pub selected: bool,
 }
@@ -123,19 +125,14 @@ impl Workspace {
 
     pub(crate) fn item(&self, ix: usize, profile: &Profile, cx: &Context<Self>) -> Item {
         let live = self.panel.as_ref().filter(|pl| pl.editing.as_ref() == Some(&profile.id)).map(|pl| pl.current(cx));
-        let (name, group, color, endpoint) = match &live {
-            Some(d) => (
-                d.name.clone(),
-                if d.group.is_empty() { "Production".into() } else { d.group.clone() },
-                d.color.clone(),
-                endpoint_label(&d.username, &d.host, d.port.trim().parse().ok()),
-            ),
-            None => (profile.name.clone(), profile.group.clone(), profile.color.clone(), endpoint_label(&profile.username, &profile.host, profile.port)),
+        let (name, group, color) = match &live {
+            Some(d) => (d.name.clone(), if d.group.is_empty() { "Production".into() } else { d.group.clone() }, d.color.clone()),
+            None => (profile.name.clone(), profile.group.clone(), profile.color.clone()),
         };
         let via = profile.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
         let auth = match profile.auth_method {
-            AuthMethod::Password => ("Password", if profile.has_saved_password() { "Saved in Keychain".into() } else { "Asked on connect".into() }),
-            AuthMethod::SshKey => ("Key auth", profile.key_path().map_or_else(|| "ssh-agent".into(), String::from)),
+            AuthMethod::Password => ("Password", if profile.has_saved_password() { "Password saved".into() } else { "Asked on connect".into() }),
+            AuthMethod::SshKey => ("Key auth", if profile.key_path().is_some() { "Key file".into() } else { "ssh-agent".into() }),
         };
         Item {
             ix,
@@ -144,10 +141,7 @@ impl Workspace {
             group,
             color,
             os_icon: profile.os_icon_asset.clone(),
-            endpoint: match via {
-                Some(v) => format!("{endpoint}  via {v}"),
-                None => endpoint,
-            },
+            via: via.map(|v| format!("via {v}")),
             tags: profile.tags.iter().take(2).cloned().collect(),
             auth,
             selected: ix == self.selected,
@@ -226,7 +220,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(10.))
                     .child(profile_icon(p, &it.os_icon, profile_color(p, &it.color), 32.))
-                    .child(name_and_endpoint(it, p))
+                    .child(name_and_via(it, p))
                     .children(more),
             )
             .child(
@@ -260,7 +254,7 @@ impl Workspace {
             .px_3()
             .when(it.selected && focused, |c| c.border_2().px(px(11.)))
             .child(profile_icon(p, &it.os_icon, profile_color(p, &it.color), 30.))
-            .child(div().flex_1().min_w(px(120.)).flex().child(name_and_endpoint(it, p)))
+            .child(div().flex_1().min_w(px(120.)).flex().child(name_and_via(it, p)))
             .when(show_group, |r| r.child(column(it.group.clone(), tags, false).w(px(170.)).flex_none()))
             .when(show_auth, |r| {
                 r.child(column(it.auth.0.to_owned(), it.auth.1.clone(), it.auth.0 == "Key auth" && it.auth.1 != "ssh-agent").w(px(190.)).flex_none())
@@ -270,14 +264,14 @@ impl Workspace {
     }
 }
 
-fn name_and_endpoint(it: &Item, p: &Palette) -> Div {
+fn name_and_via(it: &Item, p: &Palette) -> Div {
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .child(div().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(it.name.clone()))
-        .child(div().truncate().font_family("Menlo").text_xs().text_color(rgb(p.muted)).child(it.endpoint.clone()))
+        .children(it.via.clone().map(|v| div().truncate().text_xs().text_color(rgb(p.muted)).child(v)))
 }
 
 fn pills(it: &Item, p: &Palette) -> Vec<Div> {
