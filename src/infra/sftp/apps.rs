@@ -1,5 +1,6 @@
 //! The apps on this computer that can open files, and launching them: by
-//! name with `open` on macOS, the default app with `xdg-open` on Linux.
+//! name with `open` on macOS, the default app with `xdg-open` on Linux and
+//! Explorer on Windows.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,16 +52,31 @@ pub fn reveal(path: &Path) -> io::Result<()> {
 }
 
 /// The default app for the file; the path is one argument, never a shell's.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
     let status = Command::new("xdg-open").arg(path).status()?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} could not open the file", editor.name))) }
 }
 
 /// The folder holding `path`, in the file manager.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn reveal(path: &Path) -> io::Result<()> {
     Command::new("xdg-open").arg(path.parent().unwrap_or(path)).status().map(drop)
+}
+
+/// Explorer opens the file with its default app. No `cmd /c start`: cmd
+/// would read `&` and `^` in a file name as commands. Explorer's exit code
+/// says nothing, so starting it is success.
+#[cfg(windows)]
+pub fn open(_: Editor, path: &Path) -> io::Result<()> {
+    Command::new("explorer.exe").arg(path).spawn().map(drop)
+}
+
+/// An Explorer window with the file selected. Windows paths cannot hold `"`.
+#[cfg(windows)]
+pub fn reveal(path: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn().map(drop)
 }
 
 #[cfg(test)]

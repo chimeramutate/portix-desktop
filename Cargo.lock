@@ -4484,6 +4484,7 @@ name = "portix-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "cocoa 0.26.0",
  "libc",
  "portix-ssh",
@@ -4493,6 +4494,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

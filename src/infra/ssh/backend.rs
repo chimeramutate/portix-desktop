@@ -290,6 +290,29 @@ async fn shell(
     }
 }
 
+/// A demo file's permission bits; Windows has only read-only or not.
+fn mode_of(md: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o7777;
+    #[cfg(not(unix))]
+    match (md.is_dir(), md.permissions().readonly()) {
+        (true, _) => 0o755,
+        (false, true) => 0o444,
+        (false, false) => 0o644,
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    #[cfg(not(unix))]
+    {
+        let mut p = fs::metadata(path)?.permissions();
+        p.set_readonly(mode & 0o200 == 0);
+        fs::set_permissions(path, p)
+    }
+}
+
 pub mod ssh {
     use super::*;
     use portix_ssh::api::ssh as real;
@@ -382,7 +405,6 @@ pub mod sftp {
     use crate::infra::sftp::local_fs;
     use portix_ssh::api::sftp as real;
     use portix_ssh::domain::sftp::{RemoteFileEntry, TransferProgress};
-    use std::os::unix::fs::PermissionsExt;
 
     fn live(id: &str) -> anyhow::Result<()> {
         if SFTP.lock().unwrap().iter().any(|i| i == id) {
@@ -441,7 +463,7 @@ pub mod sftp {
                 is_directory: md.is_dir(),
                 size_bytes: md.len(),
                 modified_unix_seconds: md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
-                mode: md.permissions().mode() & 0o7777,
+                mode: super::mode_of(&md),
             });
         }
         Ok(out)
@@ -477,7 +499,7 @@ pub mod sftp {
             return real::sftp_chmod(id, path, mode).await;
         }
         live(&id)?;
-        Ok(fs::set_permissions(server_path(&path), fs::Permissions::from_mode(mode))?)
+        Ok(super::set_mode(&server_path(&path), mode)?)
     }
 
     pub async fn sftp_rename(id: String, from: String, to: String) -> anyhow::Result<()> {

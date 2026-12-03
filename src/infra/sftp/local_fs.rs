@@ -56,9 +56,16 @@ pub fn copy_local(from: &Path, to: &Path) -> io::Result<()> {
         return Err(already(to));
     }
     let md = std::fs::symlink_metadata(from)?;
+    #[cfg(unix)]
     if md.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
-    } else if md.is_dir() {
+        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+    }
+    // Windows: making links needs admin rights, so a link is copied as what it points at.
+    #[cfg(windows)]
+    if md.is_symlink() {
+        return std::fs::copy(from, to).map(drop);
+    }
+    if md.is_dir() {
         if to.starts_with(from) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot copy a folder into itself"));
         }
@@ -144,6 +151,7 @@ mod tests {
         assert!(l.iter().all(|x| x.mode.is_none()));
         std::fs::remove_dir_all(&d).unwrap();
     }
+    #[cfg(unix)]
     #[test]
     fn remove_local_does_not_follow_symlinks() {
         let d = tmp("link");

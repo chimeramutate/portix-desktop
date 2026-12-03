@@ -1,5 +1,5 @@
 //! Saved passwords: the Keychain on macOS, the Secret Service (GNOME Keyring,
-//! KWallet) through `secret-tool` on Linux.
+//! KWallet) through `secret-tool` on Linux, the Credential Manager on Windows.
 
 pub const SERVICE: &str = "Portix SSH Profile Password";
 
@@ -67,7 +67,7 @@ mod platform {
 
 /// `secret-tool` from libsecret: the secret goes through stdin and stdout,
 /// never argv or the environment.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
     use super::SERVICE;
     use std::io::Write;
@@ -110,6 +110,75 @@ mod platform {
         // clear succeeds, or exits 1 when nothing matched: both leave nothing behind.
         let out = secret_tool(&["clear"], id, None)?;
         if out.status.success() || out.status.code() == Some(1) { Ok(()) } else { Err("keychain delete failed".into()) }
+    }
+}
+
+/// Generic credentials named `<SERVICE>:<profile id>`, for this user only.
+#[cfg(windows)]
+mod platform {
+    use super::SERVICE;
+    use std::io;
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+    };
+
+    /// ERROR_NOT_FOUND
+    const NOT_FOUND: i32 = 1168;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn target(id: &str) -> Vec<u16> {
+        wide(&format!("{SERVICE}:{id}"))
+    }
+
+    fn code() -> i32 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    }
+
+    pub fn read(id: &str) -> Result<Option<String>, String> {
+        let t = target(id);
+        let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: on success `cred` points at one credential, read and then freed.
+        unsafe {
+            if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) == 0 {
+                let c = code();
+                return if c == NOT_FOUND { Ok(None) } else { Err(format!("keychain read failed ({c})")) };
+            }
+            let blob = std::slice::from_raw_parts((*cred).CredentialBlob, (*cred).CredentialBlobSize as usize).to_vec();
+            CredFree(cred.cast());
+            String::from_utf8(blob).map(Some).map_err(|_| "saved password is not UTF-8".into())
+        }
+    }
+
+    pub fn save(id: &str, secret: &str) -> Result<(), String> {
+        let mut t = target(id);
+        let mut user = wide(id);
+        let mut blob = secret.as_bytes().to_vec();
+        // SAFETY: every pointer in `cred` outlives the call, which copies them.
+        unsafe {
+            let mut cred: CREDENTIALW = std::mem::zeroed();
+            cred.Type = CRED_TYPE_GENERIC;
+            cred.TargetName = t.as_mut_ptr();
+            cred.UserName = user.as_mut_ptr();
+            cred.CredentialBlobSize = blob.len() as u32;
+            cred.CredentialBlob = blob.as_mut_ptr();
+            cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            let ok = CredWriteW(&cred, 0) != 0;
+            blob.fill(0);
+            if ok { Ok(()) } else { Err(format!("keychain write failed ({})", code())) }
+        }
+    }
+
+    pub fn delete(id: &str) -> Result<(), String> {
+        let t = target(id);
+        // SAFETY: a NUL-terminated name that outlives the call.
+        if unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) } != 0 || code() == NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("keychain delete failed ({})", code()))
+        }
     }
 }
 

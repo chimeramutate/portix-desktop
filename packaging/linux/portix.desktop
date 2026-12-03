@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Portix
+GenericName=SSH Client
+Comment=SSH terminals and SFTP files
+Exec=portix
+Icon=portix
+Terminal=false
+Categories=Network;RemoteAccess;System;TerminalEmulator;
+Keywords=ssh;sftp;terminal;remote;
+StartupWMClass=portix
