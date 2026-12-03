@@ -6,12 +6,13 @@ use std::collections::HashMap;
 
 use portix_extension::ui::{Node, Status, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, PathPromptOptions, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FontWeight, PathPromptOptions, div, prelude::*, px, rgb};
 
 use super::root;
 use crate::infra::extension_host::Runner;
 use crate::infra::extensions;
-use crate::ui::form_widgets::{button, dropdown};
+use crate::ui::form_widgets::{button, field, floating_dropdown};
+use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
 /// (extension id, view id).
@@ -32,6 +33,17 @@ pub struct Pages {
     pub current: Option<Key>,
     /// The select whose list is open: (view, element id).
     open_select: Option<(Key, String)>,
+    /// A form's text fields: (view, form id, field name).
+    inputs: HashMap<(Key, String, String), Entity<TextInput>>,
+}
+
+/// Every form field in a tree, with whether it is secret.
+fn form_fields(node: &Node, out: &mut Vec<(String, String, bool)>) {
+    match node {
+        Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| form_fields(c, out)),
+        Node::Form { id, fields, .. } => out.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
+        _ => {}
+    }
 }
 
 impl Pages {
@@ -39,6 +51,7 @@ impl Pages {
     pub fn stop(&mut self, id: &str) {
         self.runners.remove(id);
         self.pages.retain(|(ext, _), _| ext != id);
+        self.inputs.retain(|((ext, _), ..), _| ext != id);
         if self.current.as_ref().is_some_and(|(ext, _)| ext == id) {
             self.current = None;
         }
@@ -83,6 +96,18 @@ impl Workspace {
             };
             let tree = drawn_after.await.unwrap_or_else(|_| Err("The extension stopped.".into())).and_then(|json| Node::parse(&json));
             let _ = this.update(cx, |this, cx| {
+                // A text field is made once and kept, so what the user typed stays across redraws.
+                let mut wanted = Vec::new();
+                if let Ok(t) = &tree {
+                    form_fields(t, &mut wanted);
+                }
+                for (form, name, secret) in wanted {
+                    let k = (key.clone(), form, name);
+                    if !this.extensions.pages.inputs.contains_key(&k) {
+                        let input = cx.new(|cx| TextInput::new(secret, cx));
+                        this.extensions.pages.inputs.insert(k, input);
+                    }
+                }
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
                 page.tree = Some(match failed {
@@ -178,10 +203,39 @@ impl Workspace {
                     }))
                     .into_any_element()
             }
+            // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
+            Node::Form { id, fields, submit } => {
+                let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
+                    .iter()
+                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
+                    .collect();
+                let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
+                let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let mut values = serde_json::Map::new();
+                    for (name, secret, input) in &send {
+                        values.insert(name.clone(), input.read(cx).text().into());
+                        if *secret {
+                            input.update(cx, |i, _| i.clear());
+                        }
+                    }
+                    this.extension_call(k.clone(), Some((fid.clone(), serde_json::Value::Object(values).to_string())), cx);
+                }));
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_2()
+                    .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
+                        let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} ({})", f.label, f.placeholder) };
+                        field(p, &shown, input.into_any_element()).w(px(280.))
+                    }))
+                    .child(send_button)
+                    .into_any_element()
+            }
             Node::Select { id, label, options, selected } => {
                 let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.clone()));
                 let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.clone(), id.clone(), options.clone());
-                let list = dropdown(
+                let list = floating_dropdown(
                     p,
                     &format!("x-{}-{id}", key.1),
                     selected.as_deref().unwrap_or("Choose\u{2026}"),

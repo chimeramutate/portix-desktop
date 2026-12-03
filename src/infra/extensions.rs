@@ -148,6 +148,48 @@ pub fn storage_set(file: &Path, key: &str, value: &str) -> Result<(), String> {
     store::write_atomic(file, &data)
 }
 
+/// Most bytes in one private file.
+pub const FILE_MAX: usize = 256 << 10;
+
+/// An extension's private files: `extension-data/<id>/`, beside its settings.
+pub fn files_dir(data_file: &Path) -> PathBuf {
+    data_file.with_extension("")
+}
+
+fn file_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Writes `name` in `dir`, readable by this user only; its full path.
+pub fn file_write(dir: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
+    if !file_name_ok(name) {
+        return Err(format!("\"{name}\" is not a file name an extension may use."));
+    }
+    if content.len() > FILE_MAX {
+        return Err(format!("A file is limited to {} KB.", FILE_MAX >> 10));
+    }
+    ensure(dir)?;
+    let (path, tmp) = (dir.join(name), dir.join(format!(".{name}.tmp")));
+    let _ = fs::remove_file(&tmp);
+    write_new(&tmp, content.as_bytes())?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(path)
+}
+
+/// Removes `name` from `dir`; a missing file is fine.
+pub fn file_remove(dir: &Path, name: &str) -> Result<(), String> {
+    if !file_name_ok(name) {
+        return Err(format!("\"{name}\" is not a file name an extension may use."));
+    }
+    match fs::remove_file(dir.join(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     // A folder name is never trusted to stay inside the root.
     if !id_ok(id) {
@@ -157,6 +199,7 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     s.remove(id);
     save_state(root, &s)?;
     let _ = fs::remove_file(data_file(root, id));
+    let _ = fs::remove_dir_all(files_dir(&data_file(root, id)));
     match fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
@@ -296,8 +339,25 @@ mod tests {
         storage_set(&file, "files", "").unwrap();
         assert_eq!(storage_get(&file, "files"), None, "an empty value removes the key");
         storage_set(&file, "files", "x").unwrap();
+        let dir = files_dir(&file);
+        assert_eq!(dir, d.join("extension-data/kubernetes"));
+        let written = file_write(&dir, "rancher-c-m-1.yaml", "apiVersion: v1").unwrap();
+        assert_eq!(fs::read_to_string(&written).unwrap(), "apiVersion: v1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&written).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        file_write(&dir, "rancher-c-m-1.yaml", "apiVersion: v2").unwrap();
+        assert_eq!(fs::read_to_string(&written).unwrap(), "apiVersion: v2", "writing again replaces it");
+        for bad in ["../x", ".hidden", "a/b", "", "a b"] {
+            assert!(file_write(&dir, bad, "x").is_err(), "{bad:?}");
+        }
+        assert!(file_write(&dir, "big", &"x".repeat(FILE_MAX + 1)).is_err());
+        file_remove(&dir, "missing.yaml").unwrap();
         uninstall(&root, "kubernetes").unwrap();
         assert!(!file.exists(), "uninstall removes the settings");
+        assert!(!dir.exists(), "and the files");
         fs::remove_dir_all(&d).unwrap();
     }
 }

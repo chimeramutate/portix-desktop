@@ -20,7 +20,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{host, process, storage};
+use self::portix::extension::{files, host, process, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -83,6 +83,23 @@ impl storage::Host for State {
             return Err("This extension may not keep settings: it did not ask for the storage capability.".into());
         }
         crate::infra::extensions::storage_set(&self.data, &key, &value)
+    }
+}
+
+impl files::Host for State {
+    fn write(&mut self, name: String, content: String) -> Result<String, String> {
+        if !self.capabilities.contains(&Capability::Storage) {
+            return Err("This extension may not keep files: it did not ask for the storage capability.".into());
+        }
+        let dir = crate::infra::extensions::files_dir(&self.data);
+        crate::infra::extensions::file_write(&dir, &name, &content).map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn remove(&mut self, name: String) -> Result<(), String> {
+        if !self.capabilities.contains(&Capability::Storage) {
+            return Err("This extension may not keep files: it did not ask for the storage capability.".into());
+        }
+        crate::infra::extensions::file_remove(&crate::infra::extensions::files_dir(&self.data), &name)
     }
 }
 
@@ -210,13 +227,23 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*) echo 'line one'; echo 'line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'rancher-c-m-abc12.yaml config current-context') echo prod ;;\n  *'rancher-c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*) echo 'line one'; echo 'line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display()
         );
         let kubectl = bin.join("kubectl");
         std::fs::write(&kubectl, script).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A fake ssh: records the call, refuses the host `deny`, otherwise runs
+        // the fake kubectl "on the server" with what follows `-- kubectl`.
+        let ssh = bin.join("ssh");
+        let ssh_script = format!(
+            "#!/bin/sh\necho \"ssh $*\" >> {calls}\n[ \"$5\" = deny ] && {{ echo 'deny@x: Permission denied (publickey).' >&2; exit 255; }}\nshift 7\nexec {kubectl} \"$@\"\n",
+            calls = calls.display(),
+            kubectl = kubectl.display()
+        );
+        std::fs::write(&ssh, ssh_script).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: this ignored test runs alone; nothing else reads PATH meanwhile.
         unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
 
@@ -246,6 +273,33 @@ mod tests {
         let ran = std::fs::read_to_string(&calls).unwrap();
         assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ")), "only reading commands ran:\n{ran}");
         assert!(ran.contains("--kubeconfig") && ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
+
+        // kubectl on a server through ssh: keys only, plain words only.
+        r.event("pods", "ssh-form", r#"{"host":"myserver"}"#).blocking_recv().unwrap().unwrap();
+        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
+        assert!(tree.contains("prod (via myserver)") && tree.contains("Remove myserver"), "{tree}");
+        r.event("pods", "ssh-form", r#"{"host":"-oProxyCommand=sh"}"#).blocking_recv().unwrap().unwrap();
+        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("cannot start with -"));
+        r.event("pods", "ssh-form", r#"{"host":"deny"}"#).blocking_recv().unwrap().unwrap();
+        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("Permission denied (publickey)"));
+        let ran = std::fs::read_to_string(&calls).unwrap();
+        assert!(ran.contains("ssh -o BatchMode=yes -o ConnectTimeout=10 myserver -- kubectl config get-contexts -o name"), "{ran}");
+        assert!(!ran.contains("ProxyCommand"), "an option in place of the host never reaches ssh");
+
+        // Rancher: the token lists clusters, then sits in a private kubeconfig per cluster.
+        r.event("pods", "rancher-form", r#"{"url":"https://rancher.example.com/","token":"token-abc12:SECRETsecret"}"#).blocking_recv().unwrap().unwrap();
+        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
+        assert!(tree.contains("prod (Rancher)") && tree.contains("Log out of Rancher"), "{tree}");
+        assert!(!tree.contains("SECRETsecret"), "the token is never on screen");
+        let files_dir = crate::infra::extensions::files_dir(&data);
+        let cluster_file = files_dir.join("rancher-c-m-abc12.yaml");
+        let kc = std::fs::read_to_string(&cluster_file).unwrap();
+        assert!(kc.contains("https://rancher.example.com/k8s/clusters/c-m-abc12") && kc.contains("token-abc12:SECRETsecret"), "{kc}");
+        assert_eq!(std::fs::metadata(&cluster_file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!files_dir.join("rancher-api.yaml").exists(), "the login file is gone after listing clusters");
+        r.event("pods", "rancher-logout", "").blocking_recv().unwrap().unwrap();
+        assert!(!cluster_file.exists(), "logging out deletes the token");
+        assert!(!r.render("pods").blocking_recv().unwrap().unwrap().contains("(Rancher)"));
 
         // Without the storage capability, nothing is kept.
         let caps: Vec<Capability> = pkg.manifest.capabilities.iter().filter(|c| **c != Capability::Storage).cloned().collect();

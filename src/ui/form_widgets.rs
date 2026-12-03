@@ -5,8 +5,8 @@ use portix_ui::{self as ui, Palette, gpui};
 
 use crate::ui::icons::{Glyph, glyph};
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb,
-    transparent_black,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, deferred, div, prelude::*, px,
+    rgb, transparent_black,
 };
 
 /// Profile colors label profiles; they are never used for interaction.
@@ -296,6 +296,34 @@ pub fn dropdown(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    dropdown_in(p, id, current, open, options, on_toggle, on_pick, false)
+}
+
+/// The same, with the open list floating over what is below instead of
+/// pushing it down: for a row of controls side by side.
+pub fn floating_dropdown(
+    p: &Palette,
+    id: &str,
+    current: &str,
+    open: bool,
+    options: Vec<String>,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    dropdown_in(p, id, current, open, options, on_toggle, on_pick, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dropdown_in(
+    p: &Palette,
+    id: &str,
+    current: &str,
+    open: bool,
+    options: Vec<String>,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    floating: bool,
+) -> Stateful<Div> {
     let on_pick = std::rc::Rc::new(on_pick);
     let id = SharedString::from(id.to_owned());
     let list = options.into_iter().enumerate().map(|(ix, label)| {
@@ -339,15 +367,12 @@ pub fn dropdown(
                 .on_click(move |_: &ClickEvent, w, cx| on_toggle(w, cx)),
         )
         .when(open, |d| {
-            d.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .bg(rgb(p.surface))
-                    .children(list),
-            )
+            let panel = div().flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).children(list);
+            if floating {
+                // Drawn after everything else, so it covers what is below and takes its clicks.
+                d.relative().child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(1))
+            } else {
+                d.child(panel)
+            }
         })
 }
