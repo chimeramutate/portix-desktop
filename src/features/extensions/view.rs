@@ -46,6 +46,7 @@ fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
                 let icon = match perm {
                     Capability::Storage => Glyph::Download,
                     Capability::Network(_) => Glyph::Wifi,
+                    Capability::ProcessExec { .. } => Glyph::Cluster,
                 };
                 div()
                     .flex()
@@ -83,8 +84,7 @@ fn contributions(p: &'static Palette, m: &Manifest) -> Div {
                 .gap_2()
                 .text_sm()
                 .child(img(glyph(Glyph::Extension, p.muted)).size(px(16.)).flex_none())
-                .child(format!("A \"{}\" view", v.label))
-                .child(div().text_xs().text_color(rgb(p.muted)).child("runs in a later Portix build")),
+                .child(format!("A \"{}\" view, with its own entry in the rail", v.label)),
         );
     }
     if rows.is_empty() {
@@ -155,11 +155,110 @@ impl Workspace {
                     .text_color(rgb(p.muted))
                     .child(format!("Installed  {}", e.installed.len())),
             )
-            .child(div().id("ext-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows).children(broken))
+            .child(
+                div()
+                    .id("ext-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(rows)
+                    .children(broken)
+                    .child(self.store_section(p, cx)),
+            )
+    }
+
+    /// The Store's offers under the installed list, with Refresh.
+    fn store_section(&self, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let e = &self.extensions;
+        let offers = e.store_offers();
+        let header = div()
+            .mt_3()
+            .px_4()
+            .py_1()
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(p.muted))
+            .child(div().flex_1().child(format!("Store  {}", offers.len())))
+            .child(
+                div()
+                    .id("store-refresh")
+                    .tab_index(0)
+                    .px_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|h| h.bg(rgb(p.surface_dark)))
+                    .child(if e.store_loading { "Loading\u{2026}" } else { "Refresh" })
+                    .on_click(cx.listener(|this, _, _, cx| this.load_store(cx))),
+            );
+        let note = match &e.store {
+            Some(Err(err)) => Some(div().mx_4().text_xs().text_color(rgb(p.muted)).child(err.clone())),
+            Some(Ok(_)) if offers.is_empty() => Some(div().mx_4().text_xs().text_color(rgb(p.muted)).child("You have everything the Store offers.")),
+            _ => None,
+        };
+        let rows = offers.into_iter().enumerate().map(|(ix, entry)| {
+            let selected = e.selected.as_ref() == Some(&entry.id);
+            let update = e.installed.iter().any(|i| i.manifest.id == entry.id);
+            let id = entry.id.clone();
+            div()
+                .id(("store-row", ix))
+                .tab_index(0)
+                .mx_2()
+                .px_2()
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(rgb(p.selected)))
+                .when(!selected, |d| d.hover(|h| h.bg(rgb(p.surface_dark))))
+                .child(div().truncate().text_sm().child(entry.name.clone()))
+                .child(div().text_xs().text_color(rgb(p.muted)).child(if update { format!("{} \u{b7} update", entry.version) } else { entry.version.clone() }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.extensions.selected = Some(id.clone());
+                    cx.notify();
+                }))
+        });
+        div().flex().flex_col().gap(px(2.)).child(header).children(note).children(rows)
+    }
+
+    /// A Store extension not installed yet: what it is, and Install.
+    fn store_page(&self, entry: &portix_extension::registry::Entry, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let id = entry.id.clone();
+        let byline = [Some(format!("Version {}", entry.version)), (!entry.authors.is_empty()).then(|| entry.authors.join(", ")), Some(size_label(entry.size))]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("  \u{b7}  ");
+        div()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .max_w(px(720.))
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(entry.name.clone()))
+            .child(div().text_xs().text_color(rgb(p.muted)).child(byline))
+            .when(!entry.description.is_empty(), |d| d.child(div().text_sm().child(entry.description.clone())))
+            .when(!entry.repository.is_empty(), |d| d.child(div().text_xs().font_family("Menlo").text_color(rgb(p.muted)).child(entry.repository.clone())))
+            .child(
+                div().child(
+                    button(p, "store-install", if self.extensions.busy { "Downloading\u{2026}" } else { "Install" }, true)
+                        .on_click(cx.listener(move |this, _, window, cx| this.install_from_store(id.clone(), window, cx))),
+                ),
+            )
+            .child(div().text_xs().text_color(rgb(p.muted)).child("Portix checks the download against the Store's checksum, then shows what it adds and asks to do before anything is installed."))
+            .into_any_element()
     }
 
     pub(crate) fn extensions_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.extensions;
+        if let Some(entry) = e.selected.as_ref().filter(|s| !e.installed.iter().any(|i| &i.manifest.id == *s)).and_then(|s| e.store_entry(s)) {
+            return self.store_page(entry, p, cx);
+        }
         let Some(i) = e.selected.as_ref().and_then(|s| e.installed.iter().find(|i| &i.manifest.id == s)) else {
             return div()
                 .size_full()
@@ -176,7 +275,7 @@ impl Workspace {
                         .text_center()
                         .text_sm()
                         .text_color(rgb(p.muted))
-                        .child("Extensions add to Portix: terminal themes today, tools such as Kubernetes or Kibana later. Install one from its folder; you see what it adds and asks to do before anything is installed."),
+                        .child("Extensions add to Portix: terminal themes, and tools such as Kubernetes. Pick one from the Store on the left, or install one from its folder; you see what it adds and asks to do before anything is installed."),
                 )
                 .child(
                     icon_button(p, "ext-install-empty", Glyph::Add, "Install dev extension\u{2026}", true)
@@ -190,6 +289,8 @@ impl Workspace {
     fn extension_page(&self, i: &Installed, p: &'static Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let m = &i.manifest;
         let (toggle_id, remove_id, on) = (m.id.clone(), m.id.clone(), i.enabled);
+        // The Store has another version: offer it.
+        let update = self.extensions.store_entry(&m.id).filter(|e| e.version != m.version).map(|e| (e.id.clone(), e.version.clone()));
         let byline = [Some(format!("Version {}", m.version)), (!m.authors.is_empty()).then(|| m.authors.join(", ")), Some(size_label(i.size))]
             .into_iter()
             .flatten()
@@ -240,6 +341,10 @@ impl Workspace {
                                     .child(button(p, "ext-toggle", if on { "Turn off" } else { "Turn on" }, !on).on_click(cx.listener(
                                         move |this, _, _, cx| this.set_extension_enabled(toggle_id.clone(), !on, cx),
                                     )))
+                                    .children(update.map(|(id, v)| {
+                                        button(p, "ext-update", &format!("Update to {v}"), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| this.install_from_store(id.clone(), window, cx)))
+                                    }))
                                     .child(danger_button(p, "ext-remove", "Uninstall").on_click(cx.listener(move |this, _, _, cx| {
                                         this.extensions.confirm_remove = Some(remove_id.clone());
                                         cx.notify();

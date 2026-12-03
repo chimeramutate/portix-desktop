@@ -1,0 +1,36 @@
+package portix:extension@0.1.0;
+
+/// What Portix lends every extension.
+interface host {
+    /// A line in Portix's log for this extension, to debug it.
+    log: func(message: string);
+}
+
+/// Programs on this computer, as Zed's `process:exec`. A call runs only if
+/// one of the extension's `process:exec` capabilities allows that exact
+/// command and arguments; there is no shell, so nothing is expanded.
+interface process {
+    record output {
+        /// The exit code; -1 when it was stopped or did not start.
+        status: s32,
+        stdout: string,
+        stderr: string,
+    }
+
+    run: func(command: string, args: list<string>) -> result<output, string>;
+}
+
+/// An extension: views it draws, as UI trees Portix renders.
+world extension {
+    import host;
+    import process;
+
+    /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
+    /// JSON in the layout of the `ui` module of the portix-extension crate.
+    export render: func(view: string) -> string;
+
+    /// The user acted on element `id` in `view`: a button press (empty
+    /// `value`), a choice in a select or a row in a table (its id).
+    /// Portix calls `render` again afterwards.
+    export event: func(view: string, id: string, value: string);
+}

@@ -50,6 +50,8 @@ pub enum View {
     Terminals,
     Files,
     Extensions,
+    /// An extension's own view, `extensions.pages.current`.
+    ExtensionView,
 }
 
 /// `name` is the profile name only: the remote title is never shown.

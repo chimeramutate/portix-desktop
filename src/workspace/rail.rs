@@ -60,8 +60,9 @@ impl Workspace {
                         }
                     })),
             )
-            // Tools added to Portix, apart from SSH.
+            // Tools added to Portix, apart from SSH: each view of a switched-on extension, then Extensions.
             .child(div().mx_3().my_2().h(px(1.)).bg(rgb(p.border)))
+            .children(self.extension_rail_items(p, cx))
             .child(glyph_rail_item(p, "rail-extensions", Glyph::Extension, "Extensions", self.view == View::Extensions).on_click(cx.listener(
                 |this, _, _, cx| {
                     if this.view == View::Extensions {
@@ -72,6 +73,23 @@ impl Workspace {
                     }
                 },
             )))
+    }
+}
+
+impl Workspace {
+    fn extension_rail_items(&self, p: &'static Palette, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+        let current = self.extensions.pages.current.as_ref().filter(|_| self.view == View::ExtensionView);
+        let mut items = Vec::new();
+        for i in self.extensions.installed.iter().filter(|i| i.enabled) {
+            for v in &i.manifest.views {
+                let key = (i.manifest.id.clone(), v.id.clone());
+                let selected = current == Some(&key);
+                let id: &'static str = Box::leak(format!("rail-ext-{}-{}", key.0, key.1).into_boxed_str());
+                let label: &'static str = Box::leak(v.label.clone().into_boxed_str());
+                items.push(glyph_rail_item(p, id, Glyph::Extension, label, selected).on_click(cx.listener(move |this, _, _, cx| this.show_extension_view(key.clone(), cx))));
+            }
+        }
+        items
     }
 }
 

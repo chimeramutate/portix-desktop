@@ -134,6 +134,7 @@ impl Render for Workspace {
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(_) if terminals => self.terminals_view(p, cx),
                                 _ if self.view == View::Extensions => self.extensions_view(p, cx),
+                                _ if self.view == View::ExtensionView => self.extension_page_view(p, cx),
                                 _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
                                     self.files_view(&self.files[self.active_files], p, cx)
                                 }

@@ -8,6 +8,7 @@
 //! Extensions are separate from SSH: they never get profiles, terminals or
 //! secrets.
 
+pub mod page;
 mod view;
 
 use std::collections::HashSet;
@@ -21,6 +22,8 @@ use gpui::{Context, PathPromptOptions, Window};
 use portix_extension::manifest::Manifest;
 use portix_extension::theme::ThemeFile;
 use crate::infra::extensions::{self, Broken, Installed, Package};
+use crate::infra::extension_store;
+use portix_extension::registry::Entry;
 use crate::infra::runtime::runtime;
 use crate::infra::ssh::backend;
 use crate::workspace::{View, Workspace};
@@ -78,6 +81,24 @@ pub struct Extensions {
     pub busy: bool,
     /// Terminal themes the switched-on extensions add.
     pub themes: Vec<Theme>,
+    /// Running extensions and their views.
+    pub pages: page::Pages,
+    /// The Store's list, or why there is none; None until first asked.
+    pub store: Option<Result<Vec<Entry>, String>>,
+    pub store_loading: bool,
+}
+
+impl Extensions {
+    /// The Store's entry for `id`, if the Store has it.
+    pub fn store_entry(&self, id: &str) -> Option<&Entry> {
+        self.store.as_ref()?.as_ref().ok()?.iter().find(|e| e.id == id)
+    }
+
+    /// Store entries worth showing: not installed, or in another version.
+    pub fn store_offers(&self) -> Vec<&Entry> {
+        let Some(Ok(list)) = &self.store else { return Vec::new() };
+        list.iter().filter(|e| self.installed.iter().find(|i| i.manifest.id == e.id).is_none_or(|i| i.manifest.version != e.version)).collect()
+    }
 }
 
 fn root() -> PathBuf {
@@ -88,6 +109,59 @@ impl Workspace {
     pub(crate) fn show_extensions(&mut self, cx: &mut Context<Self>) {
         self.view = View::Extensions;
         self.reload_extensions(cx);
+        if self.extensions.store.is_none() {
+            self.load_store(cx);
+        }
+    }
+
+    /// Reads the Store's list again, off the UI thread.
+    pub(crate) fn load_store(&mut self, cx: &mut Context<Self>) {
+        if self.extensions.store_loading {
+            return;
+        }
+        self.extensions.store_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let list = runtime().spawn_blocking(extension_store::fetch_index).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.extensions.store_loading = false;
+                this.extensions.store = Some(list);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads a Store package; it is checked, then the install question shows.
+    pub(crate) fn install_from_store(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.extensions.store_entry(&id).cloned() else { return };
+        if self.extensions.busy {
+            return;
+        }
+        self.extensions.busy = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let read = runtime()
+                .spawn_blocking(move || {
+                    let candidate = extension_store::download(&entry)?;
+                    let replaces = extensions::installed_version(&root(), &candidate.manifest.id);
+                    Ok::<_, String>(Pending { candidate, replaces })
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.extensions.busy = false;
+                match read {
+                    Ok(p) => {
+                        this.extensions.pending = Some(p);
+                        window.focus(&this.dialog_focus);
+                    }
+                    Err(e) => this.open_error = Some(("Could not get the extension".into(), e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Reads the folder again, off the UI thread, with the themes of the
@@ -158,6 +232,8 @@ impl Workspace {
         cx.notify();
         let m = p.manifest();
         let (id, name, version) = (m.id.clone(), m.name.clone(), m.version.clone());
+        // An update replaces the code: the old one stops first.
+        self.extensions.pages.stop(&id);
         cx.spawn(async move |this, cx| {
             let result = runtime().spawn_blocking(move || extensions::install(&root(), &p.candidate)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
@@ -176,6 +252,11 @@ impl Workspace {
     }
 
     fn set_extension_enabled(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
+        // Switched off: its code stops now; switched on: it starts when a view opens.
+        self.extensions.pages.stop(&id);
+        if !on && self.view == View::ExtensionView && self.extensions.pages.current.is_none() {
+            self.view = View::Extensions;
+        }
         if let Some(i) = self.extensions.installed.iter_mut().find(|i| i.manifest.id == id) {
             i.enabled = on;
         }
@@ -196,6 +277,10 @@ impl Workspace {
     fn uninstall_extension(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.extensions.confirm_remove.take() else { return };
         let name = self.extensions.installed.iter().find(|i| i.manifest.id == id).map_or_else(|| id.clone(), |i| i.manifest.name.clone());
+        self.extensions.pages.stop(&id);
+        if self.view == View::ExtensionView {
+            self.view = View::Extensions;
+        }
         self.extensions.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
