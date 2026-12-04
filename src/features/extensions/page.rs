@@ -293,14 +293,16 @@ impl Workspace {
             }
             Node::Button { id, label, primary } => {
                 let (k, bid) = (key.clone(), id.clone());
-                button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx)))
+                // Wrapped, so a column does not stretch the button across.
+                div()
+                    .flex()
+                    .child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx))))
                     .into_any_element()
             }
             // The system's file dialog; the chosen path goes to the extension as the event value.
             Node::File { id, label } => {
                 let (k, fid) = (key.clone(), id.clone());
-                button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
                         let (k, fid) = (k.clone(), fid.clone());
@@ -310,7 +312,7 @@ impl Workspace {
                             let _ = this.update(cx, |this, cx| this.extension_call(k, Some((fid, path.to_string_lossy().into_owned())), cx));
                         })
                         .detach();
-                    }))
+                    })))
                     .into_any_element()
             }
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
@@ -331,15 +333,16 @@ impl Workspace {
                     this.extension_call(k.clone(), Some((fid.clone(), serde_json::Value::Object(values).to_string())), cx);
                 }));
                 div()
+                    .w_full()
+                    .max_w(px(420.))
                     .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap_2()
+                    .flex_col()
+                    .gap_3()
                     .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
-                        let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} ({})", f.label, f.placeholder) };
-                        field(p, &shown, input.into_any_element()).w(px(280.))
+                        let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
+                        field(p, &shown, input.into_any_element())
                     }))
-                    .child(send_button)
+                    .child(div().flex().child(send_button))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => {
