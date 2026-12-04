@@ -113,9 +113,14 @@ fn local_time(time: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(time).map_or_else(|_| time.to_owned(), |t| t.with_timezone(&chrono::Local).format("%a %d %b %Y %H:%M:%S%.3f").to_string())
 }
 
-/// A log line as copied: its columns, separated by spaces.
+/// A log line as copied: time, level, source and message, one column each
+/// with a tab between, so they stay apart and paste into a spreadsheet's
+/// columns. A line with only a message copies as that.
 fn copy_line(l: &LogLine) -> String {
-    [local_time(&l.time), l.level.clone(), l.source.clone(), l.text.clone()].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ")
+    if l.time.is_empty() && l.level.is_empty() && l.source.is_empty() {
+        return l.text.clone();
+    }
+    [local_time(&l.time), l.level.clone(), l.source.clone(), l.text.clone()].join("\t")
 }
 
 /// What a log pick copies, and how to say it: some text of one line, the
@@ -1043,7 +1048,8 @@ mod tests {
         assert_eq!(t.len(), "Tue 01 Dec 2026 10:23:48.813".len());
         assert_eq!(local_time("12-04 10:00"), "12-04 10:00", "other text stays as it is");
         let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error) };
-        assert_eq!(copy_line(&l), "x ERROR web-1/web db down");
+        assert_eq!(copy_line(&l), "x\tERROR\tweb-1/web\tdb down");
+        assert_eq!(copy_line(&LogLine { time: "x".into(), text: "t".into(), ..LogLine::default() }), "x\t\t\tt", "an empty column keeps its place");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
     }
 
@@ -1060,9 +1066,9 @@ mod tests {
         let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None };
         let lines = [l("connected to db"), l("ready")];
         assert_eq!(picked_text(&lines, (0, 12), (0, 3)), ("nected to".to_owned(), "Copied 9 characters".to_owned()), "backwards drags work");
-        assert_eq!(picked_text(&lines, (0, 4), (0, 4)).0, "INFO connected to db", "a click copies the line");
-        assert_eq!(picked_text(&lines, (1, 0), (0, 2)), ("INFO connected to db\nINFO ready".to_owned(), "Copied 2 lines".to_owned()));
-        assert_eq!(picked_text(&lines, (5, 0), (9, 0)).0, "INFO ready", "lines gone since are left out");
+        assert_eq!(picked_text(&lines, (0, 4), (0, 4)).0, "\tINFO\t\tconnected to db", "a click copies the line");
+        assert_eq!(picked_text(&lines, (1, 0), (0, 2)), ("\tINFO\t\tconnected to db\n\tINFO\t\tready".to_owned(), "Copied 2 lines".to_owned()));
+        assert_eq!(picked_text(&lines, (5, 0), (9, 0)).0, "\tINFO\t\tready", "lines gone since are left out");
     }
 
     #[test]
