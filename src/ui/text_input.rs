@@ -11,7 +11,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent,
     ContentMask, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, rgb, size, Length,
 };
 
 actions!(
@@ -483,7 +483,12 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
-        style.size.width = relative(1.).into();
+        // Fills the box by growing, not by a 100% width: a percentage can come
+        // out as 0 when a page with wrapping text is measured, and the text
+        // and cursor would then be clipped away.
+        style.flex_grow = 1.;
+        style.flex_basis = Length::Definite(px(0.).into());
+        style.min_size.width = px(0.).into();
         style.size.height = window.line_height().into();
         (window.request_layout(style, [], cx), ())
     }
@@ -616,6 +621,7 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
+            .flex()
             .px_2()
             // 32 tall in all, like a button beside it.
             .py(px(5.))
