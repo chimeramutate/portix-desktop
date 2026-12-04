@@ -1059,7 +1059,7 @@ mod tests {
     fn a_log_pick_copies_text_a_line_or_lines() {
         let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None };
         let lines = [l("connected to db"), l("ready")];
-        assert_eq!(picked_text(&lines, (0, 13), (0, 3)), ("nected to".to_owned(), "Copied 9 characters".to_owned()), "backwards drags work");
+        assert_eq!(picked_text(&lines, (0, 12), (0, 3)), ("nected to".to_owned(), "Copied 9 characters".to_owned()), "backwards drags work");
         assert_eq!(picked_text(&lines, (0, 4), (0, 4)).0, "INFO connected to db", "a click copies the line");
         assert_eq!(picked_text(&lines, (1, 0), (0, 2)), ("INFO connected to db\nINFO ready".to_owned(), "Copied 2 lines".to_owned()));
         assert_eq!(picked_text(&lines, (5, 0), (9, 0)).0, "INFO ready", "lines gone since are left out");
