@@ -14,13 +14,13 @@ path = "src/main.rs"
 [dependencies]
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
 portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "1a1b71894951f96d44730c646da257cc8070f13f" }
-portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "68f2c4eeb29db50525b85cc46c15b8997ddd27c5" }
+portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "247258c7adea5812ea241aa34b5ea25cde8252f5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Extension manifests are TOML, as in Zed; already in the lock through another crate.
 toml = "0.8"
 # The extension rules, shared with the portix-extension tool so both check the same way.
-portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "08055d130cbbc9feda52a1eb81fe81d3bb9151f2" }
+portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "ae40c93e47923e7aca0f9fedca9d52bf42ea8dae" }
 # Runs extensions' code: WebAssembly components, sandboxed.
 wasmtime = "=48.0.7"
 wasmtime-wasi = "=48.0.7"
