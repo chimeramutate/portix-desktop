@@ -861,7 +861,9 @@ impl Workspace {
             } else if let Some((line, _)) = matches.get(current) {
                 let target = format!("{current}:{query}");
                 if *s.target.borrow() != target {
-                    s.handle.scroll_to_reveal_item(*line);
+                    // Straight to the line, two lines above it showing: reveal
+                    // works from heights, and lines not drawn yet have none.
+                    s.handle.scroll_to(gpui::ListOffset { item_ix: line.saturating_sub(2), offset_in_item: px(0.) });
                     *s.target.borrow_mut() = target;
                 }
             }
