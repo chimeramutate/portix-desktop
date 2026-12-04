@@ -68,6 +68,8 @@ pub struct Pages {
     open_select: Option<(Key, String)>,
     /// The nav item clicked, shown chosen while the extension loads it.
     nav_pending: HashMap<Key, String>,
+    /// The cell of a copy table copied last: (view, table, row, column).
+    copied_cell: Option<(Key, String, usize, usize)>,
     /// The search box of the open select's list, when it is long.
     select_search: Option<Entity<TextInput>>,
     /// A form's text fields: (view, form id, field name).
@@ -249,6 +251,7 @@ impl Workspace {
 
     fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) {
         if !quiet {
+            self.extensions.pages.copied_cell = None;
             self.extensions.pages.copied.remove(&key);
             self.extensions.pages.picked.remove(&key);
         }
@@ -583,7 +586,8 @@ impl Workspace {
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
-            Node::Table { id, columns, rows, selected, search, checked } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
+            Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
+            Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
             Node::Log { text, lines, columns, .. } => self.log(key, text, lines, columns, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
@@ -727,6 +731,78 @@ impl Workspace {
             (Some(input), Some(label)) => div().flex_1().flex().flex_col().gap_2().child(field(p, label, input.into_any_element()).max_w(px(360.))).child(table),
             _ => table,
         }
+    }
+
+    /// Details to read and copy: every row drawn, long text wrapping in
+    /// columns sized to what they hold, and a click on a cell copying it.
+    fn copy_table(&self, key: &Key, id: &str, columns: &[String], rows: &[ExtRow], p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let basis: Vec<f32> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let longest = rows.iter().filter_map(|r| r.cells.get(i)).map(|t| t.chars().count()).max().unwrap_or(0).max(c.chars().count());
+                chars_width(longest, 64., 360.)
+            })
+            .collect();
+        let col = move |i: usize| div().flex_basis(px(basis.get(i).copied().unwrap_or(96.))).flex_grow().flex_shrink().min_w_0();
+        let copied = self.extensions.pages.copied_cell.as_ref().filter(|(k, t, ..)| k == key && t == id).map(|(_, _, r, c)| (*r, *c));
+        let header = div()
+            .flex()
+            .gap_4()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(p.muted))
+            .children(columns.iter().enumerate().map(|(i, c)| col(i).child(c.clone())));
+        let last = rows.len().saturating_sub(1);
+        let body = rows.iter().enumerate().map(|(ri, r)| {
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .px_3()
+                .py(px(8.))
+                .text_sm()
+                .line_height(px(20.))
+                .when(ri < last, |d| d.border_b_1().border_color(rgb(p.border)))
+                .children(r.cells.iter().enumerate().map(|(ci, text)| {
+                    let done = copied == Some((ri, ci));
+                    let (this, k, tid, value) = (cx.entity().downgrade(), key.clone(), id.to_owned(), text.clone());
+                    let color = match (ci, r.status) {
+                        (1, Some(s)) if s != Status::Ok => status_color(p, s),
+                        _ => p.text,
+                    };
+                    col(ci)
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("x-{}-{id}-{ri}-{ci}", key.1)))
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .px_1()
+                                .mx(px(-4.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_color(rgb(if done { p.accent } else { color }))
+                                .hover(|h| h.bg(rgb(p.surface_dark)))
+                                .when(ci == 0 && r.status.is_some(), |d| d.child(div().mt(px(6.)).size(px(8.)).flex_none().rounded_full().bg(rgb(status_color(p, r.status.unwrap_or(Status::Neutral))))))
+                                .child(div().min_w_0().child(text.clone()))
+                                .when(done, |d| d.child(div().flex_none().text_xs().child("Copied")))
+                                .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()));
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.extensions.pages.copied_cell = Some((k.clone(), tid.clone(), ri, ci));
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                }))
+        });
+        div().flex().flex_col().flex_none().rounded(px(6.)).border_1().border_color(rgb(p.border)).overflow_hidden().child(header).children(body)
     }
 
     /// A list of sections in groups, like a cluster browser's side bar.
