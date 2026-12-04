@@ -5,7 +5,7 @@ use portix_ui::{self as ui, Palette, gpui};
 
 use crate::ui::icons::{Glyph, glyph};
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, deferred, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, deferred, div, prelude::*, px,
     rgb, transparent_black,
 };
 
@@ -336,6 +336,7 @@ fn dropdown_in(
     floating: bool,
 ) -> Stateful<Div> {
     let on_pick = std::rc::Rc::new(on_pick);
+    let on_toggle = std::rc::Rc::new(on_toggle);
     let id = SharedString::from(id.to_owned());
     let (search, query) = match search {
         Some((input, query)) => (Some(input), query),
@@ -389,7 +390,10 @@ fn dropdown_in(
                 .focus(|f| f.border_color(rgb(p.accent)))
                 .child(current.to_owned())
                 .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
-                .on_click(move |_: &ClickEvent, w, cx| on_toggle(w, cx)),
+                .on_click({
+                    let on_toggle = on_toggle.clone();
+                    move |_: &ClickEvent, w, cx| on_toggle(w, cx)
+                }),
         )
         .when(open, |d| {
             // A long list scrolls inside the panel instead of running off the window.
@@ -406,7 +410,19 @@ fn dropdown_in(
                 .child(items);
             if floating {
                 // Drawn after everything else, so it covers what is below and takes its clicks.
-                d.relative().child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(1))
+                // Under it, a cover over the whole window: a press anywhere
+                // else closes the list, the way a menu does.
+                let cover = div()
+                    .id(SharedString::from(format!("{id}-cover")))
+                    .absolute()
+                    .top(px(-10_000.))
+                    .left(px(-10_000.))
+                    .size(px(30_000.))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| on_toggle(w, cx));
+                d.relative()
+                    .child(deferred(cover).with_priority(1))
+                    .child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(2))
             } else {
                 d.child(panel)
             }
