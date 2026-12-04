@@ -272,7 +272,9 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().flex_1().relative().children(e.search.clone()).when(e.search.as_ref().is_some_and(|s| s.read(cx).is_empty()), |d| {
+            // A column, so the box stretches the input; as a block it could be
+            // measured to the input's empty content and shrink to a sliver.
+            .child(div().flex_1().relative().flex().flex_col().children(e.search.clone()).when(e.search.as_ref().is_some_and(|s| s.read(cx).is_empty()), |d| {
                 // Drawn over the empty box without a hitbox, so clicks reach the input.
                 d.child(div().absolute().top_0().left_0().px_2().py(px(7.)).text_sm().text_color(rgb(p.muted)).child("Search extensions\u{2026}"))
             }))

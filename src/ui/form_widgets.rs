@@ -408,7 +408,7 @@ fn dropdown_in(
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
                 .overflow_hidden()
-                .when_some(search, |d, input| d.child(div().p_2().border_b_1().border_color(rgb(p.border)).child(input)))
+                .when_some(search, |d, input| d.child(div().p_2().flex().flex_col().border_b_1().border_color(rgb(p.border)).child(input)))
                 .child(items);
             if floating {
                 // Drawn after everything else, so it covers what is below and takes its clicks.

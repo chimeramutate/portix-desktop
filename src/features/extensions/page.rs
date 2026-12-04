@@ -447,6 +447,8 @@ impl Workspace {
             let first = matching_options(options, &query).first().map(|(i, _)| *i);
             let (k, sid, opts) = (key.clone(), id.to_owned(), options.to_vec());
             let el = div()
+                .flex()
+                .flex_col()
                 .key_context("FindBox")
                 .on_action(cx.listener(move |this, _: &PathGo, _, cx| {
                     this.extensions.pages.open_select = None;
@@ -1058,7 +1060,7 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(div().text_sm().text_color(rgb(p.muted)).child("Find"))
-                    .children(input.map(|i| div().w(px(260.)).child(i)))
+                    .children(input.map(|i| div().w(px(260.)).flex().flex_col().child(i)))
                     .child(
                         div()
                             .flex()

@@ -67,7 +67,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
                 .text_color(rgb(if focused { p.text } else { p.muted }))
                 .child(if remote { "Remote" } else { "Local" }),
         )
-        .child(div().flex_1().min_w_0().child(pane.path_input.clone()))
+        .child(div().flex_1().min_w_0().flex().flex_col().child(pane.path_input.clone()))
         .child(button(p, (side, 0usize), "\u{2191}", false).tooltip(ui::tooltip("Up".into())).on_click(cx.listener(
             move |this, _, window, cx| {
                 // Nothing listed yet, so no parent to go to.
@@ -99,7 +99,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
         .pb_2()
         .child(
             // The placeholder has no hitbox, so clicks reach the input under it.
-            div().relative().flex_1().min_w_0().child(pane.find_input.clone()).when(typed.is_empty(), |d| {
+            div().relative().flex_1().min_w_0().flex().flex_col().child(pane.find_input.clone()).when(typed.is_empty(), |d| {
                 d.child(div().absolute().top_0().left_0().px_2().py(px(7.)).text_sm().text_color(rgb(p.muted)).child(placeholder))
             }),
         )
