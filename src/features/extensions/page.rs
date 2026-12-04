@@ -4,11 +4,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, Node, Status, Step, StepState, Tab as ExtTab, TextStyle};
+use portix_extension::ui::{Card, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, PathPromptOptions, ScrollHandle, StyledText, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListHorizontalSizingBehavior, PathPromptOptions, ScrollStrategy, StyledText, UniformListScrollHandle, div, prelude::*, px, rgb, uniform_list};
 
 use super::find;
 use super::root;
@@ -39,7 +40,7 @@ const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 
 /// Where a log is scrolled to.
 struct LogScroll {
-    handle: ScrollHandle,
+    handle: UniformListScrollHandle,
     /// Lines it had when last drawn: more means new lines to scroll to.
     lines: Cell<usize>,
     /// The match last scrolled to, as "index:query".
@@ -77,15 +78,26 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     }
 }
 
-/// A tree's log: its text, and the event that keeps it live.
-fn log_of(tree: &Node) -> Option<(&str, Option<&str>)> {
+/// A tree's log: the text find searches, one line per log line, and the
+/// event that keeps it live.
+fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
     let mut found = None;
     each(tree, &mut |n| {
-        if let Node::Log { text, follow } = n {
-            found.get_or_insert((text.as_str(), follow.as_deref()));
+        if let Node::Log { text, lines, follow } = n {
+            found.get_or_insert((log_text(text, lines), follow.as_deref()));
         }
     });
     found
+}
+
+/// What find searches in a log: the text, or each line's message.
+fn log_text(text: &str, lines: &[LogLine]) -> String {
+    if lines.is_empty() { text.to_owned() } else { lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") }
+}
+
+/// Width for a column of `chars` characters of small text, within bounds.
+fn chars_width(chars: usize, min: f32, max: f32) -> f32 {
+    (chars as f32 * 7.2 + 8.).clamp(min, max)
 }
 
 impl Pages {
@@ -204,7 +216,7 @@ impl Workspace {
                         })
                         .detach();
                         if k.1 == LOG {
-                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ScrollHandle::new(), lines: Cell::new(0), target: RefCell::default() });
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: UniformListScrollHandle::new(), lines: Cell::new(0), target: RefCell::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
                     }
@@ -425,7 +437,8 @@ impl Workspace {
                     .into_any_element()
             }
             Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, .. } => self.log(key, text, p, cx),
+            Node::Log { text, lines, .. } => self.log(key, text, lines, p, cx),
+            Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
@@ -448,7 +461,7 @@ impl Workspace {
         key: &Key,
         id: &str,
         columns: &[String],
-        rows: &[portix_extension::ui::Row],
+        rows: &[ExtRow],
         selected: Option<&str>,
         search: Option<&str>,
         p: &'static Palette,
@@ -456,7 +469,21 @@ impl Workspace {
     ) -> Div {
         let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
-        let cell = |i: usize| if i == 0 { div().flex_1().min_w(px(160.)) } else { div().w(px(if i == 1 { 150. } else { 96. })).flex_none() };
+        // The first column takes the room left; the others fit what they hold.
+        let widths: Rc<Vec<f32>> = Rc::new(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let longest = rows.iter().take(500).filter_map(|r| r.cells.get(i)).map(|t| t.chars().count()).max().unwrap_or(0).max(c.chars().count());
+                    chars_width(longest, 56., 260.)
+                })
+                .collect(),
+        );
+        let cell = {
+            let widths = widths.clone();
+            move |i: usize| if i == 0 { div().flex_1().min_w(px(180.)) } else { div().w(px(widths.get(i).copied().unwrap_or(96.))).flex_none() }
+        };
         let header = div()
             .flex()
             .gap_3()
@@ -468,33 +495,47 @@ impl Workspace {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
             .children(columns.iter().enumerate().map(|(i, c)| cell(i).child(c.clone())));
-        let shown: Vec<_> = rows.iter().enumerate().filter(|(_, r)| find::row_shown(&r.cells, &query)).collect();
+        let shown: Rc<Vec<ExtRow>> = Rc::new(rows.iter().filter(|r| find::row_shown(&r.cells, &query)).cloned().collect());
         let none = shown.is_empty() && !rows.is_empty();
-        let body = shown.into_iter().map(|(ix, r)| {
-            let on = selected == Some(r.id.as_str());
-            let (k, tid, rid) = (key.clone(), id.to_owned(), r.id.clone());
-            div()
-                .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py(px(6.))
-                .text_sm()
-                .cursor_pointer()
-                .when(on, |d| d.bg(rgb(p.selected)))
-                .when(!on, |d| d.hover(|h| h.bg(rgb(p.surface_dark))))
-                .children(r.cells.iter().enumerate().map(|(i, text)| {
-                    let c = cell(i).truncate();
-                    match (i, r.status) {
-                        (0, Some(s)) => c.flex().items_center().gap_2().child(div().size(px(8.)).flex_none().rounded_full().bg(rgb(status_color(p, s)))).child(div().truncate().child(text.clone())),
-                        (1, Some(s)) if s != Status::Ok => c.text_color(rgb(status_color(p, s))).child(text.clone()),
-                        _ => c.child(text.clone()),
-                    }
-                }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((tid.clone(), rid.clone())), cx)))
-        });
-        let rows = div()
+        let count = shown.len();
+        // Only the rows in view are drawn, so a long table stays quick.
+        let (this, k, tid, sel) = (cx.entity().downgrade(), key.clone(), id.to_owned(), selected.map(str::to_owned));
+        let list_id = gpui::SharedString::from(format!("x-{}-{id}", key.1));
+        let body = uniform_list(list_id.clone(), count, move |range, _, _| {
+            range
+                .map(|ix| {
+                    let r = &shown[ix];
+                    let on = sel.as_deref() == Some(r.id.as_str());
+                    let (this, k, tid, rid) = (this.clone(), k.clone(), tid.clone(), r.id.clone());
+                    div()
+                        .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py(px(6.))
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(rgb(p.selected)))
+                        .when(!on, |d| d.hover(|h| h.bg(rgb(p.surface_dark))))
+                        .children(r.cells.iter().enumerate().map(|(i, text)| {
+                            let c = cell(i).truncate();
+                            match (i, r.status) {
+                                (0, Some(s)) => c.flex().items_center().gap_2().child(div().size(px(8.)).flex_none().rounded_full().bg(rgb(status_color(p, s)))).child(div().truncate().child(text.clone())),
+                                (1, Some(s)) if s != Status::Ok => c.text_color(rgb(status_color(p, s))).child(text.clone()),
+                                _ => c.child(text.clone()),
+                            }
+                        }))
+                        .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                            let _ = this.update(cx, |this, cx| this.extension_call(k.clone(), Some((tid.clone(), rid.clone())), cx));
+                        })
+                })
+                .collect()
+        })
+        .flex_1();
+        let table = div()
+            .flex_1()
+            .min_h(px(33. * count.clamp(1, 8) as f32 + 36.))
             .flex()
             .flex_col()
             .rounded(px(6.))
@@ -502,12 +543,41 @@ impl Workspace {
             .border_color(rgb(p.border))
             .overflow_hidden()
             .child(header)
-            .children(body)
+            .child(body)
             .when(none, |d| d.child(div().px_3().py_3().text_sm().text_color(rgb(p.muted)).child(format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()))));
         match (input, search) {
-            (Some(input), Some(label)) => div().flex().flex_col().gap_2().child(field(p, label, input.into_any_element())).child(rows),
-            _ => rows,
+            (Some(input), Some(label)) => div().flex_1().flex().flex_col().gap_2().child(field(p, label, input.into_any_element())).child(table),
+            _ => table,
         }
+    }
+
+    /// A list of sections in groups, like a cluster browser's side bar.
+    #[allow(clippy::too_many_arguments)]
+    fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_col().gap_3().children(groups.iter().enumerate().map(|(g, group)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .when(!group.label.is_empty(), |d| d.child(div().px_2().pb_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(group.label.to_uppercase())))
+                .children(group.items.iter().enumerate().map(|(i, item)| {
+                    let on = selected == Some(item.id.as_str());
+                    let (k, nid, value) = (key.clone(), id.to_owned(), item.id.clone());
+                    div()
+                        .id(gpui::SharedString::from(format!("x-{}-{id}-{g}-{i}", key.1)))
+                        .tab_index(0)
+                        .px_2()
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(rgb(if on { p.text } else { p.muted }))
+                        .when(on, |d| d.bg(rgb(p.selected)).font_weight(FontWeight::MEDIUM))
+                        .when(!on, |d| d.hover(|h| h.bg(rgb(p.surface_dark)).text_color(rgb(p.text))))
+                        .child(item.label.clone())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((nid.clone(), value.clone())), cx)))
+                }))
+        }))
     }
 
     /// Cards in a grid, like the SSH profiles; the search box hides cards
@@ -617,7 +687,7 @@ impl Workspace {
         let pages = &self.extensions.pages;
         let query = pages.searches.get(&(key.clone(), LOG.into())).map(|i| i.read(cx).text()).unwrap_or_default();
         let Some(Some(Ok(tree))) = pages.pages.get(key).map(|p| p.tree.as_ref()) else { return };
-        let count = log_of(tree).map_or(0, |(text, _)| find::find_in(text, &query).len());
+        let count = log_of(tree).map_or(0, |(text, _)| find::find_in(&text, &query).len());
         let now = pages.found.get(key).copied().unwrap_or(0);
         self.extensions.pages.found.insert(key.clone(), find::step(now, count, forward));
         cx.notify();
@@ -634,28 +704,34 @@ impl Workspace {
 
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
-    fn log(&self, key: &Key, text: &str, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
-        let matches = find::find_in(text, &query);
+        let matches = find::find_in(&log_text(text, lines), &query);
         let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
-        let lines: Vec<&str> = text.lines().collect();
+        // (time, source, message, status) per line; plain text has only messages.
+        let rows: Rc<Vec<(String, String, String, Option<Status>)>> = Rc::new(if lines.is_empty() {
+            text.lines().map(|l| (String::new(), String::new(), l.to_owned(), None)).collect()
+        } else {
+            lines.iter().map(|l| (l.time.clone(), l.source.clone(), l.text.clone(), l.status)).collect()
+        });
+        let count_lines = rows.len();
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
             if query.is_empty() {
-                if s.lines.get() != lines.len() {
-                    s.handle.scroll_to_bottom();
+                if s.lines.get() != count_lines && count_lines > 0 {
+                    s.handle.scroll_to_item(count_lines - 1, ScrollStrategy::Bottom);
                 }
                 s.target.borrow_mut().clear();
             } else if let Some((line, _)) = matches.get(current) {
                 let target = format!("{current}:{query}");
                 if *s.target.borrow() != target {
-                    s.handle.scroll_to_item(*line);
+                    s.handle.scroll_to_item(*line, ScrollStrategy::Center);
                     *s.target.borrow_mut() = target;
                 }
             }
-            s.lines.set(lines.len());
+            s.lines.set(count_lines);
         }
         let mut by_line: HashMap<usize, Vec<(std::ops::Range<usize>, HighlightStyle)>> = HashMap::new();
         for (ix, (line, range)) in matches.iter().enumerate() {
@@ -688,24 +764,38 @@ impl Workspace {
             .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-prev", key.1)), "Previous").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))));
-        let body = div()
-            .id(gpui::SharedString::from(format!("x-{}-log", key.1)))
-            .flex_1()
-            .min_h(px(240.))
-            .overflow_y_scroll()
-            .p_3()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.surface_dark))
-            .font_family("Menlo")
-            .text_xs()
-            .when_some(scroll, |d, s| d.track_scroll(&s.handle))
-            .children(lines.iter().enumerate().map(|(ix, l)| {
-                // An empty line still takes a line's height.
-                let line = if l.is_empty() { " ".to_owned() } else { (*l).to_owned() };
-                div().child(StyledText::new(line).with_highlights(by_line.remove(&ix).unwrap_or_default()))
-            }));
+        // Columns sized to what they hold; only the lines in view are drawn.
+        let time_w = rows.iter().map(|r| r.0.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 220.));
+        let source_w = rows.iter().take(2000).map(|r| r.1.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 240.));
+        let by_line = Rc::new(RefCell::new(by_line));
+        let list_rows = rows.clone();
+        let list = uniform_list(gpui::SharedString::from(format!("x-{}-log", key.1)), count_lines, move |range, _, _| {
+            range
+                .map(|ix| {
+                    let (time, source, message, status) = &list_rows[ix];
+                    let color = match status {
+                        Some(Status::Error) => p.danger,
+                        Some(Status::Warning) => p.amber,
+                        _ => p.text,
+                    };
+                    // An empty line still takes a line's height.
+                    let message = if message.is_empty() { " ".to_owned() } else { message.clone() };
+                    div()
+                        .flex()
+                        .gap_3()
+                        .px_3()
+                        .whitespace_nowrap()
+                        .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().text_color(rgb(p.muted)).child(time.clone())))
+                        .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.muted)).child(source.clone())))
+                        .child(div().text_color(rgb(color)).child(StyledText::new(message).with_highlights(by_line.borrow_mut().remove(&ix).unwrap_or_default())))
+                })
+                .collect()
+        })
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .flex_1()
+        .py_2()
+        .when_some(scroll, |d, s| d.track_scroll(s.handle.clone()));
+        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().child(list);
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }

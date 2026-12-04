@@ -312,7 +312,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get nodes -o json') echo '{{\"items\":[{{\"metadata\":{{\"name\":\"n1\"}},\"status\":{{\"conditions\":[{{\"type\":\"Ready\",\"status\":\"True\"}}]}}}}]}}' ;;\n  *'get events'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"e1\",\"namespace\":\"default\"}},\"type\":\"Warning\",\"reason\":\"BackOff\",\"message\":\"Back-off restarting\",\"involvedObject\":{{\"kind\":\"Pod\",\"name\":\"web-1\"}}}}]}}' ;;\n  *'get deployments'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"shop\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":3}},\"status\":{{\"readyReplicas\":1}}}}]}}' ;;\n  *'get secrets'*'--no-headers') echo 'default db-pass Opaque 2026-12-01T00:00:00Z' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display(),
             expired = bin.join("expired").display()
         );
@@ -346,16 +346,29 @@ mod tests {
         assert!(tree.contains(r#""type":"cards""#) && tree.contains(r#""id":"local""#) && tree.contains(r#""id":"ssh:p1""#) && tree.contains(r#""id":"ssh:p3""#), "{tree}");
         assert!(!tree.contains("ssh:p2") && !tree.contains("172.24") && !tree.contains("root"), "only allowed profiles, and never their address or user: {tree}");
 
-        // Connecting checks the server, kubectl and the cluster, then shows the pods.
+        // Connecting checks the server, kubectl and the cluster, then shows the overview.
         ev("servers", "local");
         let tree = view();
-        assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains(r#""type":"split""#) && tree.contains("← Servers"), "{tree}");
-        // The namespace's logs show at once: every pod, in time order, each line naming its pod.
-        assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods in default"), "{tree}");
-        assert!(tree.contains(r"12-04 10:00:00 api-1/api api says\n12-04 10:00:01 web-1/web web says"), "{tree}");
-        ev("pods", "web-1");
+        assert!(tree.contains(r#""type":"nav""#) && tree.contains("Overview · all namespaces") && tree.contains("1 of 1 ready") && tree.contains("1 failing") && tree.contains("Back-off restarting") && tree.contains("← Servers"), "{tree}");
+        // Each section lists its kind; secrets by name and type only.
+        ev("nav", "deployments");
+        assert!(view().contains(r#""cells":["shop","1/3","0","0","-","default"]"#), "{}", view());
+        ev("nav", "secrets");
+        assert!(view().contains(r#""cells":["db-pass","Opaque","#), "{}", view());
+        ev("namespace", "default");
+        ev("nav", "pods");
         let tree = view();
-        assert!(tree.contains("12-04 10:00:02 line two") && tree.contains(r#""search":"Search pods""#), "logs open after picking a pod: {tree}");
+        assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains(r#""search":"Search Pods""#), "{tree}");
+        // The logs of a namespace: every pod, in time order, the time and pod in their own columns.
+        ev("nav", "logs");
+        let tree = view();
+        assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods in default"), "{tree}");
+        assert!(tree.contains(r#"{"time":"2026-12-04 10:00:00","source":"api-1/api","text":"api says"},{"time":"2026-12-04 10:00:01","source":"web-1/web","text":"web says"}"#), "{tree}");
+        // A pod in the table opens its own log tab.
+        ev("nav", "pods");
+        ev("resources", "default/web-1");
+        let tree = view();
+        assert!(tree.contains(r#""text":"line two""#) && tree.contains(r#""label":"web-1""#) && tree.contains(r#""selected":"2""#), "{tree}");
         ev("window", "Last hour");
         ev("from", r#"{"time":"tomorrow; id"}"#);
         assert!(view().contains("Type the time as"), "a bad time is refused");
@@ -364,13 +377,15 @@ mod tests {
         ev("tick", "");
         let tree = view();
         assert!(tree.contains("line three") && tree.matches("line two").count() == 1, "a tick adds new lines once: {tree}");
-        // Tabs: a new one shows all pods again, the first keeps its pod; closing goes back.
+        // Tabs: a new one shows all pods again, the pod's keeps its log; closing goes back.
         ev("tabs-add", "");
         let tree = view();
-        assert!(tree.contains(r#""label":"web-1""#) && tree.contains(r#""selected":"2""#) && tree.contains("web says"), "{tree}");
-        ev("tabs", "1");
-        assert!(view().contains("line three"), "the first tab kept its pod's log");
-        ev("tabs-close", "1");
+        assert!(tree.contains(r#""label":"web-1""#) && tree.contains(r#""selected":"3""#) && tree.contains("web says"), "{tree}");
+        ev("tabs", "2");
+        assert!(view().contains("line three"), "the pod's tab kept its log");
+        ev("pod", "All pods");
+        assert!(view().contains("web says"), "the pod select goes back to every pod");
+        ev("tabs-close", "2");
         let tree = view();
         assert!(!tree.contains(r#""label":"web-1""#) && tree.contains("web says"), "{tree}");
         ev("back", "");
@@ -403,7 +418,7 @@ mod tests {
         let ran = std::fs::read_to_string(&calls).unwrap();
         assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ") || l.contains("version ")), "only reading commands ran:\n{ran}");
         assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
-        assert!(ran.contains("rancher.yaml --context rancher-prod --namespace default get pods") && ran.contains("--context prod version -o json --request-timeout=10s"), "{ran}");
+        assert!(ran.contains("rancher.yaml --context rancher-prod get pods --all-namespaces -o json") && ran.contains("--context prod version -o json --request-timeout=10s"), "{ran}");
 
         // An SSH profile, over Portix's SSH (in tests, `sh` on this computer):
         // its saved password is read from the keychain; nothing of it shows.
@@ -417,7 +432,7 @@ mod tests {
         ev("retry", "");
         assert_eq!(keychain::READS.load(std::sync::atomic::Ordering::SeqCst), 1, "the keychain is asked once, not for every command");
         let tree = view();
-        assert!(tree.contains("edge") && tree.contains(r#""selected":"prod""#) && tree.contains("web-1"), "{tree}");
+        assert!(tree.contains("edge") && tree.contains(r#""selected":"prod""#) && tree.contains("Pod/web-1"), "{tree}");
         assert!(!tree.contains("172.24") && !tree.contains("pw one") && !tree.contains("root"), "neither the address, user nor password shows");
         assert!(!std::fs::read_to_string(&data).unwrap().contains("pw one"), "the password is not in the settings");
         ev("back", "");
