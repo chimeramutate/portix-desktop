@@ -38,6 +38,9 @@ const LOG: &str = "\u{0}log";
 /// How often a live log asks for new lines.
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 
+/// A place in a log: (line, byte in its message).
+type LogAt = (usize, usize);
+
 /// Where a log is scrolled to.
 struct LogScroll {
     handle: UniformListScrollHandle,
@@ -66,9 +69,10 @@ pub struct Pages {
     scrolls: HashMap<Key, LogScroll>,
     /// What a view's log copied last, said beside its find bar.
     copied: HashMap<Key, String>,
-    /// The log lines picked, as (first pressed, last dragged over), and the
-    /// view whose log is being dragged across.
-    picked: HashMap<Key, (usize, usize)>,
+    /// What is picked in a log, from where the mouse was pressed to where it
+    /// is, each as (line, byte in its message), and the view whose log is
+    /// being dragged across.
+    picked: HashMap<Key, (LogAt, LogAt)>,
     dragging: Option<Key>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
@@ -112,6 +116,21 @@ fn local_time(time: &str) -> String {
 /// A log line as copied: its columns, separated by spaces.
 fn copy_line(l: &LogLine) -> String {
     [local_time(&l.time), l.level.clone(), l.source.clone(), l.text.clone()].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// What a log pick copies, and how to say it: some text of one line, the
+/// whole line for a click, or whole lines with their columns.
+fn picked_text(lines: &[LogLine], a: LogAt, b: LogAt) -> (String, String) {
+    let last = lines.len().saturating_sub(1);
+    if a.0 == b.0 && a.1 != b.1 {
+        let text = lines.get(a.0).and_then(|l| l.text.get(a.1.min(b.1)..a.1.max(b.1))).unwrap_or_default().to_owned();
+        let said = format!("Copied {} characters", text.chars().count());
+        return (text, said);
+    }
+    let range = a.0.min(b.0).min(last)..=a.0.max(b.0).min(last);
+    let picked: Vec<String> = lines.get(range).unwrap_or_default().iter().map(copy_line).collect();
+    let said = if picked.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", picked.len()) };
+    (picked.join("\n"), said)
 }
 
 /// Width for a column of `chars` characters of small text, within bounds.
@@ -613,12 +632,13 @@ impl Workspace {
     /// A list of sections in groups, like a cluster browser's side bar.
     #[allow(clippy::too_many_arguments)]
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col().gap_4().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
+        div().flex().flex_col().gap_3().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(1.))
-                .when(!group.label.is_empty(), |d| d.child(div().px_3().pb(px(6.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.muted)).child(group.label.to_uppercase())))
+                .when(g > 0, |d| d.pt_3().border_t_1().border_color(rgb(p.border)))
+                .when(!group.label.is_empty(), |d| d.child(div().px_3().pb(px(6.)).text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(rgb(p.text)).child(group.label.to_uppercase())))
                 .children(group.items.iter().enumerate().map(|(i, item)| {
                     let on = selected == Some(item.id.as_str());
                     let (k, nid, value) = (key.clone(), id.to_owned(), item.id.clone());
@@ -836,7 +856,7 @@ impl Workspace {
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))))
             .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(rgb(p.muted)).child(if copied.is_empty() { "Click a line, or drag across lines, to copy".to_owned() } else { copied }))
+            .child(div().text_xs().text_color(rgb(p.muted)).child(if copied.is_empty() { "Drag over text or lines to copy; click copies the line".to_owned() } else { copied }))
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), "Copy all").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
@@ -849,7 +869,8 @@ impl Workspace {
         let source_w = rows.iter().take(2000).map(|r| r.source.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 260.));
         let by_line = Rc::new(RefCell::new(by_line));
         let (list_rows, this, list_key) = (rows.clone(), cx.entity().downgrade(), key.clone());
-        let picked = pages.picked.get(key).map(|&(a, b)| a.min(b)..=a.max(b));
+        let picked = pages.picked.get(key).copied();
+        let pick_bg = gpui::rgba((p.accent << 8) | 0x55);
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
         let list = uniform_list(list_id.clone(), count_lines, move |range, _, _| {
             range
@@ -865,7 +886,21 @@ impl Workspace {
                     let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
                     let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
                     let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
-                    let on = picked.as_ref().is_some_and(|r| r.contains(&ix));
+                    // Several lines picked: whole rows; text in one line: just that text.
+                    let (on, text_pick) = match picked {
+                        Some((a, b)) if a.0 != b.0 => ((a.0.min(b.0)..=a.0.max(b.0)).contains(&ix), None),
+                        Some((a, b)) if a.0 == ix && a.1 != b.1 => (false, Some(a.1.min(b.1)..a.1.max(b.1).min(message.len()))),
+                        _ => (false, None),
+                    };
+                    let highlights = match text_pick {
+                        Some(r) => vec![(r, HighlightStyle { background_color: Some(pick_bg.into()), ..Default::default() })],
+                        None => by_line.borrow_mut().remove(&ix).unwrap_or_default(),
+                    };
+                    let styled = StyledText::new(message.clone()).with_highlights(highlights);
+                    let layout = styled.layout().clone();
+                    let (at_down, at_move) = (layout.clone(), layout);
+                    let len = message.len();
+                    let at = move |l: &gpui::TextLayout, pos| l.index_for_position(pos).unwrap_or_else(|i| i).min(len);
                     let hover = p.selected_soft;
                     div()
                         .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
@@ -895,14 +930,16 @@ impl Workspace {
                             }))
                         })
                         .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.cyan)).child(line.source.clone())))
-                        .child(div().text_color(rgb(text_color)).child(StyledText::new(message).with_highlights(by_line.borrow_mut().remove(&ix).unwrap_or_default())))
-                        // Press on a line and drag, or Shift+click, to pick lines; letting
-                        // go copies them, one line for a plain click.
+                        .child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled))
+                        // Press and drag within a line's text to pick some of it, or across
+                        // lines (or Shift+click) to pick them; letting go copies what is
+                        // picked, the whole line for a plain click.
                         .on_mouse_down(gpui::MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
+                            let here = (ix, at(&at_down, ev.position));
                             let _ = this_down.update(cx, |this, cx| {
                                 let pages = &mut this.extensions.pages;
-                                let anchor = if ev.modifiers.shift { pages.picked.get(&k_down).map_or(ix, |p| p.0) } else { ix };
-                                pages.picked.insert(k_down.clone(), (anchor, ix));
+                                let anchor = if ev.modifiers.shift { pages.picked.get(&k_down).map_or(here, |p| p.0) } else { here };
+                                pages.picked.insert(k_down.clone(), (anchor, here));
                                 pages.dragging = Some(k_down.clone());
                                 cx.notify();
                             });
@@ -911,10 +948,11 @@ impl Workspace {
                             if ev.pressed_button != Some(gpui::MouseButton::Left) {
                                 return;
                             }
+                            let here = (ix, at(&at_move, ev.position));
                             let _ = this_move.update(cx, |this, cx| {
                                 let pages = &mut this.extensions.pages;
-                                if pages.dragging.as_ref() == Some(&k_move) && let Some(p) = pages.picked.get_mut(&k_move) && p.1 != ix {
-                                    p.1 = ix;
+                                if pages.dragging.as_ref() == Some(&k_move) && let Some(p) = pages.picked.get_mut(&k_move) && p.1 != here {
+                                    p.1 = here;
                                     cx.notify();
                                 }
                             });
@@ -926,10 +964,9 @@ impl Workspace {
                                 pages.picked.get(&k_up).copied()
                             });
                             let Ok(Some((a, b))) = picked else { return };
-                            let lines: Vec<String> = all[a.min(b)..=a.max(b).min(all.len() - 1)].iter().map(copy_line).collect();
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+                            let (copy, said) = picked_text(&all, a, b);
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy));
                             let _ = this_up.update(cx, |this, cx| {
-                                let said = if lines.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", lines.len()) };
                                 this.extensions.pages.copied.insert(k_up.clone(), said);
                                 cx.notify();
                             });
@@ -1016,6 +1053,16 @@ mod tests {
         assert_eq!(matching_options(&o, " SYSTEM "), [(2, "kube-system".to_owned()), (3, "cattle-system".to_owned())]);
         assert_eq!(matching_options(&o, "").len(), 4);
         assert!(matching_options(&o, "nope").is_empty());
+    }
+
+    #[test]
+    fn a_log_pick_copies_text_a_line_or_lines() {
+        let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None };
+        let lines = [l("connected to db"), l("ready")];
+        assert_eq!(picked_text(&lines, (0, 13), (0, 3)), ("nected to".to_owned(), "Copied 9 characters".to_owned()), "backwards drags work");
+        assert_eq!(picked_text(&lines, (0, 4), (0, 4)).0, "INFO connected to db", "a click copies the line");
+        assert_eq!(picked_text(&lines, (1, 0), (0, 2)), ("INFO connected to db\nINFO ready".to_owned(), "Copied 2 lines".to_owned()));
+        assert_eq!(picked_text(&lines, (5, 0), (9, 0)).0, "INFO ready", "lines gone since are left out");
     }
 
     #[test]
