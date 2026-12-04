@@ -53,6 +53,9 @@ struct LogScroll {
     first: RefCell<String>,
     /// The match last scrolled to, as "index:query".
     target: RefCell<String>,
+    /// A match to bring into view once its line is laid out: (line, byte).
+    /// A long line wraps, and only then is it known how far down the match is.
+    aim: Rc<Cell<Option<LogAt>>>,
 }
 
 #[derive(Default)]
@@ -296,7 +299,7 @@ impl Workspace {
                         })
                         .detach();
                         if k.1 == LOG {
-                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lines: Cell::new(0), first: RefCell::default(), target: RefCell::default() });
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lines: Cell::new(0), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
                     }
@@ -413,10 +416,102 @@ impl Workspace {
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
     }
 
+    /// A dropdown with its label: above it, or beside it in a row of controls.
+    #[allow(clippy::too_many_arguments)]
+    fn select(&self, key: &Key, id: &str, label: &str, options: &[String], selected: Option<&str>, inline: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.to_owned()));
+        // More than a screenful gets a search box; Enter picks the first match.
+        let many = options.len() > 8;
+        let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.to_owned(), id.to_owned(), options.to_vec());
+        let search = self.extensions.pages.select_search.clone().filter(|_| open && many).map(|input| {
+            let query = input.read(cx).text();
+            let first = matching_options(options, &query).first().map(|(i, _)| *i);
+            let (k, sid, opts) = (key.clone(), id.to_owned(), options.to_vec());
+            let el = div()
+                .key_context("FindBox")
+                .on_action(cx.listener(move |this, _: &PathGo, _, cx| {
+                    this.extensions.pages.open_select = None;
+                    this.extensions.pages.select_search = None;
+                    match first.and_then(|i| opts.get(i)) {
+                        Some(v) => this.extension_call(k.clone(), Some((sid.clone(), v.clone())), cx),
+                        None => cx.notify(),
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &FindClose, _, cx| {
+                    this.extensions.pages.open_select = None;
+                    this.extensions.pages.select_search = None;
+                    cx.notify();
+                }))
+                .child(input)
+                .into_any_element();
+            (el, query)
+        });
+        let list = floating_dropdown_search(
+            p,
+            &format!("x-{}-{id}", key.1),
+            selected.unwrap_or("Choose\u{2026}"),
+            open,
+            options.to_vec(),
+            search,
+            cx.listener(move |this: &mut Workspace, _: &(), window, cx| {
+                let pages = &mut this.extensions.pages;
+                let target = (k1.clone(), id1.clone());
+                let opening = pages.open_select.as_ref() != Some(&target);
+                pages.open_select = opening.then_some(target);
+                pages.select_search = None;
+                if opening && many {
+                    let input = cx.new(|cx| TextInput::new(false, cx));
+                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    window.focus(&input.focus_handle(cx));
+                    this.extensions.pages.select_search = Some(input);
+                }
+                cx.notify();
+            })
+            .into_unit(),
+            cx.listener(move |this: &mut Workspace, ix: &usize, _, cx| {
+                this.extensions.pages.open_select = None;
+                this.extensions.pages.select_search = None;
+                if let Some(v) = opts.get(*ix) {
+                    this.extension_call(k2.clone(), Some((id2.clone(), v.clone())), cx);
+                }
+            })
+            .into_arg(),
+        );
+        if inline {
+            // In a row of controls: the label beside it, one line for the row.
+            return div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_sm().text_color(rgb(p.muted)).child(label.to_owned()))
+                .child(div().min_w(px(160.)).max_w(px(360.)).child(list))
+                .into_any_element();
+        }
+        // A column, like a split's side, stretches it.
+        div()
+            .min_w(px(220.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.to_owned()))
+            .child(list)
+            .into_any_element()
+    }
+
     fn ext_node(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         match node {
             Node::Column { children } => div().flex().flex_col().gap_3().children(children.iter().map(|c| self.ext_node(key, c, p, cx))).into_any_element(),
-            Node::Row { children } => div().flex().flex_wrap().items_end().gap_2().children(children.iter().map(|c| self.ext_node(key, c, p, cx))).into_any_element(),
+            Node::Row { children } => div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_2()
+                .children(children.iter().map(|c| match c {
+                    Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), true, p, cx),
+                    c => self.ext_node(key, c, p, cx),
+                }))
+                .into_any_element(),
             Node::Text { text, style } => {
                 let t = div().child(text.clone());
                 match style {
@@ -482,75 +577,7 @@ impl Workspace {
                     .child(div().flex().child(send_button))
                     .into_any_element()
             }
-            Node::Select { id, label, options, selected } => {
-                let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.clone()));
-                // More than a screenful gets a search box; Enter picks the first match.
-                let many = options.len() > 8;
-                let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.clone(), id.clone(), options.clone());
-                let search = self.extensions.pages.select_search.clone().filter(|_| open && many).map(|input| {
-                    let query = input.read(cx).text();
-                    let first = matching_options(options, &query).first().map(|(i, _)| *i);
-                    let (k, sid, opts) = (key.clone(), id.clone(), options.clone());
-                    let el = div()
-                        .key_context("FindBox")
-                        .on_action(cx.listener(move |this, _: &PathGo, _, cx| {
-                            this.extensions.pages.open_select = None;
-                            this.extensions.pages.select_search = None;
-                            match first.and_then(|i| opts.get(i)) {
-                                Some(v) => this.extension_call(k.clone(), Some((sid.clone(), v.clone())), cx),
-                                None => cx.notify(),
-                            }
-                        }))
-                        .on_action(cx.listener(|this, _: &FindClose, _, cx| {
-                            this.extensions.pages.open_select = None;
-                            this.extensions.pages.select_search = None;
-                            cx.notify();
-                        }))
-                        .child(input)
-                        .into_any_element();
-                    (el, query)
-                });
-                let list = floating_dropdown_search(
-                    p,
-                    &format!("x-{}-{id}", key.1),
-                    selected.as_deref().unwrap_or("Choose\u{2026}"),
-                    open,
-                    options.clone(),
-                    search,
-                    cx.listener(move |this: &mut Workspace, _: &(), window, cx| {
-                        let pages = &mut this.extensions.pages;
-                        let target = (k1.clone(), id1.clone());
-                        let opening = pages.open_select.as_ref() != Some(&target);
-                        pages.open_select = opening.then_some(target);
-                        pages.select_search = None;
-                        if opening && many {
-                            let input = cx.new(|cx| TextInput::new(false, cx));
-                            cx.observe(&input, |_, _, cx| cx.notify()).detach();
-                            window.focus(&input.focus_handle(cx));
-                            this.extensions.pages.select_search = Some(input);
-                        }
-                        cx.notify();
-                    })
-                    .into_unit(),
-                    cx.listener(move |this: &mut Workspace, ix: &usize, _, cx| {
-                        this.extensions.pages.open_select = None;
-                        this.extensions.pages.select_search = None;
-                        if let Some(v) = opts.get(*ix) {
-                            this.extension_call(k2.clone(), Some((id2.clone(), v.clone())), cx);
-                        }
-                    })
-                    .into_arg(),
-                );
-                // At least 220 wide in a row; a column, like a split's side, stretches it.
-                div()
-                    .min_w(px(220.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.clone()))
-                    .child(list)
-                    .into_any_element()
-            }
+            Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
             Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
             Node::Log { text, lines, columns, .. } => self.log(key, text, lines, columns, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
@@ -858,12 +885,13 @@ impl Workspace {
             }
             if query.is_empty() {
                 s.target.borrow_mut().clear();
-            } else if let Some((line, _)) = matches.get(current) {
+            } else if let Some((line, range)) = matches.get(current) {
                 let target = format!("{current}:{query}");
                 if *s.target.borrow() != target {
                     // Straight to the line, two lines above it showing: reveal
                     // works from heights, and lines not drawn yet have none.
-                    s.handle.scroll_to(gpui::ListOffset { item_ix: line.saturating_sub(2), offset_in_item: px(0.) });
+                    s.handle.scroll_to(gpui::ListOffset { item_ix: *line, offset_in_item: px(0.) });
+                    s.aim.set(Some((*line, range.start)));
                     *s.target.borrow_mut() = target;
                 }
             }
@@ -919,7 +947,7 @@ impl Workspace {
                     .child(div().min_w(px(72.)).text_sm().text_color(rgb(p.muted)).child(count)),
             )
             .child(div().flex_1())
-            .child(div().text_sm().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag over text or lines to copy; click copies the line".to_owned() } else { copied }))
+            .child(div().text_sm().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
             .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
@@ -938,6 +966,7 @@ impl Workspace {
         let pick_bg = gpui::rgba((p.accent << 8) | 0x55);
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
         let state = scroll.map_or_else(|| ListState::new(count_lines, ListAlignment::Bottom, px(600.)), |s| s.handle.clone());
+        let (aim, aim_list) = (scroll.map(|s| s.aim.clone()), state.clone());
         let list = list(state, move |ix, _, _| {
             let line = &list_rows[ix];
             let tone = line.status.map(|s| status_color(p, s));
@@ -964,7 +993,11 @@ impl Workspace {
             };
             let styled = StyledText::new(message.clone()).with_highlights(highlights);
             let layout = styled.layout().clone();
-            let (at_down, at_move) = (layout.clone(), layout);
+            let (at_down, at_move) = (layout.clone(), layout.clone());
+            // The match to bring into view is in this line: once laid out, scroll
+            // so its own row of text shows, with two rows above it.
+            let aim_here = aim.clone().filter(|a| a.get().is_some_and(|(l, _)| l == ix));
+            let aim_list = aim_list.clone();
             let len = message.len();
             let at = move |l: &gpui::TextLayout, pos| l.index_for_position(pos).unwrap_or_else(|i| i).min(len);
             let hover = p.selected_soft;
@@ -1011,7 +1044,17 @@ impl Workspace {
                 })
                 .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().min_w_0().text_color(rgb(p.muted)).child(line.source.clone())))
                 // The message wraps in the room left.
-                .child(div().flex_1().min_w_0().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled))
+                .child(div().flex_1().min_w_0().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
+                    d.on_children_prepainted(move |bounds, window, _| {
+                        let (Some(text), Some((_, at))) = (bounds.first(), aim.take()) else { return };
+                        let Some(pos) = layout.position_for_index(at) else { return };
+                        let down = pos.y - text.origin.y + px(4.) - px(36.);
+                        if down > px(0.) {
+                            aim_list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: down });
+                            window.refresh();
+                        }
+                    })
+                }))
                 // Press and drag within a line's text to pick some of it, or across
                 // lines (or Shift+click) to pick them; letting go copies what is
                 // picked, the whole line for a plain click.
