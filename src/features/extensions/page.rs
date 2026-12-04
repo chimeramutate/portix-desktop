@@ -882,9 +882,11 @@ impl Workspace {
                 .map(|ix| {
                     let line = &list_rows[ix];
                     let tone = line.status.map(|s| status_color(p, s));
-                    let text_color = match line.status {
-                        Some(Status::Error) => p.danger,
-                        Some(Status::Warning) => p.amber,
+                    // The badge, the bar and the tint say the level; the message stays
+                    // readable. Without a badge, the colour is the only sign.
+                    let text_color = match (line.status, line.level.is_empty()) {
+                        (Some(Status::Error), true) => p.danger,
+                        (Some(Status::Warning), true) => p.amber,
                         _ => p.text,
                     };
                     // An empty line still takes a line's height.
@@ -923,7 +925,7 @@ impl Workspace {
                         })
                         .whitespace_nowrap()
                         .cursor_pointer()
-                        .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x1a)))
+                        .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x14)))
                         .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
                         .hover(move |h| h.bg(rgb(hover)))
                         .when(on, |d| d.bg(rgb(p.selected)))
@@ -934,7 +936,7 @@ impl Workspace {
                                 d.child(div().px_1().rounded(px(3.)).bg(gpui::rgba((c << 8) | 0x24)).text_color(rgb(c)).child(line.level.clone()))
                             }))
                         })
-                        .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.cyan)).child(line.source.clone())))
+                        .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.muted)).child(line.source.clone())))
                         .child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled))
                         // Press and drag within a line's text to pick some of it, or across
                         // lines (or Shift+click) to pick them; letting go copies what is
