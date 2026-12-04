@@ -227,7 +227,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'rancher-c-m-abc12.yaml config current-context') echo prod ;;\n  *'rancher-c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display()
         );
         let kubectl = bin.join("kubectl");
@@ -264,57 +264,73 @@ mod tests {
         r.event("pods", "tick", "").blocking_recv().unwrap().unwrap();
         let tree = r.render("pods").blocking_recv().unwrap().unwrap();
         assert!(tree.contains("line three") && tree.matches("line two").count() == 1, "a tick adds new lines once: {tree}");
-        // A kubeconfig file: kubectl reads it, Portix keeps its path, its context joins the list.
-        let rancher = bin.join("rancher.yaml");
-        std::fs::write(&rancher, "apiVersion: v1\n").unwrap();
-        r.event("pods", "add-kubeconfig", &rancher.to_string_lossy()).blocking_recv().unwrap().unwrap();
-        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
-        assert!(tree.contains("rancher-prod (rancher.yaml)") && tree.contains("Remove rancher.yaml"), "{tree}");
-        assert!(!tree.contains(&bin.to_string_lossy().to_string()), "the view shows the file name, never its full path");
+        // A kubeconfig file connection: kubectl reads it, Portix keeps its path, only its name shows.
+        let ev = |id: &str, v: &str| r.event("pods", id, v).blocking_recv().unwrap().unwrap();
+        let view = || r.render("pods").blocking_recv().unwrap().unwrap();
+        let kubeconfig = bin.join("rancher.yaml");
+        std::fs::write(&kubeconfig, "apiVersion: v1\n").unwrap();
+        ev("new", "");
+        ev("pick-file", &kubeconfig.to_string_lossy());
+        assert!(view().contains("rancher.yaml"), "the chosen file's name shows in the form");
+        ev("new-file", r#"{"name":"staging-file"}"#);
+        let tree = view();
+        assert!(tree.contains(r#""id":"staging-file""#) && tree.contains("rancher-prod") && tree.contains("Remove connection"), "{tree}");
+        assert!(!tree.contains(&bin.to_string_lossy().to_string()), "the view never shows the full path");
         assert!(std::fs::read_to_string(&data).unwrap().contains("rancher.yaml"), "the path is in the extension's settings");
-        r.event("pods", "add-kubeconfig", &bin.join("broken.yaml").to_string_lossy()).blocking_recv().unwrap().unwrap();
-        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("is not a kubeconfig kubectl can read"));
+        ev("new", "");
+        ev("new-file", r#"{"name":"STAGING-FILE"}"#);
+        assert!(view().contains("already a connection"), "names are unique");
+        ev("pick-file", &bin.join("broken.yaml").to_string_lossy());
+        ev("new-file", r#"{"name":"broken"}"#);
+        assert!(view().contains("Could not connect: error: invalid configuration"));
+        ev("cancel", "");
 
-        // A fresh start remembers the file.
+        // A fresh start lists the saved connection.
         let again = Runner::start("kubernetes", wasm.clone(), pkg.manifest.capabilities.clone(), data.clone());
-        assert!(again.render("pods").blocking_recv().unwrap().unwrap().contains("rancher-prod (rancher.yaml)"));
+        assert!(again.render("pods").blocking_recv().unwrap().unwrap().contains(r#""id":"staging-file""#));
 
         let ran = std::fs::read_to_string(&calls).unwrap();
         assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ")), "only reading commands ran:\n{ran}");
         assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
-        assert!(ran.contains("--kubeconfig") && ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
+        assert!(ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
 
-        // kubectl on a server through ssh: keys only, plain words only.
-        r.event("pods", "ssh-form", r#"{"host":"myserver"}"#).blocking_recv().unwrap().unwrap();
-        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
-        assert!(tree.contains("prod (via myserver)") && tree.contains("Remove myserver"), "{tree}");
-        r.event("pods", "ssh-form", r#"{"host":"-oProxyCommand=sh"}"#).blocking_recv().unwrap().unwrap();
-        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("cannot start with -"));
-        r.event("pods", "ssh-form", r#"{"host":"deny"}"#).blocking_recv().unwrap().unwrap();
-        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("Permission denied (publickey)"));
+        // An SSH server: keys only, plain words only, and the host never shows.
+        ev("new", "");
+        ev("kind", "SSH server");
+        ev("new-ssh", r#"{"name":"x","host":"-oProxyCommand=sh"}"#);
+        assert!(view().contains("cannot start with -"));
+        ev("new-ssh", r#"{"name":"y","host":"deny"}"#);
+        assert!(view().contains("Permission denied (publickey)"));
+        ev("new-ssh", r#"{"name":"edge","host":"deploy@myserver"}"#);
+        let tree = view();
+        assert!(tree.contains(r#""id":"edge""#) && tree.contains("SSH server") && !tree.contains("myserver"), "{tree}");
         let ran = std::fs::read_to_string(&calls).unwrap();
-        assert!(ran.contains("ssh -o BatchMode=yes -o ConnectTimeout=10 myserver -- kubectl config get-contexts -o name"), "{ran}");
+        assert!(ran.contains("ssh -o BatchMode=yes -o ConnectTimeout=10 deploy@myserver -- kubectl config get-contexts -o name"), "{ran}");
         assert!(!ran.contains("ProxyCommand"), "an option in place of the host never reaches ssh");
 
         // Rancher: the token lists clusters, then sits in a private kubeconfig per cluster.
-        r.event("pods", "rancher-form", r#"{"url":"https://rancher.example.com/","token":"token-abc12:SECRETsecret"}"#).blocking_recv().unwrap().unwrap();
-        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
-        assert!(tree.contains("prod (Rancher)") && tree.contains("Log out of Rancher"), "{tree}");
+        ev("new", "");
+        ev("kind", "Rancher");
+        ev("new-rancher", r#"{"name":"ranch","url":"https://rancher.example.com/","token":"token-abc12:SECRETsecret"}"#);
+        let tree = view();
+        assert!(tree.contains(r#""id":"ranch""#) && tree.contains(r#""selected":"prod""#), "{tree}");
         assert!(!tree.contains("SECRETsecret"), "the token is never on screen");
         let files_dir = crate::infra::extensions::files_dir(&data);
-        let cluster_file = files_dir.join("rancher-c-m-abc12.yaml");
+        let cluster_file = files_dir.join("rancher-ranch-c-m-abc12.yaml");
         let kc = std::fs::read_to_string(&cluster_file).unwrap();
         assert!(kc.contains("https://rancher.example.com/k8s/clusters/c-m-abc12") && kc.contains("token-abc12:SECRETsecret"), "{kc}");
         assert_eq!(std::fs::metadata(&cluster_file).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(!files_dir.join("rancher-api.yaml").exists(), "the login file is gone after listing clusters");
-        r.event("pods", "rancher-logout", "").blocking_recv().unwrap().unwrap();
-        assert!(!cluster_file.exists(), "logging out deletes the token");
-        assert!(!r.render("pods").blocking_recv().unwrap().unwrap().contains("(Rancher)"));
+        ev("remove", "");
+        assert!(!cluster_file.exists(), "removing the connection deletes the token");
+        assert!(!view().contains(r#""id":"ranch""#));
 
         // Without the storage capability, nothing is kept.
         let caps: Vec<Capability> = pkg.manifest.capabilities.iter().filter(|c| **c != Capability::Storage).cloned().collect();
         let no_storage = Runner::start("kubernetes", wasm.clone(), caps, bin.join("other.json"));
-        no_storage.event("pods", "add-kubeconfig", &rancher.to_string_lossy()).blocking_recv().unwrap().unwrap();
+        for (id, v) in [("new", String::new()), ("pick-file", kubeconfig.to_string_lossy().into_owned()), ("new-file", r#"{"name":"a"}"#.to_owned())] {
+            no_storage.event("pods", id, &v).blocking_recv().unwrap().unwrap();
+        }
         assert!(no_storage.render("pods").blocking_recv().unwrap().unwrap().contains("may not keep settings"));
         assert!(!bin.join("other.json").exists());
 
