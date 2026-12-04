@@ -62,6 +62,8 @@ pub struct Pages {
     /// The match a view's log find bar is on.
     found: HashMap<Key, usize>,
     scrolls: HashMap<Key, LogScroll>,
+    /// What a view's log copied last, said beside its find bar.
+    copied: HashMap<Key, String>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
     /// A server's key an extension stopped at, for the user to trust or not.
@@ -93,6 +95,17 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
 /// What find searches in a log: the text, or each line's message.
 fn log_text(text: &str, lines: &[LogLine]) -> String {
     if lines.is_empty() { text.to_owned() } else { lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") }
+}
+
+/// A log line's time: an RFC 3339 one in local time with its day,
+/// `Tue 01 Dec 2026 10:23:48.813`; anything else as it is.
+fn local_time(time: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(time).map_or_else(|_| time.to_owned(), |t| t.with_timezone(&chrono::Local).format("%a %d %b %Y %H:%M:%S%.3f").to_string())
+}
+
+/// A log line as copied: its columns, separated by spaces.
+fn copy_line(l: &LogLine) -> String {
+    [local_time(&l.time), l.level.clone(), l.source.clone(), l.text.clone()].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Width for a column of `chars` characters of small text, within bounds.
@@ -167,6 +180,9 @@ impl Workspace {
     }
 
     fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) {
+        if !quiet {
+            self.extensions.pages.copied.remove(&key);
+        }
         let (ext, view) = key.clone();
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
         let capabilities = installed.manifest.capabilities.clone();
@@ -509,6 +525,7 @@ impl Workspace {
                     let (this, k, tid, rid) = (this.clone(), k.clone(), tid.clone(), r.id.clone());
                     div()
                         .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
+                        .w_full()
                         .flex()
                         .items_center()
                         .gap_3()
@@ -546,7 +563,7 @@ impl Workspace {
             .child(body)
             .when(none, |d| d.child(div().px_3().py_3().text_sm().text_color(rgb(p.muted)).child(format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()))));
         match (input, search) {
-            (Some(input), Some(label)) => div().flex_1().flex().flex_col().gap_2().child(field(p, label, input.into_any_element())).child(table),
+            (Some(input), Some(label)) => div().flex_1().flex().flex_col().gap_2().child(field(p, label, input.into_any_element()).max_w(px(360.))).child(table),
             _ => table,
         }
     }
@@ -710,11 +727,11 @@ impl Workspace {
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         let matches = find::find_in(&log_text(text, lines), &query);
         let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
-        // (time, source, message, status) per line; plain text has only messages.
-        let rows: Rc<Vec<(String, String, String, Option<Status>)>> = Rc::new(if lines.is_empty() {
-            text.lines().map(|l| (String::new(), String::new(), l.to_owned(), None)).collect()
+        // Plain text has only messages.
+        let rows: Rc<Vec<LogLine>> = Rc::new(if lines.is_empty() {
+            text.lines().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
         } else {
-            lines.iter().map(|l| (l.time.clone(), l.source.clone(), l.text.clone(), l.status)).collect()
+            lines.iter().map(|l| LogLine { time: local_time(&l.time), ..l.clone() }).collect()
         });
         let count_lines = rows.len();
         let scroll = pages.scrolls.get(key);
@@ -745,6 +762,8 @@ impl Workspace {
             n => format!("{} of {n}{}", current + 1, if n == find::MAX_MATCHES { "+" } else { "" }),
         };
         let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
+        let (copy_key, copy_lines) = (key.clone(), rows.clone());
+        let copied = pages.copied.get(key).cloned().unwrap_or_default();
         let bar = div()
             .key_context("FindBar")
             .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
@@ -760,42 +779,83 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_2()
+            .child(div().text_xs().text_color(rgb(p.muted)).child("Find"))
             .children(input.map(|i| div().w(px(260.)).child(i)))
-            .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-prev", key.1)), "Previous").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
-            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))));
-        // Columns sized to what they hold; only the lines in view are drawn.
-        let time_w = rows.iter().map(|r| r.0.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 220.));
-        let source_w = rows.iter().take(2000).map(|r| r.1.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 240.));
+            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))))
+            .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
+            .child(div().flex_1())
+            .child(div().text_xs().text_color(rgb(p.muted)).child(if copied.is_empty() { "Click a line to copy it".to_owned() } else { copied }))
+            .child(small_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), "Copy all").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
+                this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {} lines", all.len()));
+                cx.notify();
+            })));
+        // Columns: time, level, source, message. Only the lines in view are drawn.
+        let time_w = rows.iter().map(|r| r.time.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 240.));
+        let level_w = rows.iter().any(|r| !r.level.is_empty()).then_some(56.);
+        let source_w = rows.iter().take(2000).map(|r| r.source.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 260.));
         let by_line = Rc::new(RefCell::new(by_line));
-        let list_rows = rows.clone();
-        let list = uniform_list(gpui::SharedString::from(format!("x-{}-log", key.1)), count_lines, move |range, _, _| {
+        let (list_rows, this, list_key) = (rows.clone(), cx.entity().downgrade(), key.clone());
+        let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
+        let list = uniform_list(list_id.clone(), count_lines, move |range, _, _| {
             range
                 .map(|ix| {
-                    let (time, source, message, status) = &list_rows[ix];
-                    let color = match status {
+                    let line = &list_rows[ix];
+                    let tone = line.status.map(|s| status_color(p, s));
+                    let text_color = match line.status {
                         Some(Status::Error) => p.danger,
                         Some(Status::Warning) => p.amber,
                         _ => p.text,
                     };
                     // An empty line still takes a line's height.
-                    let message = if message.is_empty() { " ".to_owned() } else { message.clone() };
+                    let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
+                    let (this, k, copy) = (this.clone(), list_key.clone(), copy_line(line));
+                    let hover = p.selected_soft;
                     div()
+                        .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
+                        .w_full()
                         .flex()
+                        .items_center()
                         .gap_3()
-                        .px_3()
+                        .pl_2()
+                        .pr_3()
+                        .py(px(3.))
+                        .border_l_2()
+                        .border_color(match line.status {
+                            Some(Status::Error | Status::Warning) => rgb(tone.unwrap_or(p.border)).into(),
+                            _ => gpui::rgba(0),
+                        })
                         .whitespace_nowrap()
-                        .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().text_color(rgb(p.muted)).child(time.clone())))
-                        .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.muted)).child(source.clone())))
-                        .child(div().text_color(rgb(color)).child(StyledText::new(message).with_highlights(by_line.borrow_mut().remove(&ix).unwrap_or_default())))
+                        .cursor_pointer()
+                        .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x1a)))
+                        .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
+                        .hover(move |h| h.bg(rgb(hover)))
+                        .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().text_color(rgb(p.muted)).child(line.time.clone())))
+                        .when_some(level_w, |d, w| {
+                            d.child(div().w(px(w)).flex_none().flex().when(!line.level.is_empty(), |d| {
+                                let c = tone.unwrap_or(p.muted);
+                                d.child(div().px_1().rounded(px(3.)).bg(gpui::rgba((c << 8) | 0x24)).text_color(rgb(c)).child(line.level.clone()))
+                            }))
+                        })
+                        .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.cyan)).child(line.source.clone())))
+                        .child(div().text_color(rgb(text_color)).child(StyledText::new(message).with_highlights(by_line.borrow_mut().remove(&ix).unwrap_or_default())))
+                        .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                            let _ = this.update(cx, |this, cx| {
+                                this.extensions.pages.copied.insert(k.clone(), "Copied the line".into());
+                                cx.notify();
+                            });
+                        })
                 })
                 .collect()
         })
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .flex_1()
-        .py_2()
+        .py_1()
         .when_some(scroll, |d, s| d.track_scroll(s.handle.clone()));
-        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().child(list);
+        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().child(list);
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }
@@ -851,6 +911,18 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 mod tests {
     use super::*;
     use portix_ui as ui;
+
+    #[test]
+    fn log_times_read_local_with_their_day_and_lines_copy_as_columns() {
+        let t = local_time("2026-12-01T10:23:48.813727169+07:00");
+        let want = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:23:48.813+07:00").unwrap().with_timezone(&chrono::Local).format("%a %d %b %Y %H:%M:%S%.3f").to_string();
+        assert_eq!(t, want);
+        assert_eq!(t.len(), "Tue 01 Dec 2026 10:23:48.813".len());
+        assert_eq!(local_time("12-04 10:00"), "12-04 10:00", "other text stays as it is");
+        let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error) };
+        assert_eq!(copy_line(&l), "x ERROR web-1/web db down");
+        assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
+    }
 
     #[test]
     fn colors_name_each_state() {

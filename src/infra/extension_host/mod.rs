@@ -363,7 +363,7 @@ mod tests {
         ev("nav", "logs");
         let tree = view();
         assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods in default"), "{tree}");
-        assert!(tree.contains(r#"{"time":"2026-12-04 10:00:00","source":"api-1/api","text":"api says"},{"time":"2026-12-04 10:00:01","source":"web-1/web","text":"web says"}"#), "{tree}");
+        assert!(tree.contains(r#"{"time":"2026-12-04T10:00:00.000000001Z","source":"api-1/api","text":"api says"},{"time":"2026-12-04T10:00:01.000000001Z","source":"web-1/web","text":"web says"}"#), "{tree}");
         // A pod in the table opens its own log tab.
         ev("nav", "pods");
         ev("resources", "default/web-1");
