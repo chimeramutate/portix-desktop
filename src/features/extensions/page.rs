@@ -598,7 +598,7 @@ impl Workspace {
                         .h(px(30.))
                         .rounded(px(6.))
                         .border_l_2()
-                        .border_color(if on { rgb(p.accent).into() } else { gpui::rgba(0) })
+                        .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
                         .cursor_pointer()
                         .text_sm()
                         .text_color(rgb(if on { p.text } else { p.muted }))
@@ -841,7 +841,7 @@ impl Workspace {
                         .py(px(3.))
                         .border_l_2()
                         .border_color(match line.status {
-                            Some(Status::Error | Status::Warning) => rgb(tone.unwrap_or(p.border)).into(),
+                            Some(Status::Error | Status::Warning) => rgb(tone.unwrap_or(p.border)),
                             _ => gpui::rgba(0),
                         })
                         .whitespace_nowrap()
