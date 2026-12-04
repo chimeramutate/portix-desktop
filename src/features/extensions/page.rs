@@ -583,7 +583,7 @@ impl Workspace {
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
-            Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
+            Node::Table { id, columns, rows, selected, search, checked } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
             Node::Log { text, lines, columns, .. } => self.log(key, text, lines, columns, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
@@ -611,9 +611,36 @@ impl Workspace {
         rows: &[ExtRow],
         selected: Option<&str>,
         search: Option<&str>,
+        checked: Option<&[String]>,
         p: &'static Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        // With checkboxes, a box in front of each row and one in the heading
+        // for all of them; a tick goes to the extension, not the row's click.
+        let ticks: Option<Rc<Vec<String>>> = checked.map(|c| Rc::new(c.to_vec()));
+        let all_ticked = checked.is_some_and(|c| !rows.is_empty() && rows.iter().all(|r| c.contains(&r.id)));
+        let tick_box = move |on: bool| {
+            div()
+                .size(px(16.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(if on { p.accent } else { p.border }))
+                .when(on, |d| d.bg(rgb(p.accent)).text_color(rgb(p.bg)).text_xs().child("\u{2713}"))
+        };
+        let tick = {
+            let (this, k, tid) = (cx.entity().downgrade(), key.clone(), format!("{id}-check"));
+            move |row: String| {
+                let (this, k, tid) = (this.clone(), k.clone(), tid.clone());
+                move |_: &ClickEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
+                    cx.stop_propagation();
+                    let _ = this.update(cx, |this, cx| this.extension_call(k.clone(), Some((tid.clone(), row.clone())), cx));
+                }
+            }
+        };
         let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         // The first column takes the room left; the others fit what they hold.
@@ -641,6 +668,7 @@ impl Workspace {
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
+            .when(ticks.is_some(), |d| d.child(div().id(gpui::SharedString::from(format!("x-{}-{id}-check-all", key.1))).cursor_pointer().child(tick_box(all_ticked)).on_click(tick(String::new()))))
             .children(columns.iter().enumerate().map(|(i, c)| cell(i).child(c.clone())));
         let shown: Rc<Vec<ExtRow>> = Rc::new(rows.iter().filter(|r| find::row_shown(&r.cells, &query)).cloned().collect());
         let none = shown.is_empty() && !rows.is_empty();
@@ -653,6 +681,7 @@ impl Workspace {
                 .map(|ix| {
                     let r = &shown[ix];
                     let on = sel.as_deref() == Some(r.id.as_str());
+                    let row_tick = ticks.as_ref().map(|t| (t.contains(&r.id), tick(r.id.clone())));
                     let (this, k, tid, rid) = (this.clone(), k.clone(), tid.clone(), r.id.clone());
                     div()
                         .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
@@ -666,6 +695,7 @@ impl Workspace {
                         .cursor_pointer()
                         .when(on, |d| d.bg(rgb(p.selected)))
                         .when(!on, |d| d.hover(|h| h.bg(rgb(p.surface_dark))))
+                        .when_some(row_tick, |d, (ticked, on_tick)| d.child(div().id(gpui::SharedString::from(format!("{list_id}-{ix}-check"))).cursor_pointer().child(tick_box(ticked)).on_click(on_tick)))
                         .children(r.cells.iter().enumerate().map(|(i, text)| {
                             let c = cell(i).truncate();
                             match (i, r.status) {
