@@ -64,6 +64,10 @@ pub struct Pages {
     scrolls: HashMap<Key, LogScroll>,
     /// What a view's log copied last, said beside its find bar.
     copied: HashMap<Key, String>,
+    /// The log lines picked, as (first pressed, last dragged over), and the
+    /// view whose log is being dragged across.
+    picked: HashMap<Key, (usize, usize)>,
+    dragging: Option<Key>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
     /// A server's key an extension stopped at, for the user to trust or not.
@@ -182,6 +186,7 @@ impl Workspace {
     fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) {
         if !quiet {
             self.extensions.pages.copied.remove(&key);
+            self.extensions.pages.picked.remove(&key);
         }
         let (ext, view) = key.clone();
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
@@ -571,26 +576,35 @@ impl Workspace {
     /// A list of sections in groups, like a cluster browser's side bar.
     #[allow(clippy::too_many_arguments)]
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col().gap_3().children(groups.iter().enumerate().map(|(g, group)| {
+        div().flex().flex_col().gap_4().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
-                .when(!group.label.is_empty(), |d| d.child(div().px_2().pb_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(group.label.to_uppercase())))
+                .gap(px(1.))
+                .when(!group.label.is_empty(), |d| d.child(div().px_3().pb(px(6.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.muted)).child(group.label.to_uppercase())))
                 .children(group.items.iter().enumerate().map(|(i, item)| {
                     let on = selected == Some(item.id.as_str());
                     let (k, nid, value) = (key.clone(), id.to_owned(), item.id.clone());
+                    let (text, soft) = (p.text, p.selected_soft);
+                    // The section open: a tinted row with an accent bar at its left.
                     div()
                         .id(gpui::SharedString::from(format!("x-{}-{id}-{g}-{i}", key.1)))
                         .tab_index(0)
-                        .px_2()
-                        .py(px(5.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(px(10.))
+                        .pr_2()
+                        .h(px(30.))
                         .rounded(px(6.))
+                        .border_l_2()
+                        .border_color(if on { rgb(p.accent).into() } else { gpui::rgba(0) })
                         .cursor_pointer()
                         .text_sm()
                         .text_color(rgb(if on { p.text } else { p.muted }))
                         .when(on, |d| d.bg(rgb(p.selected)).font_weight(FontWeight::MEDIUM))
-                        .when(!on, |d| d.hover(|h| h.bg(rgb(p.surface_dark)).text_color(rgb(p.text))))
+                        .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
+                        .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)))
                         .child(item.label.clone())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((nid.clone(), value.clone())), cx)))
                 }))
@@ -785,7 +799,7 @@ impl Workspace {
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))))
             .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(rgb(p.muted)).child(if copied.is_empty() { "Click a line to copy it".to_owned() } else { copied }))
+            .child(div().text_xs().text_color(rgb(p.muted)).child(if copied.is_empty() { "Click a line, or drag across lines, to copy".to_owned() } else { copied }))
             .child(small_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), "Copy all").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
@@ -798,6 +812,7 @@ impl Workspace {
         let source_w = rows.iter().take(2000).map(|r| r.source.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 260.));
         let by_line = Rc::new(RefCell::new(by_line));
         let (list_rows, this, list_key) = (rows.clone(), cx.entity().downgrade(), key.clone());
+        let picked = pages.picked.get(key).map(|&(a, b)| a.min(b)..=a.max(b));
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
         let list = uniform_list(list_id.clone(), count_lines, move |range, _, _| {
             range
@@ -811,7 +826,9 @@ impl Workspace {
                     };
                     // An empty line still takes a line's height.
                     let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
-                    let (this, k, copy) = (this.clone(), list_key.clone(), copy_line(line));
+                    let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
+                    let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
+                    let on = picked.as_ref().is_some_and(|r| r.contains(&ix));
                     let hover = p.selected_soft;
                     div()
                         .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
@@ -832,6 +849,7 @@ impl Workspace {
                         .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x1a)))
                         .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
                         .hover(move |h| h.bg(rgb(hover)))
+                        .when(on, |d| d.bg(rgb(p.selected)))
                         .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().text_color(rgb(p.muted)).child(line.time.clone())))
                         .when_some(level_w, |d, w| {
                             d.child(div().w(px(w)).flex_none().flex().when(!line.level.is_empty(), |d| {
@@ -841,10 +859,41 @@ impl Workspace {
                         })
                         .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.cyan)).child(line.source.clone())))
                         .child(div().text_color(rgb(text_color)).child(StyledText::new(message).with_highlights(by_line.borrow_mut().remove(&ix).unwrap_or_default())))
-                        .on_click(move |_: &ClickEvent, _, cx: &mut gpui::App| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
-                            let _ = this.update(cx, |this, cx| {
-                                this.extensions.pages.copied.insert(k.clone(), "Copied the line".into());
+                        // Press on a line and drag, or Shift+click, to pick lines; letting
+                        // go copies them, one line for a plain click.
+                        .on_mouse_down(gpui::MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
+                            let _ = this_down.update(cx, |this, cx| {
+                                let pages = &mut this.extensions.pages;
+                                let anchor = if ev.modifiers.shift { pages.picked.get(&k_down).map_or(ix, |p| p.0) } else { ix };
+                                pages.picked.insert(k_down.clone(), (anchor, ix));
+                                pages.dragging = Some(k_down.clone());
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, cx: &mut gpui::App| {
+                            if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                                return;
+                            }
+                            let _ = this_move.update(cx, |this, cx| {
+                                let pages = &mut this.extensions.pages;
+                                if pages.dragging.as_ref() == Some(&k_move) && let Some(p) = pages.picked.get_mut(&k_move) && p.1 != ix {
+                                    p.1 = ix;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_mouse_up(gpui::MouseButton::Left, move |_: &gpui::MouseUpEvent, _, cx: &mut gpui::App| {
+                            let picked = this_up.update(cx, |this, _| {
+                                let pages = &mut this.extensions.pages;
+                                pages.dragging.take()?;
+                                pages.picked.get(&k_up).copied()
+                            });
+                            let Ok(Some((a, b))) = picked else { return };
+                            let lines: Vec<String> = all[a.min(b)..=a.max(b).min(all.len() - 1)].iter().map(copy_line).collect();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+                            let _ = this_up.update(cx, |this, cx| {
+                                let said = if lines.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", lines.len()) };
+                                this.extensions.pages.copied.insert(k_up.clone(), said);
                                 cx.notify();
                             });
                         })
