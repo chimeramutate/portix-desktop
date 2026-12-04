@@ -312,7 +312,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display(),
             expired = bin.join("expired").display()
         );
@@ -350,6 +350,9 @@ mod tests {
         ev("servers", "local");
         let tree = view();
         assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains(r#""type":"split""#) && tree.contains("← Servers"), "{tree}");
+        // The namespace's logs show at once: every pod, in time order, each line naming its pod.
+        assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods in default"), "{tree}");
+        assert!(tree.contains(r"12-04 10:00:00 api-1/api api says\n12-04 10:00:01 web-1/web web says"), "{tree}");
         ev("pods", "web-1");
         let tree = view();
         assert!(tree.contains("12-04 10:00:02 line two") && tree.contains(r#""search":"Search pods""#), "logs open after picking a pod: {tree}");
@@ -361,6 +364,15 @@ mod tests {
         ev("tick", "");
         let tree = view();
         assert!(tree.contains("line three") && tree.matches("line two").count() == 1, "a tick adds new lines once: {tree}");
+        // Tabs: a new one shows all pods again, the first keeps its pod; closing goes back.
+        ev("tabs-add", "");
+        let tree = view();
+        assert!(tree.contains(r#""label":"web-1""#) && tree.contains(r#""selected":"2""#) && tree.contains("web says"), "{tree}");
+        ev("tabs", "1");
+        assert!(view().contains("line three"), "the first tab kept its pod's log");
+        ev("tabs-close", "1");
+        let tree = view();
+        assert!(!tree.contains(r#""label":"web-1""#) && tree.contains("web says"), "{tree}");
         ev("back", "");
         assert!(view().contains(r#""type":"cards""#), "back to the servers");
 

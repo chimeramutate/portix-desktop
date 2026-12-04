@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, Node, Status, Step, StepState, TextStyle};
+use portix_extension::ui::{Card, Node, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, PathPromptOptions, ScrollHandle, StyledText, div, prelude::*, px, rgb};
 
@@ -428,6 +428,7 @@ impl Workspace {
             Node::Log { text, .. } => self.log(key, text, p, cx),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
+            Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Empty { title, text } => div()
                 .py_6()
@@ -549,6 +550,65 @@ impl Workspace {
         match (input, search) {
             (Some(input), Some(label)) => div().flex().flex_col().gap_3().child(field(p, label, input.into_any_element()).max_w(px(360.))).child(grid),
             _ => grid,
+        }
+    }
+
+    /// A strip of tabs: the selected one underlined in the accent, each with
+    /// a × when closable, and a + at the end when the extension adds tabs.
+    #[allow(clippy::too_many_arguments)]
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
+        let strip = div().flex().items_end().border_b_1().border_color(rgb(p.border)).children(tabs.iter().enumerate().map(|(ix, t)| {
+            let on = selected == Some(t.id.as_str());
+            let text = p.text;
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py(px(6.))
+                .max_w(px(220.))
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(rgb(if on { p.accent } else { p.surface }))
+                .text_sm()
+                .text_color(rgb(if on { p.text } else { p.muted }))
+                .hover(move |h| h.text_color(rgb(text)))
+                .child(div().min_w_0().truncate().child(t.label.clone()))
+                .when(closable, |d| {
+                    d.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}-close", key.1)))
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(4.))
+                            .text_color(rgb(p.muted))
+                            .hover(move |h| h.text_color(rgb(text)))
+                            .child("\u{00D7}")
+                            .on_click(event(format!("{id}-close"), t.id.clone(), key.clone()))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
+                })
+                .on_click(event(id.to_owned(), t.id.clone(), key.clone()))
+        }));
+        match add {
+            Some(tip) => strip.child(
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-add", key.1)))
+                    .tab_index(0)
+                    .px_3()
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .hover(|h| h.text_color(rgb(p.text)))
+                    .tooltip(portix_ui::tooltip(tip.to_owned().into()))
+                    .child("+")
+                    .on_click(event(format!("{id}-add"), String::new(), key.clone())),
+            ),
+            None => strip,
         }
     }
 
