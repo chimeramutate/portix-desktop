@@ -421,7 +421,18 @@ impl Workspace {
             .gap_5()
             .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(248.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
             // While the extension works, what is shown is the old answer: dim it.
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().when(busy, |d| d.opacity(0.55)).children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
+            .child({
+                // A log fills the column and scrolls itself; anything else
+                // scrolls the column, so a long page reaches its end.
+                let has_log = main.iter().any(|n| {
+                    let mut found = false;
+                    each(n, &mut |c| found |= matches!(c, Node::Log { .. }));
+                    found
+                });
+                let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).flex_1().min_w_0().h_full().flex().flex_col().gap_3().when(busy, |d| d.opacity(0.55));
+                let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
+                column.children(main.iter().map(|c| self.ext_node(key, c, p, cx)))
+            })
     }
 
     /// A dropdown with its label: above it, or beside it in a row of controls.

@@ -411,7 +411,7 @@ mod tests {
         // A deployment's page: counts, image, conditions and its pods; a change runs only once confirmed.
         ev("resources", "default/shop");
         let tree = view();
-        assert!(tree.contains("1/3 ready") && tree.contains(r#""cells":["web","shop:1.2","—","—","—"]"#) && tree.contains(r#""cells":["web","—","8080","TCP"]"#) && tree.contains("MinimumReplicasUnavailable") && tree.contains(r#""id":"deployment-pods""#) && tree.contains(r#""id":"default/web-1""#), "{tree}");
+        assert!(tree.contains(r#""cells":["1/3","3","1","RollingUpdate","#) && tree.contains(r#""cells":["web","shop:1.2","—","—","—"]"#) && tree.contains(r#""cells":["web","—","8080","TCP"]"#) && tree.contains("MinimumReplicasUnavailable") && tree.contains(r#""id":"deployment-pods""#) && tree.contains(r#""id":"default/web-1""#), "{tree}");
         assert!(tree.contains(r#""cells":["Service shop","ClusterIP","10.0.0.5:80","8080/TCP","—"]"#) && tree.contains(r#""copy":true"#), "where it is reached, to copy: {tree}");
         ev("deployment-yaml", "");
         assert!(view().contains("kind: Deployment"), "{}", view());
