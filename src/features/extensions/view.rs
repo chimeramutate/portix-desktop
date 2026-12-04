@@ -341,7 +341,7 @@ impl Workspace {
     fn card(&self, ix: usize, c: Card, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let expanded = self.extensions.expanded.as_ref() == Some(&c.id);
         let update = match (c.installed, c.store) {
-            (Some(i), Some(s)) if s.version != i.manifest.version => Some(s.version.clone()),
+            (Some(i), Some(s)) if newer(&s.version, &i.manifest.version) => Some(s.version.clone()),
             _ => None,
         };
         let id = c.id.clone();
@@ -509,5 +509,24 @@ impl Workspace {
                 .child(dialogs::overlay(p, title, body, [cancel, confirm]))
                 .into_any_element(),
         )
+    }
+}
+
+/// Whether version `a` comes after `b`, number by number (`0.1.10` after
+/// `0.1.9`): only then does the Store offer an update, never a step back.
+fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.split(['.', '-', '+']).map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(a) > parts(b)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::newer;
+
+    #[test]
+    fn only_a_later_version_is_an_update() {
+        assert!(newer("0.1.5", "0.1.4") && newer("0.1.10", "0.1.9") && newer("1.0.0", "0.9.9"));
+        assert!(!newer("0.1.4", "0.1.5"), "the Store's older version is not an update");
+        assert!(!newer("0.1.4", "0.1.4"));
     }
 }
