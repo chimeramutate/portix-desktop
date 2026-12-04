@@ -84,16 +84,44 @@ impl Workspace {
                 body.extend(error(e));
                 (format!("Permissions of {}", base_name(path)), body, Some("Apply"))
             }
-            FileDialog::OpenWith { file, editors, .. } => {
-                // One button per app; Enter on a focused one opens with it.
+            FileDialog::OpenWith { file, editors, remote, .. } => {
+                // One row per app, the one Portix would pick marked; Enter on a focused row opens with it.
+                let preferred = crate::domain::sftp::editors::preferred(&file.name, editors);
+                let (accent, hover) = (p.accent, p.surface_card);
                 let apps = editors.iter().enumerate().map(|(ix, e)| {
-                    button(p, ("open-with", ix), e.name, false)
-                        .w_full()
+                    let note = if e.is_default() {
+                        "Your system's choice"
+                    } else if *e == preferred {
+                        "Recommended"
+                    } else {
+                        ""
+                    };
+                    div()
+                        .id(("open-with", ix))
+                        .tab_index(0)
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .cursor_pointer()
+                        .hover(move |h| h.bg(rgb(hover)).border_color(rgb(accent)))
+                        .focus(move |f| f.border_color(rgb(accent)))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(e.name))
+                        .when(!note.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(rgb(if *e == preferred && !e.is_default() { p.accent } else { p.muted })).child(note)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.choose_editor(ix, window, cx)))
                         .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| this.choose_editor(ix, window, cx)))
                         .into_any_element()
                 });
-                (format!("Open {} with", file.name), apps.collect(), None)
+                let mut body = Vec::new();
+                if *remote {
+                    body.push(muted("When you save it there, Portix asks before uploading the changes to the server.".into()));
+                }
+                body.push(div().flex().flex_col().gap_2().children(apps).into_any_element());
+                (format!("Open {} with", file.name), body, None)
             }
             FileDialog::Runnable { file, .. } => (
                 "Run this file?".into(),

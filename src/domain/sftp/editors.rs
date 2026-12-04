@@ -21,6 +21,24 @@ pub const DEFAULT_APP: Editor = Editor { name: "Default macOS app", app: None };
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_APP: Editor = Editor { name: "Default app", app: None };
 
+/// Code editors, then text editors, on Linux, each with the commands it
+/// installs as: a package's, then Flatpak's (in `exports/bin`). The first
+/// found is the one used; `app` holds that command.
+pub const LINUX_EDITORS: [(&str, &[&str]); 12] = [
+    ("Visual Studio Code", &["code", "com.visualstudio.code", "code-oss"]),
+    ("VSCodium", &["codium", "com.vscodium.codium"]),
+    ("Cursor", &["cursor"]),
+    ("Zed", &["zed", "zeditor", "dev.zed.Zed"]),
+    ("Sublime Text", &["subl", "com.sublimetext.three"]),
+    ("IntelliJ IDEA", &["idea", "intellij-idea-ultimate", "intellij-idea-community", "idea-community"]),
+    ("Kate", &["kate", "org.kde.kate"]),
+    ("GNOME Text Editor", &["gnome-text-editor", "org.gnome.TextEditor"]),
+    ("gedit", &["gedit", "org.gnome.gedit"]),
+    ("Mousepad", &["mousepad", "org.xfce.mousepad"]),
+    ("Xed", &["xed"]),
+    ("Pluma", &["pluma"]),
+];
+
 /// The Flutter app's macOS code editors, in its order.
 pub const CODE_EDITORS: [Editor; 6] = [
     Editor { name: "Visual Studio Code", app: Some("Visual Studio Code") },
