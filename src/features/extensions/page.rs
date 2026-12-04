@@ -2,16 +2,20 @@
 //! each click sent back to the extension, which then draws again. The code
 //! runs on the extension's own thread (`infra::extension_host`).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::Duration;
 
 use portix_extension::ui::{Node, Status, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FontWeight, PathPromptOptions, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, PathPromptOptions, ScrollHandle, StyledText, div, prelude::*, px, rgb};
 
+use super::find;
 use super::root;
+use crate::app::actions::{FindClose, FindNext, FindPrev};
 use crate::infra::extension_host::Runner;
 use crate::infra::extensions;
-use crate::ui::form_widgets::{button, field, floating_dropdown};
+use crate::ui::form_widgets::{button, field, floating_dropdown, small_button};
 use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
@@ -23,6 +27,23 @@ pub struct Page {
     /// The last tree drawn, or why there is none.
     pub tree: Option<Result<Node, String>>,
     pub busy: bool,
+    /// The call running is a live log's tick: nothing to show for it.
+    quiet: bool,
+}
+
+/// The element id a log's find bar has in `Pages::searches`.
+const LOG: &str = "\u{0}log";
+
+/// How often a live log asks for new lines.
+const FOLLOW_EVERY: Duration = Duration::from_secs(2);
+
+/// Where a log is scrolled to.
+struct LogScroll {
+    handle: ScrollHandle,
+    /// Lines it had when last drawn: more means new lines to scroll to.
+    lines: Cell<usize>,
+    /// The match last scrolled to, as "index:query".
+    target: RefCell<String>,
 }
 
 #[derive(Default)]
@@ -35,15 +56,34 @@ pub struct Pages {
     open_select: Option<(Key, String)>,
     /// A form's text fields: (view, form id, field name).
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
+    /// Table search boxes and log find bars: (view, table id or `LOG`).
+    searches: HashMap<(Key, String), Entity<TextInput>>,
+    /// The match a view's log find bar is on.
+    found: HashMap<Key, usize>,
+    scrolls: HashMap<Key, LogScroll>,
+    /// Whether the tick that keeps live logs fresh runs.
+    ticking: bool,
 }
 
-/// Every form field in a tree, with whether it is secret.
-fn form_fields(node: &Node, out: &mut Vec<(String, String, bool)>) {
+/// Calls `f` on `node` and every node inside it.
+fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
+    f(node);
     match node {
-        Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| form_fields(c, out)),
-        Node::Form { id, fields, .. } => out.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
+        Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| each(c, f)),
+        Node::Split { side, main } => side.iter().chain(main).for_each(|c| each(c, f)),
         _ => {}
     }
+}
+
+/// A tree's log: its text, and the event that keeps it live.
+fn log_of(tree: &Node) -> Option<(&str, Option<&str>)> {
+    let mut found = None;
+    each(tree, &mut |n| {
+        if let Node::Log { text, follow } = n {
+            found.get_or_insert((text.as_str(), follow.as_deref()));
+        }
+    });
+    found
 }
 
 impl Pages {
@@ -52,6 +92,9 @@ impl Pages {
         self.runners.remove(id);
         self.pages.retain(|(ext, _), _| ext != id);
         self.inputs.retain(|((ext, _), ..), _| ext != id);
+        self.searches.retain(|((ext, _), _), _| ext != id);
+        self.found.retain(|(ext, _), _| ext != id);
+        self.scrolls.retain(|(ext, _), _| ext != id);
         if self.current.as_ref().is_some_and(|(ext, _)| ext == id) {
             self.current = None;
         }
@@ -75,11 +118,41 @@ impl Workspace {
         if !self.extensions.pages.pages.contains_key(&key) {
             self.extension_call(key, None, cx);
         }
+        if !self.extensions.pages.ticking {
+            self.extensions.pages.ticking = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(FOLLOW_EVERY).await;
+                    if this.update(cx, |this, cx| this.follow_log(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    /// Sends the live log's event of the view on screen, unless a call is running.
+    fn follow_log(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::ExtensionView {
+            return;
+        }
+        let Some(key) = self.extensions.pages.current.clone() else { return };
+        let Some(page) = self.extensions.pages.pages.get(&key).filter(|p| !p.busy) else { return };
+        let Some(Ok(tree)) = &page.tree else { return };
+        if let Some((_, Some(event))) = log_of(tree) {
+            let event = event.to_owned();
+            self.call(key, Some((event, String::new())), true, cx);
+        }
     }
 
     /// Sends `event` (when given) and draws the view again, off the UI thread.
     fn extension_call(&mut self, key: Key, event: Option<(String, String)>, cx: &mut Context<Self>) {
+        self.call(key, event, false, cx);
+    }
+
+    fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) {
         let (ext, view) = key.clone();
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
         let capabilities = installed.manifest.capabilities.clone();
@@ -87,8 +160,12 @@ impl Workspace {
         let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext)));
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
-        pages.pages.entry(key.clone()).or_default().busy = true;
-        cx.notify();
+        let page = pages.pages.entry(key.clone()).or_default();
+        page.busy = true;
+        page.quiet = quiet;
+        if !quiet {
+            cx.notify();
+        }
         cx.spawn(async move |this, cx| {
             let failed = match sent {
                 Some(rx) => rx.await.unwrap_or_else(|_| Err("The extension stopped.".into())).err(),
@@ -97,9 +174,14 @@ impl Workspace {
             let tree = drawn_after.await.unwrap_or_else(|_| Err("The extension stopped.".into())).and_then(|json| Node::parse(&json));
             let _ = this.update(cx, |this, cx| {
                 // A text field is made once and kept, so what the user typed stays across redraws.
-                let mut wanted = Vec::new();
+                let (mut wanted, mut boxes) = (Vec::new(), Vec::new());
                 if let Ok(t) = &tree {
-                    form_fields(t, &mut wanted);
+                    each(t, &mut |n| match n {
+                        Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
+                        Node::Table { id, search: Some(_), .. } => boxes.push(id.clone()),
+                        Node::Log { .. } => boxes.push(LOG.to_owned()),
+                        _ => {}
+                    });
                 }
                 for (form, name, secret) in wanted {
                     let k = (key.clone(), form, name);
@@ -108,8 +190,26 @@ impl Workspace {
                         this.extensions.pages.inputs.insert(k, input);
                     }
                 }
+                for b in boxes {
+                    let k = (key.clone(), b);
+                    if !this.extensions.pages.searches.contains_key(&k) {
+                        let input = cx.new(|cx| TextInput::new(false, cx));
+                        // Typing redraws the rows or matches here, and starts at the first match.
+                        let view = key.clone();
+                        cx.observe(&input, move |this, _, cx| {
+                            this.extensions.pages.found.remove(&view);
+                            cx.notify();
+                        })
+                        .detach();
+                        if k.1 == LOG {
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ScrollHandle::new(), lines: Cell::new(0), target: RefCell::default() });
+                        }
+                        this.extensions.pages.searches.insert(k, input);
+                    }
+                }
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
+                page.quiet = false;
                 page.tree = Some(match failed {
                     Some(e) => Err(e),
                     None => tree,
@@ -130,8 +230,13 @@ impl Workspace {
             .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
             .map_or_else(|| key.1.clone(), |v| v.label.clone());
         let page = self.extensions.pages.pages.get(&key);
-        let busy = page.is_some_and(|p| p.busy);
-        let body = match page.and_then(|p| p.tree.as_ref()) {
+        let busy = page.is_some_and(|p| p.busy && !p.quiet);
+        let tree = page.and_then(|p| p.tree.as_ref());
+        // A split fills the page, each side scrolling on its own; anything else scrolls as one.
+        if let Some(Ok(Node::Split { side, main })) = tree {
+            return self.header(&label, busy, p).size_full().p_5().flex().flex_col().gap_4().child(self.split(&key, side, main, p, cx).flex_1().min_h_0()).into_any_element();
+        }
+        let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
             Some(Err(e)) => {
                 let retry = key.clone();
@@ -146,24 +251,29 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
+        self.header(&label, busy, p).size_full().flex().flex_col().child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
+    }
+
+    /// The page with the view's name on top; the body goes after it.
+    fn header(&self, label: &str, busy: bool, p: &'static Palette) -> Div {
+        div().child(
+            div()
+                .p_5()
+                .pb_4()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
+                .when(busy, |d| d.child(div().text_xs().text_color(rgb(p.muted)).child("Working\u{2026}"))),
+        )
+    }
+
+    fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
         div()
-            .id("ext-view")
-            .size_full()
-            .overflow_y_scroll()
-            .p_5()
             .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label))
-                    .when(busy, |d| d.child(div().text_xs().text_color(rgb(p.muted)).child("Working\u{2026}"))),
-            )
-            .child(body)
-            .into_any_element()
+            .gap_5()
+            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(360.)).flex_none().h_full().overflow_y_scroll().flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
     }
 
     fn ext_node(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -265,20 +375,9 @@ impl Workspace {
                     .child(list)
                     .into_any_element()
             }
-            Node::Table { id, columns, rows, selected } => self.table(key, id, columns, rows, selected.as_deref(), p, cx).into_any_element(),
-            Node::Log { text } => div()
-                .id(gpui::SharedString::from(format!("x-{}-log", key.1)))
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .p_3()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.surface_dark))
-                .font_family("Menlo")
-                .text_xs()
-                .children(text.lines().map(|l| div().child(l.to_owned())))
-                .into_any_element(),
+            Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
+            Node::Log { text, .. } => self.log(key, text, p, cx),
+            Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Empty { title, text } => div()
                 .py_6()
                 .flex()
@@ -299,9 +398,12 @@ impl Workspace {
         columns: &[String],
         rows: &[portix_extension::ui::Row],
         selected: Option<&str>,
+        search: Option<&str>,
         p: &'static Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
+        let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         let cell = |i: usize| if i == 0 { div().flex_1().min_w(px(160.)) } else { div().w(px(if i == 1 { 150. } else { 96. })).flex_none() };
         let header = div()
             .flex()
@@ -314,7 +416,9 @@ impl Workspace {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
             .children(columns.iter().enumerate().map(|(i, c)| cell(i).child(c.clone())));
-        let body = rows.iter().enumerate().map(|(ix, r)| {
+        let shown: Vec<_> = rows.iter().enumerate().filter(|(_, r)| find::row_shown(&r.cells, &query)).collect();
+        let none = shown.is_empty() && !rows.is_empty();
+        let body = shown.into_iter().map(|(ix, r)| {
             let on = selected == Some(r.id.as_str());
             let (k, tid, rid) = (key.clone(), id.to_owned(), r.id.clone());
             div()
@@ -338,7 +442,117 @@ impl Workspace {
                 }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((tid.clone(), rid.clone())), cx)))
         });
-        div().flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).overflow_hidden().child(header).children(body)
+        let rows = div()
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .child(header)
+            .children(body)
+            .when(none, |d| d.child(div().px_3().py_3().text_sm().text_color(rgb(p.muted)).child(format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()))));
+        match (input, search) {
+            (Some(input), Some(label)) => div().flex().flex_col().gap_2().child(field(p, label, input.into_any_element())).child(rows),
+            _ => rows,
+        }
+    }
+
+    /// Moves a log's find bar to the next or previous match.
+    fn log_step(&mut self, key: &Key, forward: bool, cx: &mut Context<Self>) {
+        let pages = &self.extensions.pages;
+        let query = pages.searches.get(&(key.clone(), LOG.into())).map(|i| i.read(cx).text()).unwrap_or_default();
+        let Some(Some(Ok(tree))) = pages.pages.get(key).map(|p| p.tree.as_ref()) else { return };
+        let count = log_of(tree).map_or(0, |(text, _)| find::find_in(text, &query).len());
+        let now = pages.found.get(key).copied().unwrap_or(0);
+        self.extensions.pages.found.insert(key.clone(), find::step(now, count, forward));
+        cx.notify();
+    }
+
+    /// Puts the cursor in the find bar of the log on screen (Cmd+F).
+    pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
+        if let Some(input) = self.extensions.pages.searches.get(&(key, LOG.into())) {
+            let handle: FocusHandle = input.read(cx).focus_handle(cx);
+            window.focus(&handle);
+        }
+    }
+
+    /// A log with its find bar: every match highlighted, the current one
+    /// brighter and scrolled to; with no search, the newest lines in view.
+    fn log(&self, key: &Key, text: &str, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let pages = &self.extensions.pages;
+        let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
+        let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
+        let matches = find::find_in(text, &query);
+        let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
+        let lines: Vec<&str> = text.lines().collect();
+        let scroll = pages.scrolls.get(key);
+        if let Some(s) = scroll {
+            if query.is_empty() {
+                if s.lines.get() != lines.len() {
+                    s.handle.scroll_to_bottom();
+                }
+                s.target.borrow_mut().clear();
+            } else if let Some((line, _)) = matches.get(current) {
+                let target = format!("{current}:{query}");
+                if *s.target.borrow() != target {
+                    s.handle.scroll_to_item(*line);
+                    *s.target.borrow_mut() = target;
+                }
+            }
+            s.lines.set(lines.len());
+        }
+        let mut by_line: HashMap<usize, Vec<(std::ops::Range<usize>, HighlightStyle)>> = HashMap::new();
+        for (ix, (line, range)) in matches.iter().enumerate() {
+            let on = ix == current;
+            let style = HighlightStyle { background_color: Some(rgb(if on { p.amber } else { p.selected }).into()), color: on.then(|| rgb(p.bg).into()), ..Default::default() };
+            by_line.entry(*line).or_default().push((range.clone(), style));
+        }
+        let count = match matches.len() {
+            _ if query.is_empty() => String::new(),
+            0 => "No match".into(),
+            n => format!("{} of {n}{}", current + 1, if n == find::MAX_MATCHES { "+" } else { "" }),
+        };
+        let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
+        let bar = div()
+            .key_context("FindBar")
+            .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
+            .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
+            .on_action(cx.listener(move |this, _: &FindClose, _, cx| {
+                if let Some(i) = this.extensions.pages.searches.get(&(k3.clone(), LOG.into())) {
+                    i.update(cx, |i, cx| {
+                        i.clear();
+                        cx.notify();
+                    });
+                }
+            }))
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(input.map(|i| div().w(px(260.)).child(i)))
+            .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
+            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-prev", key.1)), "Previous").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
+            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))));
+        let body = div()
+            .id(gpui::SharedString::from(format!("x-{}-log", key.1)))
+            .flex_1()
+            .min_h(px(240.))
+            .overflow_y_scroll()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface_dark))
+            .font_family("Menlo")
+            .text_xs()
+            .when_some(scroll, |d, s| d.track_scroll(&s.handle))
+            .children(lines.iter().enumerate().map(|(ix, l)| {
+                // An empty line still takes a line's height.
+                let line = if l.is_empty() { " ".to_owned() } else { (*l).to_owned() };
+                div().child(StyledText::new(line).with_highlights(by_line.remove(&ix).unwrap_or_default()))
+            }));
+        div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }
 

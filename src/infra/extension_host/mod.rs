@@ -227,7 +227,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'rancher-c-m-abc12.yaml config current-context') echo prod ;;\n  *'rancher-c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*) echo 'line one'; echo 'line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'rancher-c-m-abc12.yaml config current-context') echo prod ;;\n  *'rancher-c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display()
         );
         let kubectl = bin.join("kubectl");
@@ -254,7 +254,16 @@ mod tests {
         portix_extension::ui::Node::parse(&tree).unwrap();
         assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains("prod"), "{tree}");
         r.event("pods", "pods", "web-1").blocking_recv().unwrap().unwrap();
-        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("line two"), "logs open after picking a pod");
+        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
+        assert!(tree.contains("12-04 10:00:02 line two") && tree.contains(r#""search":"Search pods""#) && tree.contains(r#""type":"split""#), "logs open after picking a pod: {tree}");
+        r.event("pods", "window", "Last hour").blocking_recv().unwrap().unwrap();
+        r.event("pods", "from", r#"{"time":"tomorrow; id"}"#).blocking_recv().unwrap().unwrap();
+        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("Type the time as"), "a bad time is refused");
+        r.event("pods", "live", "").blocking_recv().unwrap().unwrap();
+        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains(r#""follow":"tick""#), "a live log asks Portix for ticks");
+        r.event("pods", "tick", "").blocking_recv().unwrap().unwrap();
+        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
+        assert!(tree.contains("line three") && tree.matches("line two").count() == 1, "a tick adds new lines once: {tree}");
         // A kubeconfig file: kubectl reads it, Portix keeps its path, its context joins the list.
         let rancher = bin.join("rancher.yaml");
         std::fs::write(&rancher, "apiVersion: v1\n").unwrap();
@@ -272,6 +281,7 @@ mod tests {
 
         let ran = std::fs::read_to_string(&calls).unwrap();
         assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ")), "only reading commands ran:\n{ran}");
+        assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
         assert!(ran.contains("--kubeconfig") && ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
 
         // kubectl on a server through ssh: keys only, plain words only.

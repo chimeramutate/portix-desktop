@@ -24,6 +24,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", Tab, Some("!Terminal")),
         KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
         KeyBinding::new("secondary-f", Find, Some("Terminal")),
+        KeyBinding::new("secondary-f", Find, Some("Workspace")),
         KeyBinding::new("secondary-b", Broadcast, Some("Terminal")),
         KeyBinding::new("secondary-=", ZoomIn, Some("Terminal")),
         KeyBinding::new("secondary--", ZoomOut, Some("Terminal")),
