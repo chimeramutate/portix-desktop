@@ -13,10 +13,10 @@ use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
 
 use super::find;
 use super::root;
-use crate::app::actions::{FindClose, FindNext, FindPrev};
+use crate::app::actions::{FindClose, FindNext, FindPrev, PathGo};
 use crate::infra::extension_host::{Runner, ssh_exec};
 use crate::infra::extensions;
-use crate::ui::form_widgets::{button, field, floating_dropdown, small_button};
+use crate::ui::form_widgets::{button, field, floating_dropdown_search, matching_options, small_button};
 use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
@@ -55,6 +55,8 @@ pub struct Pages {
     pub current: Option<Key>,
     /// The select whose list is open: (view, element id).
     open_select: Option<(Key, String)>,
+    /// The search box of the open select's list, when it is long.
+    select_search: Option<Entity<TextInput>>,
     /// A form's text fields: (view, form id, field name).
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
@@ -425,22 +427,57 @@ impl Workspace {
             }
             Node::Select { id, label, options, selected } => {
                 let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.clone()));
+                // More than a screenful gets a search box; Enter picks the first match.
+                let many = options.len() > 8;
                 let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.clone(), id.clone(), options.clone());
-                let list = floating_dropdown(
+                let search = self.extensions.pages.select_search.clone().filter(|_| open && many).map(|input| {
+                    let query = input.read(cx).text();
+                    let first = matching_options(options, &query).first().map(|(i, _)| *i);
+                    let (k, sid, opts) = (key.clone(), id.clone(), options.clone());
+                    let el = div()
+                        .key_context("FindBox")
+                        .on_action(cx.listener(move |this, _: &PathGo, _, cx| {
+                            this.extensions.pages.open_select = None;
+                            this.extensions.pages.select_search = None;
+                            match first.and_then(|i| opts.get(i)) {
+                                Some(v) => this.extension_call(k.clone(), Some((sid.clone(), v.clone())), cx),
+                                None => cx.notify(),
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &FindClose, _, cx| {
+                            this.extensions.pages.open_select = None;
+                            this.extensions.pages.select_search = None;
+                            cx.notify();
+                        }))
+                        .child(input)
+                        .into_any_element();
+                    (el, query)
+                });
+                let list = floating_dropdown_search(
                     p,
                     &format!("x-{}-{id}", key.1),
                     selected.as_deref().unwrap_or("Choose\u{2026}"),
                     open,
                     options.clone(),
-                    cx.listener(move |this: &mut Workspace, _: &(), _, cx| {
+                    search,
+                    cx.listener(move |this: &mut Workspace, _: &(), window, cx| {
                         let pages = &mut this.extensions.pages;
                         let target = (k1.clone(), id1.clone());
-                        pages.open_select = if pages.open_select.as_ref() == Some(&target) { None } else { Some(target) };
+                        let opening = pages.open_select.as_ref() != Some(&target);
+                        pages.open_select = opening.then_some(target);
+                        pages.select_search = None;
+                        if opening && many {
+                            let input = cx.new(|cx| TextInput::new(false, cx));
+                            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                            window.focus(&input.focus_handle(cx));
+                            this.extensions.pages.select_search = Some(input);
+                        }
                         cx.notify();
                     })
                     .into_unit(),
                     cx.listener(move |this: &mut Workspace, ix: &usize, _, cx| {
                         this.extensions.pages.open_select = None;
+                        this.extensions.pages.select_search = None;
                         if let Some(v) = opts.get(*ix) {
                             this.extension_call(k2.clone(), Some((id2.clone(), v.clone())), cx);
                         }
@@ -971,6 +1008,14 @@ mod tests {
         let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error) };
         assert_eq!(copy_line(&l), "x ERROR web-1/web db down");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
+    }
+
+    #[test]
+    fn a_long_select_keeps_the_options_holding_what_is_typed() {
+        let o: Vec<String> = ["All namespaces", "default", "kube-system", "cattle-system"].map(String::from).to_vec();
+        assert_eq!(matching_options(&o, " SYSTEM "), [(2, "kube-system".to_owned()), (3, "cattle-system".to_owned())]);
+        assert_eq!(matching_options(&o, "").len(), 4);
+        assert!(matching_options(&o, "nope").is_empty());
     }
 
     #[test]
