@@ -227,8 +227,9 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
-            calls = calls.display()
+            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            calls = calls.display(),
+            expired = bin.join("expired").display()
         );
         let kubectl = bin.join("kubectl");
         std::fs::write(&kubectl, script).unwrap();
@@ -308,21 +309,41 @@ mod tests {
         assert!(ran.contains("ssh -o BatchMode=yes -o ConnectTimeout=10 deploy@myserver -- kubectl config get-contexts -o name"), "{ran}");
         assert!(!ran.contains("ProxyCommand"), "an option in place of the host never reaches ssh");
 
-        // Rancher: the token lists clusters, then sits in a private kubeconfig per cluster.
+        // Rancher: a username and password get a token, which lists clusters and
+        // then sits in a private kubeconfig per cluster. The password is never kept.
         ev("new", "");
         ev("kind", "Rancher");
-        ev("new-rancher", r#"{"name":"ranch","url":"https://rancher.example.com/","token":"token-abc12:SECRETsecret"}"#);
+        let login = |name: &str, password: &str| format!(r#"{{"name":"{name}","url":"https://rancher.example.com/","user":"admin","password":"{password}"}}"#);
+        ev("new-rancher", &login("ranch", "wrong"));
+        assert!(view().contains("Rancher refused the username or password."));
+        ev("new-rancher", &login("ranch", "s3cret pass"));
         let tree = view();
         assert!(tree.contains(r#""id":"ranch""#) && tree.contains(r#""selected":"prod""#), "{tree}");
-        assert!(!tree.contains("SECRETsecret"), "the token is never on screen");
+        assert!(!tree.contains("SECRETsecret") && !tree.contains("admin"), "the token and user are never on screen");
         let files_dir = crate::infra::extensions::files_dir(&data);
         let cluster_file = files_dir.join("rancher-ranch-c-m-abc12.yaml");
         let kc = std::fs::read_to_string(&cluster_file).unwrap();
         assert!(kc.contains("https://rancher.example.com/k8s/clusters/c-m-abc12") && kc.contains("token-abc12:SECRETsecret"), "{kc}");
         assert_eq!(std::fs::metadata(&cluster_file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!files_dir.join("rancher-api.yaml").exists(), "the login file is gone after listing clusters");
+        for gone in ["rancher-api.yaml", "rancher-login.yaml", "rancher-login.json"] {
+            assert!(!files_dir.join(gone).exists(), "{gone} is removed once used");
+        }
+        let ran = std::fs::read_to_string(&calls).unwrap();
+        assert!(ran.contains("create --raw /v3-public/localProviders/local?action=login -f") && !ran.contains("s3cret"), "the password is never on a command line:\n{ran}");
+        assert!(!std::fs::read_to_string(&data).unwrap().contains("s3cret"), "the password is never kept");
+
+        // An expired token asks for the password again.
+        std::fs::write(bin.join("expired"), "").unwrap();
+        ev("refresh", "");
+        assert!(view().contains("The Rancher login has expired"), "{}", view());
+        std::fs::remove_file(bin.join("expired")).unwrap();
+        ev("relogin", r#"{"password":"s3cret pass"}"#);
+        let tree = view();
+        assert!(tree.contains("Logged in again.") && tree.contains(r#""selected":"prod""#), "{tree}");
+
         ev("remove", "");
         assert!(!cluster_file.exists(), "removing the connection deletes the token");
+        assert!(std::fs::read_to_string(&calls).unwrap().contains("create --raw /v3/tokens?action=logout"), "and logs it out of Rancher");
         assert!(!view().contains(r#""id":"ranch""#));
 
         // Without the storage capability, nothing is kept.
