@@ -2,15 +2,21 @@
 //! each click sent back to the extension, which then draws again. The code
 //! runs on the extension's own thread (`infra::extension_host`).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::Duration;
 
-use portix_extension::ui::{Node, Status, TextStyle};
+use portix_extension::ui::{Card, Node, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, PathPromptOptions, ScrollHandle, StyledText, div, prelude::*, px, rgb};
 
+use super::find;
 use super::root;
-use crate::infra::extension_host::Runner;
-use crate::ui::form_widgets::{button, dropdown};
+use crate::app::actions::{FindClose, FindNext, FindPrev};
+use crate::infra::extension_host::{Runner, ssh_exec};
+use crate::infra::extensions;
+use crate::ui::form_widgets::{button, field, floating_dropdown, small_button};
+use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
 /// (extension id, view id).
@@ -21,6 +27,23 @@ pub struct Page {
     /// The last tree drawn, or why there is none.
     pub tree: Option<Result<Node, String>>,
     pub busy: bool,
+    /// The call running is a live log's tick: nothing to show for it.
+    quiet: bool,
+}
+
+/// The element id a log's find bar has in `Pages::searches`.
+const LOG: &str = "\u{0}log";
+
+/// How often a live log asks for new lines.
+const FOLLOW_EVERY: Duration = Duration::from_secs(2);
+
+/// Where a log is scrolled to.
+struct LogScroll {
+    handle: ScrollHandle,
+    /// Lines it had when last drawn: more means new lines to scroll to.
+    lines: Cell<usize>,
+    /// The match last scrolled to, as "index:query".
+    target: RefCell<String>,
 }
 
 #[derive(Default)]
@@ -31,6 +54,38 @@ pub struct Pages {
     pub current: Option<Key>,
     /// The select whose list is open: (view, element id).
     open_select: Option<(Key, String)>,
+    /// A form's text fields: (view, form id, field name).
+    inputs: HashMap<(Key, String, String), Entity<TextInput>>,
+    /// Table search boxes and log find bars: (view, table id or `LOG`).
+    searches: HashMap<(Key, String), Entity<TextInput>>,
+    /// The match a view's log find bar is on.
+    found: HashMap<Key, usize>,
+    scrolls: HashMap<Key, LogScroll>,
+    /// Whether the tick that keeps live logs fresh runs.
+    ticking: bool,
+    /// A server's key an extension stopped at, for the user to trust or not.
+    host_key: Option<ssh_exec::PendingKey>,
+}
+
+/// Calls `f` on `node` and every node inside it.
+fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
+    f(node);
+    match node {
+        Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| each(c, f)),
+        Node::Split { side, main } => side.iter().chain(main).for_each(|c| each(c, f)),
+        _ => {}
+    }
+}
+
+/// A tree's log: its text, and the event that keeps it live.
+fn log_of(tree: &Node) -> Option<(&str, Option<&str>)> {
+    let mut found = None;
+    each(tree, &mut |n| {
+        if let Node::Log { text, follow } = n {
+            found.get_or_insert((text.as_str(), follow.as_deref()));
+        }
+    });
+    found
 }
 
 impl Pages {
@@ -38,6 +93,10 @@ impl Pages {
     pub fn stop(&mut self, id: &str) {
         self.runners.remove(id);
         self.pages.retain(|(ext, _), _| ext != id);
+        self.inputs.retain(|((ext, _), ..), _| ext != id);
+        self.searches.retain(|((ext, _), _), _| ext != id);
+        self.found.retain(|(ext, _), _| ext != id);
+        self.scrolls.retain(|(ext, _), _| ext != id);
         if self.current.as_ref().is_some_and(|(ext, _)| ext == id) {
             self.current = None;
         }
@@ -61,20 +120,54 @@ impl Workspace {
         if !self.extensions.pages.pages.contains_key(&key) {
             self.extension_call(key, None, cx);
         }
+        if !self.extensions.pages.ticking {
+            self.extensions.pages.ticking = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(FOLLOW_EVERY).await;
+                    if this.update(cx, |this, cx| this.follow_log(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    /// Sends the live log's event of the view on screen, unless a call is running.
+    fn follow_log(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::ExtensionView {
+            return;
+        }
+        let Some(key) = self.extensions.pages.current.clone() else { return };
+        let Some(page) = self.extensions.pages.pages.get(&key).filter(|p| !p.busy) else { return };
+        let Some(Ok(tree)) = &page.tree else { return };
+        if let Some((_, Some(event))) = log_of(tree) {
+            let event = event.to_owned();
+            self.call(key, Some((event, String::new())), true, cx);
+        }
     }
 
     /// Sends `event` (when given) and draws the view again, off the UI thread.
     fn extension_call(&mut self, key: Key, event: Option<(String, String)>, cx: &mut Context<Self>) {
+        self.call(key, event, false, cx);
+    }
+
+    fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) {
         let (ext, view) = key.clone();
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
         let capabilities = installed.manifest.capabilities.clone();
         let pages = &mut self.extensions.pages;
-        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities));
+        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext), crate::infra::ssh::backend::home().unwrap_or_default().join(".portix/profiles.json")));
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
-        pages.pages.entry(key.clone()).or_default().busy = true;
-        cx.notify();
+        let page = pages.pages.entry(key.clone()).or_default();
+        page.busy = true;
+        page.quiet = quiet;
+        if !quiet {
+            cx.notify();
+        }
         cx.spawn(async move |this, cx| {
             let failed = match sent {
                 Some(rx) => rx.await.unwrap_or_else(|_| Err("The extension stopped.".into())).err(),
@@ -82,8 +175,46 @@ impl Workspace {
             };
             let tree = drawn_after.await.unwrap_or_else(|_| Err("The extension stopped.".into())).and_then(|json| Node::parse(&json));
             let _ = this.update(cx, |this, cx| {
+                // A text field is made once and kept, so what the user typed stays across redraws.
+                let (mut wanted, mut boxes) = (Vec::new(), Vec::new());
+                if let Ok(t) = &tree {
+                    each(t, &mut |n| match n {
+                        Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
+                        Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
+                        Node::Log { .. } => boxes.push(LOG.to_owned()),
+                        _ => {}
+                    });
+                }
+                for (form, name, secret) in wanted {
+                    let k = (key.clone(), form, name);
+                    if !this.extensions.pages.inputs.contains_key(&k) {
+                        let input = cx.new(|cx| TextInput::new(secret, cx));
+                        this.extensions.pages.inputs.insert(k, input);
+                    }
+                }
+                for b in boxes {
+                    let k = (key.clone(), b);
+                    if !this.extensions.pages.searches.contains_key(&k) {
+                        let input = cx.new(|cx| TextInput::new(false, cx));
+                        // Typing redraws the rows or matches here, and starts at the first match.
+                        let view = key.clone();
+                        cx.observe(&input, move |this, _, cx| {
+                            this.extensions.pages.found.remove(&view);
+                            cx.notify();
+                        })
+                        .detach();
+                        if k.1 == LOG {
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ScrollHandle::new(), lines: Cell::new(0), target: RefCell::default() });
+                        }
+                        this.extensions.pages.searches.insert(k, input);
+                    }
+                }
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
+                page.quiet = false;
+                if let Some(k) = ssh_exec::take_pending() {
+                    this.extensions.pages.host_key = Some(k);
+                }
                 page.tree = Some(match failed {
                     Some(e) => Err(e),
                     None => tree,
@@ -104,8 +235,13 @@ impl Workspace {
             .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
             .map_or_else(|| key.1.clone(), |v| v.label.clone());
         let page = self.extensions.pages.pages.get(&key);
-        let busy = page.is_some_and(|p| p.busy);
-        let body = match page.and_then(|p| p.tree.as_ref()) {
+        let busy = page.is_some_and(|p| p.busy && !p.quiet);
+        let tree = page.and_then(|p| p.tree.as_ref());
+        // A split fills the page, each side scrolling on its own; anything else scrolls as one.
+        if let Some(Ok(Node::Split { side, main })) = tree {
+            return self.header(&label, busy, p, cx).size_full().flex().flex_col().child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
+        }
+        let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
             Some(Err(e)) => {
                 let retry = key.clone();
@@ -120,24 +256,69 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
+        self.header(&label, busy, p, cx).size_full().flex().flex_col().child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
+    }
+
+    /// The page with the view's name on top; the body goes after it.
+    fn header(&self, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        div().children(self.host_key_bar(p, cx)).child(
+            div()
+                .p_5()
+                .pb_4()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
+                .when(busy, |d| d.child(div().text_xs().text_color(rgb(p.muted)).child("Working\u{2026}"))),
+        )
+    }
+
+    /// Asks to trust a server an extension connects to for the first time,
+    /// as Portix asks for its own connections. The host is not shown: only
+    /// the key, which the server's admin can confirm.
+    fn host_key_bar(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let key = self.extensions.pages.host_key.clone()?;
+        let trust = key.clone();
+        Some(
+            div()
+                .m_5()
+                .mb_0()
+                .p_3()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.amber))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Trust this server?"))
+                .child(div().text_sm().text_color(rgb(p.muted)).child("Portix has not connected to it before. Trust it only if its key matches the one the server's admin gives you."))
+                .child(div().text_xs().font_family("Menlo").child(key.fingerprint.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(button(p, "ext-trust-key", "Trust and continue", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.host_key = None;
+                            // The error names the host, which is not shown here.
+                            if crate::infra::ssh::backend::ssh::trust_host_key(trust.host.clone(), trust.port, trust.fingerprint.clone()).is_err() {
+                                this.toast("Could not trust the server".into(), "Its key changed while Portix was asking. Try again.".into(), None, cx);
+                            }
+                            cx.notify();
+                        })))
+                        .child(button(p, "ext-distrust-key", "Don't trust", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.host_key = None;
+                            cx.notify();
+                        }))),
+                ),
+        )
+    }
+
+    fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
         div()
-            .id("ext-view")
-            .size_full()
-            .overflow_y_scroll()
-            .p_5()
             .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label))
-                    .when(busy, |d| d.child(div().text_xs().text_color(rgb(p.muted)).child("Working\u{2026}"))),
-            )
-            .child(body)
-            .into_any_element()
+            .gap_5()
+            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(320.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
     }
 
     fn ext_node(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -157,14 +338,62 @@ impl Workspace {
             }
             Node::Button { id, label, primary } => {
                 let (k, bid) = (key.clone(), id.clone());
-                button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx)))
+                // Wrapped, so a column does not stretch the button across.
+                div()
+                    .flex()
+                    .child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx))))
+                    .into_any_element()
+            }
+            // The system's file dialog; the chosen path goes to the extension as the event value.
+            Node::File { id, label } => {
+                let (k, fid) = (key.clone(), id.clone());
+                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+                        let (k, fid) = (k.clone(), fid.clone());
+                        cx.spawn(async move |this, cx| {
+                            let Ok(Ok(Some(paths))) = picked.await else { return };
+                            let Some(path) = paths.into_iter().next() else { return };
+                            let _ = this.update(cx, |this, cx| this.extension_call(k, Some((fid, path.to_string_lossy().into_owned())), cx));
+                        })
+                        .detach();
+                    })))
+                    .into_any_element()
+            }
+            // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
+            Node::Form { id, fields, submit } => {
+                let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
+                    .iter()
+                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
+                    .collect();
+                let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
+                let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let mut values = serde_json::Map::new();
+                    for (name, secret, input) in &send {
+                        values.insert(name.clone(), input.read(cx).text().into());
+                        if *secret {
+                            input.update(cx, |i, _| i.clear());
+                        }
+                    }
+                    this.extension_call(k.clone(), Some((fid.clone(), serde_json::Value::Object(values).to_string())), cx);
+                }));
+                div()
+                    .w_full()
+                    .max_w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
+                        let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
+                        field(p, &shown, input.into_any_element())
+                    }))
+                    .child(div().flex().child(send_button))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => {
                 let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.clone()));
                 let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.clone(), id.clone(), options.clone());
-                let list = dropdown(
+                let list = floating_dropdown(
                     p,
                     &format!("x-{}-{id}", key.1),
                     selected.as_deref().unwrap_or("Choose\u{2026}"),
@@ -185,8 +414,9 @@ impl Workspace {
                     })
                     .into_arg(),
                 );
+                // At least 220 wide in a row; a column, like a split's side, stretches it.
                 div()
-                    .w(px(220.))
+                    .min_w(px(220.))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -194,20 +424,12 @@ impl Workspace {
                     .child(list)
                     .into_any_element()
             }
-            Node::Table { id, columns, rows, selected } => self.table(key, id, columns, rows, selected.as_deref(), p, cx).into_any_element(),
-            Node::Log { text } => div()
-                .id(gpui::SharedString::from(format!("x-{}-log", key.1)))
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .p_3()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.surface_dark))
-                .font_family("Menlo")
-                .text_xs()
-                .children(text.lines().map(|l| div().child(l.to_owned())))
-                .into_any_element(),
+            Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
+            Node::Log { text, .. } => self.log(key, text, p, cx),
+            Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
+            Node::Steps { steps } => steps_row(p, steps).into_any_element(),
+            Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
+            Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Empty { title, text } => div()
                 .py_6()
                 .flex()
@@ -228,9 +450,12 @@ impl Workspace {
         columns: &[String],
         rows: &[portix_extension::ui::Row],
         selected: Option<&str>,
+        search: Option<&str>,
         p: &'static Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
+        let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         let cell = |i: usize| if i == 0 { div().flex_1().min_w(px(160.)) } else { div().w(px(if i == 1 { 150. } else { 96. })).flex_none() };
         let header = div()
             .flex()
@@ -243,7 +468,9 @@ impl Workspace {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
             .children(columns.iter().enumerate().map(|(i, c)| cell(i).child(c.clone())));
-        let body = rows.iter().enumerate().map(|(ix, r)| {
+        let shown: Vec<_> = rows.iter().enumerate().filter(|(_, r)| find::row_shown(&r.cells, &query)).collect();
+        let none = shown.is_empty() && !rows.is_empty();
+        let body = shown.into_iter().map(|(ix, r)| {
             let on = selected == Some(r.id.as_str());
             let (k, tid, rid) = (key.clone(), id.to_owned(), r.id.clone());
             div()
@@ -267,8 +494,245 @@ impl Workspace {
                 }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((tid.clone(), rid.clone())), cx)))
         });
-        div().flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).overflow_hidden().child(header).children(body)
+        let rows = div()
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .child(header)
+            .children(body)
+            .when(none, |d| d.child(div().px_3().py_3().text_sm().text_color(rgb(p.muted)).child(format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()))));
+        match (input, search) {
+            (Some(input), Some(label)) => div().flex().flex_col().gap_2().child(field(p, label, input.into_any_element())).child(rows),
+            _ => rows,
+        }
     }
+
+    /// Cards in a grid, like the SSH profiles; the search box hides cards
+    /// without the typed text.
+    fn ext_cards(&self, key: &Key, id: &str, cards: &[Card], search: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
+        let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
+        let shown: Vec<(usize, &Card)> = cards.iter().enumerate().filter(|(_, c)| find::row_shown(&[c.title.clone(), c.subtitle.clone(), c.badge.clone()], &query)).collect();
+        let none = shown.is_empty() && !cards.is_empty();
+        let grid = div().flex().flex_wrap().gap_3().children(shown.into_iter().map(|(ix, c)| {
+            let (k, cid, value) = (key.clone(), id.to_owned(), c.id.clone());
+            let accent = p.accent;
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
+                .tab_index(0)
+                .w(px(240.))
+                .p_4()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface_card))
+                .cursor_pointer()
+                .hover(move |h| h.border_color(rgb(accent)))
+                .focus(move |f| f.border_color(rgb(accent)))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(c.title.clone()))
+                        .when(!c.badge.is_empty(), |d| d.child(div().flex_none().px_2().rounded(px(4.)).bg(rgb(p.surface_dark)).text_xs().text_color(rgb(p.muted)).child(c.badge.clone()))),
+                )
+                .when(!c.subtitle.is_empty(), |d| d.child(div().truncate().text_sm().text_color(rgb(p.muted)).child(c.subtitle.clone())))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((cid.clone(), value.clone())), cx)))
+        }));
+        let grid = grid.when(none, |d| d.child(div().text_sm().text_color(rgb(p.muted)).child(format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()))));
+        match (input, search) {
+            (Some(input), Some(label)) => div().flex().flex_col().gap_3().child(field(p, label, input.into_any_element()).max_w(px(360.))).child(grid),
+            _ => grid,
+        }
+    }
+
+    /// A strip of tabs: the selected one underlined in the accent, each with
+    /// a × when closable, and a + at the end when the extension adds tabs.
+    #[allow(clippy::too_many_arguments)]
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
+        let strip = div().flex().items_end().border_b_1().border_color(rgb(p.border)).children(tabs.iter().enumerate().map(|(ix, t)| {
+            let on = selected == Some(t.id.as_str());
+            let text = p.text;
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py(px(6.))
+                .max_w(px(220.))
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(rgb(if on { p.accent } else { p.surface }))
+                .text_sm()
+                .text_color(rgb(if on { p.text } else { p.muted }))
+                .hover(move |h| h.text_color(rgb(text)))
+                .child(div().min_w_0().truncate().child(t.label.clone()))
+                .when(closable, |d| {
+                    d.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}-close", key.1)))
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(4.))
+                            .text_color(rgb(p.muted))
+                            .hover(move |h| h.text_color(rgb(text)))
+                            .child("\u{00D7}")
+                            .on_click(event(format!("{id}-close"), t.id.clone(), key.clone()))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
+                })
+                .on_click(event(id.to_owned(), t.id.clone(), key.clone()))
+        }));
+        match add {
+            Some(tip) => strip.child(
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-add", key.1)))
+                    .tab_index(0)
+                    .px_3()
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .hover(|h| h.text_color(rgb(p.text)))
+                    .tooltip(portix_ui::tooltip(tip.to_owned().into()))
+                    .child("+")
+                    .on_click(event(format!("{id}-add"), String::new(), key.clone())),
+            ),
+            None => strip,
+        }
+    }
+
+    /// Moves a log's find bar to the next or previous match.
+    fn log_step(&mut self, key: &Key, forward: bool, cx: &mut Context<Self>) {
+        let pages = &self.extensions.pages;
+        let query = pages.searches.get(&(key.clone(), LOG.into())).map(|i| i.read(cx).text()).unwrap_or_default();
+        let Some(Some(Ok(tree))) = pages.pages.get(key).map(|p| p.tree.as_ref()) else { return };
+        let count = log_of(tree).map_or(0, |(text, _)| find::find_in(text, &query).len());
+        let now = pages.found.get(key).copied().unwrap_or(0);
+        self.extensions.pages.found.insert(key.clone(), find::step(now, count, forward));
+        cx.notify();
+    }
+
+    /// Puts the cursor in the find bar of the log on screen (Cmd+F).
+    pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
+        if let Some(input) = self.extensions.pages.searches.get(&(key, LOG.into())) {
+            let handle: FocusHandle = input.read(cx).focus_handle(cx);
+            window.focus(&handle);
+        }
+    }
+
+    /// A log with its find bar: every match highlighted, the current one
+    /// brighter and scrolled to; with no search, the newest lines in view.
+    fn log(&self, key: &Key, text: &str, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let pages = &self.extensions.pages;
+        let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
+        let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
+        let matches = find::find_in(text, &query);
+        let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
+        let lines: Vec<&str> = text.lines().collect();
+        let scroll = pages.scrolls.get(key);
+        if let Some(s) = scroll {
+            if query.is_empty() {
+                if s.lines.get() != lines.len() {
+                    s.handle.scroll_to_bottom();
+                }
+                s.target.borrow_mut().clear();
+            } else if let Some((line, _)) = matches.get(current) {
+                let target = format!("{current}:{query}");
+                if *s.target.borrow() != target {
+                    s.handle.scroll_to_item(*line);
+                    *s.target.borrow_mut() = target;
+                }
+            }
+            s.lines.set(lines.len());
+        }
+        let mut by_line: HashMap<usize, Vec<(std::ops::Range<usize>, HighlightStyle)>> = HashMap::new();
+        for (ix, (line, range)) in matches.iter().enumerate() {
+            let on = ix == current;
+            let style = HighlightStyle { background_color: Some(rgb(if on { p.amber } else { p.selected }).into()), color: on.then(|| rgb(p.bg).into()), ..Default::default() };
+            by_line.entry(*line).or_default().push((range.clone(), style));
+        }
+        let count = match matches.len() {
+            _ if query.is_empty() => String::new(),
+            0 => "No match".into(),
+            n => format!("{} of {n}{}", current + 1, if n == find::MAX_MATCHES { "+" } else { "" }),
+        };
+        let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
+        let bar = div()
+            .key_context("FindBar")
+            .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
+            .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
+            .on_action(cx.listener(move |this, _: &FindClose, _, cx| {
+                if let Some(i) = this.extensions.pages.searches.get(&(k3.clone(), LOG.into())) {
+                    i.update(cx, |i, cx| {
+                        i.clear();
+                        cx.notify();
+                    });
+                }
+            }))
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(input.map(|i| div().w(px(260.)).child(i)))
+            .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
+            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-prev", key.1)), "Previous").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
+            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))));
+        let body = div()
+            .id(gpui::SharedString::from(format!("x-{}-log", key.1)))
+            .flex_1()
+            .min_h(px(240.))
+            .overflow_y_scroll()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface_dark))
+            .font_family("Menlo")
+            .text_xs()
+            .when_some(scroll, |d, s| d.track_scroll(&s.handle))
+            .children(lines.iter().enumerate().map(|(ix, l)| {
+                // An empty line still takes a line's height.
+                let line = if l.is_empty() { " ".to_owned() } else { (*l).to_owned() };
+                div().child(StyledText::new(line).with_highlights(by_line.remove(&ix).unwrap_or_default()))
+            }));
+        div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
+    }
+}
+
+/// Steps in a row: a mark that says done, failed or waiting (in words as
+/// well as color), the label, and what it found.
+fn steps_row(p: &'static Palette, steps: &[Step]) -> Div {
+    div().flex().flex_wrap().gap_6().children(steps.iter().map(|s| {
+        let (mark, color) = match s.state {
+            StepState::Done => ("\u{2713}", p.green),
+            StepState::Failed => ("\u{2715}", p.danger),
+            StepState::Waiting => ("\u{2022}", p.muted),
+        };
+        div()
+            .w(px(220.))
+            .flex()
+            .gap_2()
+            .child(div().size(px(22.)).flex_none().rounded_full().border_1().border_color(rgb(color)).text_color(rgb(color)).text_xs().flex().items_center().justify_center().child(mark))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(s.label.clone()))
+                    .when(!s.detail.is_empty(), |d| d.child(div().text_xs().text_color(rgb(if s.state == StepState::Failed { p.danger } else { p.muted })).child(s.detail.clone()))),
+            )
+    }))
 }
 
 /// Ties an element's listener to Workspace callbacks the form widgets take.

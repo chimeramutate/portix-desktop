@@ -8,6 +8,7 @@
 //! Extensions are separate from SSH: they never get profiles, terminals or
 //! secrets.
 
+mod find;
 pub mod page;
 mod view;
 

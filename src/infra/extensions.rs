@@ -110,6 +110,86 @@ pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<(), String> {
     save_state(root, &s)
 }
 
+/// Most bytes of settings one extension keeps.
+pub const STORAGE_MAX: usize = 64 << 10;
+
+/// An extension's own settings (the `storage` capability): beside the
+/// extensions, not inside one, so an update keeps them.
+pub fn data_file(root: &Path, id: &str) -> PathBuf {
+    root.parent().unwrap_or(root).join("extension-data").join(format!("{id}.json"))
+}
+
+fn read_data(file: &Path) -> BTreeMap<String, String> {
+    fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn storage_get(file: &Path, key: &str) -> Option<String> {
+    read_data(file).remove(key)
+}
+
+/// Keeps `value` under `key`; an empty value removes it.
+pub fn storage_set(file: &Path, key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
+        return Err("A settings key is 1 to 200 characters, without control characters.".into());
+    }
+    let mut data = read_data(file);
+    if value.is_empty() {
+        data.remove(key);
+    } else {
+        data.insert(key.to_owned(), value.to_owned());
+    }
+    let size: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if size > STORAGE_MAX {
+        return Err(format!("Settings are limited to {} KB per extension.", STORAGE_MAX >> 10));
+    }
+    if let Some(dir) = file.parent() {
+        ensure(dir)?;
+    }
+    store::write_atomic(file, &data)
+}
+
+/// Most bytes in one private file.
+pub const FILE_MAX: usize = 256 << 10;
+
+/// An extension's private files: `extension-data/<id>/`, beside its settings.
+pub fn files_dir(data_file: &Path) -> PathBuf {
+    data_file.with_extension("")
+}
+
+fn file_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Writes `name` in `dir`, readable by this user only; its full path.
+pub fn file_write(dir: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
+    if !file_name_ok(name) {
+        return Err(format!("\"{name}\" is not a file name an extension may use."));
+    }
+    if content.len() > FILE_MAX {
+        return Err(format!("A file is limited to {} KB.", FILE_MAX >> 10));
+    }
+    ensure(dir)?;
+    let (path, tmp) = (dir.join(name), dir.join(format!(".{name}.tmp")));
+    let _ = fs::remove_file(&tmp);
+    write_new(&tmp, content.as_bytes())?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(path)
+}
+
+/// Removes `name` from `dir`; a missing file is fine.
+pub fn file_remove(dir: &Path, name: &str) -> Result<(), String> {
+    if !file_name_ok(name) {
+        return Err(format!("\"{name}\" is not a file name an extension may use."));
+    }
+    match fs::remove_file(dir.join(name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     // A folder name is never trusted to stay inside the root.
     if !id_ok(id) {
@@ -118,6 +198,8 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     let mut s = state(root);
     s.remove(id);
     save_state(root, &s)?;
+    let _ = fs::remove_file(data_file(root, id));
+    let _ = fs::remove_dir_all(files_dir(&data_file(root, id)));
     match fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
@@ -235,5 +317,47 @@ mod tests {
         assert!(ok.is_empty());
         assert_eq!(broken.len(), 2);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn settings_stay_until_uninstall_and_are_capped() {
+        let d = std::env::temp_dir().join(format!("portix-ext-data-{}", std::process::id()));
+        let root = d.join("extensions");
+        let file = data_file(&root, "kubernetes");
+        assert_eq!(file, d.join("extension-data/kubernetes.json"));
+        assert_eq!(storage_get(&file, "files"), None);
+        storage_set(&file, "files", "[\"a.yaml\"]").unwrap();
+        assert_eq!(storage_get(&file, "files").as_deref(), Some("[\"a.yaml\"]"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "this user only");
+        }
+        assert!(storage_set(&file, "big", &"x".repeat(STORAGE_MAX)).is_err());
+        assert!(storage_set(&file, "", "x").is_err());
+        assert!(storage_set(&file, "a\nb", "x").is_err());
+        storage_set(&file, "files", "").unwrap();
+        assert_eq!(storage_get(&file, "files"), None, "an empty value removes the key");
+        storage_set(&file, "files", "x").unwrap();
+        let dir = files_dir(&file);
+        assert_eq!(dir, d.join("extension-data/kubernetes"));
+        let written = file_write(&dir, "rancher-c-m-1.yaml", "apiVersion: v1").unwrap();
+        assert_eq!(fs::read_to_string(&written).unwrap(), "apiVersion: v1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&written).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        file_write(&dir, "rancher-c-m-1.yaml", "apiVersion: v2").unwrap();
+        assert_eq!(fs::read_to_string(&written).unwrap(), "apiVersion: v2", "writing again replaces it");
+        for bad in ["../x", ".hidden", "a/b", "", "a b"] {
+            assert!(file_write(&dir, bad, "x").is_err(), "{bad:?}");
+        }
+        assert!(file_write(&dir, "big", &"x".repeat(FILE_MAX + 1)).is_err());
+        file_remove(&dir, "missing.yaml").unwrap();
+        uninstall(&root, "kubernetes").unwrap();
+        assert!(!file.exists(), "uninstall removes the settings");
+        assert!(!dir.exists(), "and the files");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

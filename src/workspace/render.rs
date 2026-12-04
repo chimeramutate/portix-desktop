@@ -4,7 +4,7 @@ use portix_ui::{self as ui, gpui};
 use gpui::{ClickEvent, Context, MouseButton, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
 
 use super::{View, Workspace, title};
-use crate::app::actions::{DialogCancel, DialogConfirm, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
+use crate::app::actions::{DialogCancel, DialogConfirm, Find, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::{icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
@@ -48,6 +48,7 @@ impl Render for Workspace {
                 this.shutdown();
                 cx.quit();
             }))
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.find_in_extension(window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())

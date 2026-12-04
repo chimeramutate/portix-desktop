@@ -36,9 +36,10 @@ fn path() -> String {
     std::env::var("PATH").unwrap_or_default()
 }
 
-/// Only what a command-line tool needs to find its own settings.
+/// Only what a command-line tool needs to find its own settings; ssh also
+/// needs the agent's socket to use the keys loaded in ssh-agent.
 #[cfg(unix)]
-const KEEP_ENV: &[&str] = &["HOME", "USER", "LANG", "KUBECONFIG"];
+const KEEP_ENV: &[&str] = &["HOME", "USER", "LANG", "KUBECONFIG", "SSH_AUTH_SOCK"];
 /// Windows tools also need the system folder and the user's profile folders.
 #[cfg(windows)]
 const KEEP_ENV: &[&str] = &["SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "KUBECONFIG"];

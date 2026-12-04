@@ -54,6 +54,12 @@ pub struct Profile {
     /// `assets/icons/os/ubuntu-linux.svg`; empty until then.
     #[serde(default)]
     pub os_icon_asset: String,
+    /// Extensions the user allowed to run their commands on this server.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub extensions: Vec<String>,
+    /// The Flutter app's switch for its Kubernetes page.
+    #[serde(default)]
+    pub runs_kubernetes: bool,
 }
 
 /// Raw profile fields, as written to profiles.json.
@@ -61,11 +67,20 @@ pub type Fields = serde_json::Map<String, serde_json::Value>;
 
 pub const SAVED_PASSWORD: &str = "Saved password";
 
+/// The id of the extension the Flutter app's `runsKubernetes` switch stands for.
+pub const KUBERNETES: &str = "kubernetes";
+
 impl Profile {
     /// The key path for SshKey (empty credentialLabel = agent); None for Password.
     pub fn key_path(&self) -> Option<&str> {
         (self.auth_method == AuthMethod::SshKey && !self.credential_label.is_empty())
             .then_some(self.credential_label.as_str())
+    }
+
+    /// Whether the user allowed extension `id` to use this server; the
+    /// Flutter app's Kubernetes switch counts for the Kubernetes extension.
+    pub fn allows_extension(&self, id: &str) -> bool {
+        self.extensions.iter().any(|e| e == id) || (self.runs_kubernetes && id == KUBERNETES)
     }
 
     pub fn has_saved_password(&self) -> bool {

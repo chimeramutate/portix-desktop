@@ -163,6 +163,8 @@ pub fn overlay(
         .child(
             div()
                 .w(px(440.))
+                // A tall body scrolls; the title and buttons stay in view.
+                .max_h(gpui::relative(0.9))
                 .p_4()
                 .flex()
                 .flex_col()
@@ -173,9 +175,9 @@ pub fn overlay(
                 .bg(rgb(p.surface))
                 .text_color(rgb(p.text))
                 .shadow_lg()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title.into()))
-                .children(body)
-                .child(div().flex().justify_end().gap_2().children(buttons)),
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title.into()))
+                .child(div().id("dialog-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3().children(body))
+                .child(div().flex_none().flex().justify_end().gap_2().children(buttons)),
         )
 }
 

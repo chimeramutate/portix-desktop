@@ -20,17 +20,65 @@ interface process {
     run: func(command: string, args: list<string>) -> result<output, string>;
 }
 
+/// Small settings kept on this computer, for an extension that asked for the
+/// `storage` capability; without it every call fails. Values are text, and
+/// Portix keeps at most 64 KB per extension.
+interface storage {
+    get: func(key: string) -> option<string>;
+
+    /// Keeps `value` under `key`; an empty value removes the key.
+    set: func(key: string, value: string) -> result<_, string>;
+}
+
+/// Private files in the extension's own folder, for a program that only
+/// reads its settings from a file (as kubectl reads a kubeconfig). Same
+/// `storage` capability. Names are letters, digits, `.`, `-` and `_`; each
+/// file is readable by this user only, and at most 256 KB.
+interface files {
+    /// Writes `name` and returns its full path, to hand to a program.
+    write: func(name: string, content: string) -> result<string, string>;
+
+    /// Removes `name`; a missing file is fine.
+    remove: func(name: string) -> result<_, string>;
+}
+
+/// The user's SSH profiles that the user allowed this extension to use, in
+/// the profile's settings, and commands on them over Portix's SSH. A call
+/// runs only if one of the extension's `ssh:exec` capabilities allows that
+/// exact command and arguments. Portix connects as the profile does (its
+/// saved password or key, its jump host), and quotes every argument for the
+/// server's shell. The extension never sees the address, user or password.
+interface ssh {
+    record profile {
+        id: string,
+        name: string,
+        group: string,
+    }
+
+    /// The profiles this extension may use, by name.
+    profiles: func() -> list<profile>;
+
+    /// What the command printed (its output and errors together), or why
+    /// it failed: the connection, or its last line when it exits non-zero.
+    run: func(profile-id: string, command: string, args: list<string>) -> result<string, string>;
+}
+
 /// An extension: views it draws, as UI trees Portix renders.
 world extension {
     import host;
     import process;
+    import storage;
+    import files;
+    import ssh;
 
     /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
     /// JSON in the layout of the `ui` module of the portix-extension crate.
     export render: func(view: string) -> string;
 
     /// The user acted on element `id` in `view`: a button press (empty
-    /// `value`), a choice in a select or a row in a table (its id).
+    /// `value`), a choice in a select, a row in a table (its id), a file
+    /// picked with a `file` element (its path), or a sent `form` (its fields
+    /// as a JSON object).
     /// Portix calls `render` again afterwards.
     export event: func(view: string, id: string, value: string);
 }

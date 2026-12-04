@@ -227,6 +227,29 @@ impl Workspace {
                         draft.forward_agent,
                         on(cx, |this, _, cx| this.edit_panel(cx, |p| p.draft.forward_agent ^= true)),
                     ))
+                    // Extensions that run commands over SSH get this server only when ticked here.
+                    .children(
+                        self.extensions
+                            .installed
+                            .iter()
+                            .filter(|i| i.enabled && i.manifest.capabilities.iter().any(|c| matches!(c, portix_extension::manifest::Capability::SshExec { .. })))
+                            .map(|i| {
+                                let id = i.manifest.id.clone();
+                                checkbox(
+                                    p,
+                                    &format!("ext-allow-{id}"),
+                                    &format!("{} may run its commands here", i.manifest.name),
+                                    draft.extensions.contains(&id),
+                                    on(cx, move |this, _, cx| {
+                                        let id = id.clone();
+                                        this.edit_panel(cx, move |p| match p.draft.extensions.iter().position(|e| *e == id) {
+                                            Some(ix) => drop(p.draft.extensions.remove(ix)),
+                                            None => p.draft.extensions.push(id),
+                                        })
+                                    }),
+                                )
+                            }),
+                    )
             });
 
         let bar = panel.confirm.as_ref().map(|c| {
