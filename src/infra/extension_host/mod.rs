@@ -82,6 +82,32 @@ impl process::Host for State {
         let out = process_run::run(&command, &args)?;
         Ok(process::Output { status: out.status, stdout: out.stdout, stderr: out.stderr })
     }
+
+    fn run_all(&mut self, calls: Vec<process::Call>) -> Vec<Result<process::Output, String>> {
+        let caps = &self.capabilities;
+        at_once(calls, |c| {
+            if !may_run(caps, &c.command, &c.args) {
+                return Err(format!("This extension may not run `{} {}`.", c.command, c.args.join(" ")));
+            }
+            let out = process_run::run(&c.command, &c.args)?;
+            Ok(process::Output { status: out.status, stdout: out.stdout, stderr: out.stderr })
+        })
+    }
+}
+
+/// Most calls of one `run-all` running together.
+const AT_ONCE: usize = 8;
+
+/// `run` on each item, up to [`AT_ONCE`] together, the answers in order.
+fn at_once<T: Sync, R: Send>(items: Vec<T>, run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(AT_ONCE) {
+        std::thread::scope(|s| {
+            let running: Vec<_> = chunk.iter().map(|item| { let run = &run; s.spawn(move || run(item)) }).collect();
+            out.extend(running.into_iter().map(|h| h.join().expect("a run does not panic")));
+        });
+    }
+    out
 }
 
 impl storage::Host for State {
@@ -156,9 +182,33 @@ impl ssh::Host for State {
     }
 
     fn run(&mut self, profile_id: String, command: String, args: Vec<String>) -> Result<String, String> {
-        if !may_run_ssh(&self.capabilities, &command, &args) {
-            return Err(format!("This extension may not run `{command} {}` on a server.", args.join(" ")));
+        self.run_all(profile_id, vec![ssh::Call { command, args }]).pop().unwrap_or_else(|| Err("Nothing ran.".into()))
+    }
+
+    fn run_all(&mut self, profile_id: String, calls: Vec<ssh::Call>) -> Vec<Result<String, String>> {
+        if let Some(c) = calls.iter().find(|c| !may_run_ssh(&self.capabilities, &c.command, &c.args)) {
+            let no = format!("This extension may not run `{} {}` on a server.", c.command, c.args.join(" "));
+            return calls.iter().map(|_| Err(no.clone())).collect();
         }
+        match self.server(&profile_id) {
+            Ok((profile, chain)) => {
+                let ran = at_once(calls, |c| ssh_exec::run(profile.clone(), &c.command, &c.args));
+                // A refused password may have been changed in Profiles since: read it again next time.
+                if ran.iter().any(|r| r.as_ref().is_err_and(|e| e.contains("ermission denied") || e.contains("uthentication"))) {
+                    for hop in &chain {
+                        self.passwords.remove(hop);
+                    }
+                }
+                ran
+            }
+            Err(e) => calls.iter().map(|_| Err(e.clone())).collect(),
+        }
+    }
+}
+
+impl State {
+    /// The server a profile reaches, ready to connect, and its hops' ids.
+    fn server(&mut self, profile_id: &str) -> Result<(portix_ssh::domain::profile::SshProfile, Vec<String>), String> {
         let (mine, all) = self.allowed()?;
         let target = mine.iter().find(|p| p.id == profile_id).ok_or("This server is no longer allowed for this extension: tick it again in the profile's settings.")?;
         // Every hop's saved password, as connecting from Profiles reads them.
@@ -172,14 +222,7 @@ impl ssh::Host for State {
             }
             secrets.passwords.insert(hop.id.clone(), self.passwords[&hop.id].clone());
         }
-        let ran = ssh_exec::run(connect::build(target, &all, &secrets)?, &command, &args);
-        // A refused password may have been changed in Profiles since: read it again next time.
-        if ran.as_ref().is_err_and(|e| e.contains("ermission denied") || e.contains("uthentication")) {
-            for hop in &chain {
-                self.passwords.remove(&hop.id);
-            }
-        }
-        ran
+        Ok((connect::build(target, &all, &secrets)?, chain.iter().map(|h| h.id.clone()).collect()))
     }
 }
 
@@ -298,6 +341,18 @@ mod tests {
     #[cfg_attr(windows, allow(unused_imports))]
     use super::*;
 
+    #[test]
+    fn run_all_keeps_the_order_and_runs_together() {
+        let started = std::time::Instant::now();
+        let got = at_once((0..20u64).collect(), |n| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            n * 2
+        });
+        assert_eq!(got, (0..20u64).map(|n| n * 2).collect::<Vec<_>>());
+        // 20 of 100 ms, 8 at a time: 3 rounds, far from 2 s one after another.
+        assert!(started.elapsed() < std::time::Duration::from_millis(900), "{:?}", started.elapsed());
+    }
+
     /// Runs a real extension build with a fake kubectl that records each call:
     /// PORTIX_TEST_EXTENSION=path/to/extension-folder cargo test runs_a_real_extension -- --ignored
     /// (the folder holds extension.toml and the built extension.wasm).
@@ -312,7 +367,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get nodes -o json') echo '{{\"items\":[{{\"metadata\":{{\"name\":\"n1\"}},\"status\":{{\"conditions\":[{{\"type\":\"Ready\",\"status\":\"True\"}}]}}}}]}}' ;;\n  *'get events'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"e1\",\"namespace\":\"default\"}},\"type\":\"Warning\",\"reason\":\"BackOff\",\"message\":\"Back-off restarting\",\"involvedObject\":{{\"kind\":\"Pod\",\"name\":\"web-1\"}}}}]}}' ;;\n  *'get deployments'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"shop\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":3}},\"status\":{{\"readyReplicas\":1}}}}]}}' ;;\n  *'get secrets'*'--no-headers') echo 'default db-pass Opaque 2026-12-01T00:00:00Z' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get nodes -o json') echo '{{\"items\":[{{\"metadata\":{{\"name\":\"n1\"}},\"status\":{{\"conditions\":[{{\"type\":\"Ready\",\"status\":\"True\"}}]}}}}]}}' ;;\n  *'get events'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"e1\",\"namespace\":\"default\"}},\"type\":\"Warning\",\"reason\":\"BackOff\",\"message\":\"Back-off restarting\",\"involvedObject\":{{\"kind\":\"Pod\",\"name\":\"web-1\"}}}}]}}' ;;\n  *'get deployments'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"shop\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":3}},\"status\":{{\"readyReplicas\":1}}}}]}}' ;;\n  *'get secrets'*'--no-headers') echo 'default db-pass Opaque 2026-12-01T00:00:00Z' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 --all-containers --prefix --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display(),
             expired = bin.join("expired").display()
         );
@@ -363,7 +418,7 @@ mod tests {
         ev("nav", "logs");
         let tree = view();
         assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods · default") && !tree.contains("All pods in default"), "{tree}");
-        assert!(tree.contains(r#"{"time":"2026-12-04T10:00:00.000000001Z","source":"api-1/api","text":"api says"},{"time":"2026-12-04T10:00:01.000000001Z","source":"web-1/web","text":"web says"}"#), "{tree}");
+        assert!(tree.contains(r#"{"time":"2026-12-04T10:00:01.000000001Z","source":"web-1/web","text":"web says"}"#), "{tree}");
         // A pod in the table opens its own log tab.
         ev("nav", "pods");
         ev("resources", "default/web-1");
@@ -417,6 +472,7 @@ mod tests {
 
         let ran = std::fs::read_to_string(&calls).unwrap();
         assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ") || l.contains("version ")), "only reading commands ran:\n{ran}");
+        assert!(ran.contains("--namespace default logs web-1 --all-containers --prefix --timestamps --tail 2000"), "every pod's log on its own: {ran}");
         assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
         assert!(ran.contains("rancher.yaml --context rancher-prod get pods --all-namespaces -o json") && ran.contains("--context prod version -o json --request-timeout=10s"), "{ran}");
 
