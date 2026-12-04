@@ -1,6 +1,6 @@
 //! Running the one program a `process:exec` capability allows: by name,
 //! without a shell, with a small environment, a time limit and an output
-//! limit. The caller has already checked the capability.
+//! limit (its newest part is kept). The caller has already checked the capability.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -44,10 +44,36 @@ const KEEP_ENV: &[&str] = &["HOME", "USER", "LANG", "KUBECONFIG", "SSH_AUTH_SOCK
 #[cfg(windows)]
 const KEEP_ENV: &[&str] = &["SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "KUBECONFIG"];
 
+/// Reads everything the program writes, so it runs to its end, and keeps
+/// the newest [`MAX_OUTPUT`] bytes from the start of a whole line: the end
+/// of a long log is the part wanted.
 fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = r.by_ref().take(MAX_OUTPUT).read_to_end(&mut buf);
+        let max = MAX_OUTPUT as usize;
+        let (mut buf, mut chunk, mut cut) = (Vec::new(), vec![0u8; 64 << 10], false);
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    // Dropped in big steps, so the copying stays rare.
+                    if buf.len() > 2 * max {
+                        buf.drain(..buf.len() - max);
+                        cut = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if buf.len() > max {
+            buf.drain(..buf.len() - max);
+            cut = true;
+        }
+        if cut {
+            let start = buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |i| i + 1);
+            buf.drain(..start);
+        }
         String::from_utf8_lossy(&buf).into_owned()
     })
 }
@@ -96,5 +122,15 @@ mod tests {
         assert_eq!((out.status, out.stdout.as_str()), (0, "a;b $HOME\n"));
         assert!(run("no-such-program-portix", &[]).unwrap_err().contains("not installed"));
         assert!(path().contains("/opt/homebrew/bin"));
+    }
+
+    #[test]
+    fn a_long_output_keeps_its_newest_whole_lines() {
+        // 12 MB of numbered lines: more than is kept, so the oldest go.
+        let out = run("sh", &["-c".into(), "i=0; while [ $i -lt 1500 ]; do printf '%s %08d\\n' \"$(head -c 8000 /dev/zero | tr '\\0' x)\" $i; i=$((i+1)); done".into()]).unwrap();
+        assert_eq!(out.status, 0, "the program ran to its end");
+        assert!(out.stdout.len() as u64 <= MAX_OUTPUT);
+        assert!(out.stdout.ends_with("x 00001499\n"), "the newest line is kept");
+        assert!(out.stdout.starts_with('x') && out.stdout.lines().all(|l| l.len() == 8009), "only whole lines");
     }
 }
