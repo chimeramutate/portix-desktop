@@ -47,7 +47,7 @@ fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
     let line = |icon: Glyph, text: String| div().flex().items_center().gap_2().text_sm().child(img(glyph(icon, p.muted)).size(px(16.)).flex_none()).child(div().min_w_0().child(text));
     let mut rows: Vec<Div> = Vec::new();
     if list.contains(&Capability::Storage) {
-        rows.push(line(Glyph::Lock, "Keep its own settings and files on this computer, readable by you only, and passwords in the system keychain".into()));
+        rows.push(line(Glyph::Lock, "Keep its own settings and files on this computer, readable by you only".into()));
     }
     for perm in list {
         if let Capability::Network(origin) = perm {
@@ -55,12 +55,12 @@ fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
         }
     }
     // Programs in the order they first appear, each with its allowed commands;
-    // on this computer and on servers the user adds are told apart.
+    // on this computer and on servers the user allows are told apart.
     let mut programs: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for perm in list {
         let (command, args, place) = match perm {
             Capability::ProcessExec { command, args } => (command, args, "on this computer"),
-            Capability::SshExec { command, args } => (command, args, "on servers you add, over SSH"),
+            Capability::SshExec { command, args } => (command, args, "over SSH, on servers you allow in their profile"),
             _ => continue,
         };
         let full = std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
@@ -392,7 +392,7 @@ impl Workspace {
                 .border_color(rgb(p.border))
                 .child(div().flex().flex_col().gap_2().child(section(p, "What it adds")).child(contributions(p, &i.manifest)))
                 .child(div().flex().flex_col().gap_2().child(section(p, "What it may do")).child(capabilities(p, &i.manifest.capabilities)))
-                .child(div().text_xs().text_color(rgb(p.muted)).child(format!("{} on disk. It never sees your SSH profiles, terminals, passwords or keys.", size_label(i.size)))),
+                .child(div().text_xs().text_color(rgb(p.muted)).child(format!("{} on disk. It never sees your terminals, passwords or keys, nor the SSH profiles you do not allow it.", size_label(i.size)))),
             None => div()
                 .pt_2()
                 .border_t_1()
@@ -475,7 +475,7 @@ impl Workspace {
             body.push(contributions(p, m).into_any_element());
             body.push(div().text_sm().font_weight(FontWeight::MEDIUM).child("It asks to:").into_any_element());
             body.push(capabilities(p, &m.capabilities).into_any_element());
-            body.push(div().text_xs().text_color(rgb(p.muted)).child("Install only extensions you trust. It never sees your SSH profiles, passwords or keys.").into_any_element());
+            body.push(div().text_xs().text_color(rgb(p.muted)).child("Install only extensions you trust. It never sees your terminals, passwords or keys, nor the SSH profiles you do not allow it.").into_any_element());
             (format!("Install {}?", m.name), body, "Install", false)
         } else if let Some(id) = &e.confirm_remove {
             let name = e.installed.iter().find(|i| &i.manifest.id == id).map_or(id.as_str(), |i| i.manifest.name.as_str());
