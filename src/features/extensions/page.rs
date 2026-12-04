@@ -95,7 +95,7 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
 fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
     let mut found = None;
     each(tree, &mut |n| {
-        if let Node::Log { text, lines, follow } = n {
+        if let Node::Log { text, lines, follow, .. } = n {
             found.get_or_insert((log_text(text, lines), follow.as_deref()));
         }
     });
@@ -519,7 +519,7 @@ impl Workspace {
                     .into_any_element()
             }
             Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, .. } => self.log(key, text, lines, p, cx),
+            Node::Log { text, lines, columns, .. } => self.log(key, text, lines, columns, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
@@ -797,7 +797,7 @@ impl Workspace {
 
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
@@ -983,7 +983,30 @@ impl Workspace {
         .flex_1()
         .py_1()
         .when_some(scroll, |d, s| d.track_scroll(s.handle.clone()));
-        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().child(list);
+        // Column headings, as wide as the columns below; only for a log in columns.
+        let header = (time_w.is_some() || level_w.is_some() || source_w.is_some()).then(|| {
+            let name = |i: usize| columns.get(i).cloned().unwrap_or_else(|| ["Time", "Level", "Source", "Message"][i].to_owned());
+            let head = |w: f32, i: usize| div().w(px(w)).flex_none().child(name(i));
+            div()
+                .flex()
+                .gap_3()
+                .pl_2()
+                .pr_3()
+                .py(px(6.))
+                .border_l_2()
+                .border_color(gpui::rgba(0))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .font_family(".SystemUIFont")
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.muted))
+                .when_some(time_w, |d, w| d.child(head(w, 0)))
+                .when_some(level_w, |d, w| d.child(head(w, 1)))
+                .when_some(source_w, |d, w| d.child(head(w, 2)))
+                .child(div().flex_1().child(name(3)))
+        });
+        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().children(header).child(list);
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }
