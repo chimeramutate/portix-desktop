@@ -37,29 +37,62 @@ fn size_label(bytes: u64) -> String {
     if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / 1048576.) } else { format!("{} KB", (bytes + 1023) >> 10) }
 }
 
-/// Each capability on its own line, as the user will grant it.
+/// What the extension may do, as the user will grant it: one line per kind,
+/// with the programs grouped and their exact commands in a short list that
+/// scrolls, so a long list never pushes the dialog's buttons off screen.
 fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
-    let rows: Vec<Div> = if list.is_empty() {
-        vec![div().text_sm().text_color(rgb(p.muted)).child("Nothing beyond drawing its own view.")]
-    } else {
-        list.iter()
-            .map(|perm| {
-                let icon = match perm {
-                    Capability::Storage => Glyph::Download,
-                    Capability::Network(_) => Glyph::Wifi,
-                    Capability::ProcessExec { .. } => Glyph::Cluster,
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .child(img(glyph(icon, p.muted)).size(px(16.)).flex_none())
-                    .child(div().min_w_0().font_family(if matches!(perm, Capability::Network(_)) { "Menlo" } else { ".SystemUIFont" }).child(perm.describe()))
-            })
-            .collect()
-    };
-    div().flex().flex_col().gap(px(6.)).children(rows)
+    if list.is_empty() {
+        return div().text_sm().text_color(rgb(p.muted)).child("Nothing beyond drawing its own view.");
+    }
+    let line = |icon: Glyph, text: String| div().flex().items_center().gap_2().text_sm().child(img(glyph(icon, p.muted)).size(px(16.)).flex_none()).child(div().min_w_0().child(text));
+    let mut rows: Vec<Div> = Vec::new();
+    if list.contains(&Capability::Storage) {
+        rows.push(line(Glyph::Lock, "Keep its own settings and files on this computer, readable by you only".into()));
+    }
+    for perm in list {
+        if let Capability::Network(origin) = perm {
+            rows.push(line(Glyph::Wifi, format!("Connect to {origin}")));
+        }
+    }
+    // Programs in the order they first appear, each with its allowed commands.
+    let mut programs: Vec<(&str, Vec<String>)> = Vec::new();
+    for perm in list {
+        if let Capability::ProcessExec { command, args } = perm {
+            let full = std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+            match programs.iter_mut().find(|(c, _)| c == command) {
+                Some((_, cmds)) => cmds.push(full),
+                None => programs.push((command, vec![full])),
+            }
+        }
+    }
+    for (ix, (command, cmds)) in programs.into_iter().enumerate() {
+        let count = if cmds.len() == 1 { "1 command".to_string() } else { format!("{} commands", cmds.len()) };
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(line(Glyph::Cluster, format!("Run {command} on this computer: {count}")))
+                .child(
+                    div()
+                        .id(("ext-cmds", ix))
+                        .ml(px(24.))
+                        .max_h(px(132.))
+                        .overflow_y_scroll()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.surface_dark))
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .children(cmds.into_iter().map(|c| div().child(c))),
+                ),
+        );
+    }
+    div().flex().flex_col().gap(px(10.)).children(rows)
 }
 
 fn section(p: &'static Palette, title: &str) -> Div {
