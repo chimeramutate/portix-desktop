@@ -142,6 +142,16 @@ fn picked_text(lines: &[LogLine], a: LogAt, b: LogAt) -> (String, String) {
     (picked.join("\n"), said)
 }
 
+/// A shown time as time first, then its day: `Fri 04 Dec 2026 03:14:00.001`
+/// gives `03:14:00.001` and `Fri 04 Dec 2026`. Other text stays one line.
+fn stamp_lines(time: &str) -> impl Iterator<Item = &str> {
+    let (day, clock) = match time.rsplit_once(' ') {
+        Some((d, c)) if c.contains(':') => (Some(d), c),
+        _ => (None, time),
+    };
+    std::iter::once(clock).chain(day)
+}
+
 /// Width for a column of `chars` characters of small text, within bounds.
 fn chars_width(chars: usize, min: f32, max: f32) -> f32 {
     (chars as f32 * 7.2 + 8.).clamp(min, max)
@@ -880,9 +890,11 @@ impl Workspace {
                 cx.notify();
             })));
         // Columns: time, level, source, message. Only the lines in view are drawn.
-        let time_w = rows.iter().map(|r| r.time.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 240.));
+        // A time with its day takes two short lines (time over date), so the
+        // message keeps most of the width.
+        let time_w = rows.iter().map(|r| stamp_lines(&r.time).map(|s| s.chars().count()).max().unwrap_or(0)).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 160.));
         let level_w = rows.iter().any(|r| !r.level.is_empty()).then_some(56.);
-        let source_w = rows.iter().take(2000).map(|r| r.source.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 260.));
+        let source_w = rows.iter().take(2000).map(|r| r.source.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 180.));
         let by_line = Rc::new(RefCell::new(by_line));
         let (list_rows, this, list_key) = (rows.clone(), cx.entity().downgrade(), key.clone());
         let picked = pages.picked.get(key).copied();
@@ -939,14 +951,28 @@ impl Workspace {
                 .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
                 .hover(move |h| h.bg(rgb(hover)))
                 .when(on, |d| d.bg(rgb(p.selected)))
-                .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().whitespace_nowrap().text_color(rgb(p.muted)).child(line.time.clone())))
+                .when_some(time_w, |d, w| {
+                    let mut parts = stamp_lines(&line.time);
+                    let first = parts.next().unwrap_or_default().to_owned();
+                    let rest = parts.next().map(str::to_owned);
+                    d.child(
+                        div()
+                            .w(px(w))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .whitespace_nowrap()
+                            .child(div().text_color(rgb(p.text)).child(first))
+                            .when_some(rest, |d, r| d.child(div().text_xs().text_color(rgb(p.muted)).child(r))),
+                    )
+                })
                 .when_some(level_w, |d, w| {
                     d.child(div().w(px(w)).flex_none().flex().when(!line.level.is_empty(), |d| {
                         let c = tone.unwrap_or(p.muted);
                         d.child(div().px_1().rounded(px(3.)).bg(gpui::rgba((c << 8) | 0x24)).text_color(rgb(c)).child(line.level.clone()))
                     }))
                 })
-                .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.muted)).child(line.source.clone())))
+                .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().min_w_0().text_color(rgb(p.muted)).child(line.source.clone())))
                 // The message wraps in the room left.
                 .child(div().flex_1().min_w_0().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled))
                 // Press and drag within a line's text to pick some of it, or across
@@ -1084,6 +1110,8 @@ mod tests {
         assert_eq!(copy_line(&l), "x\tERROR\tweb-1/web\tdb down");
         assert_eq!(copy_line(&LogLine { time: "x".into(), text: "t".into(), ..LogLine::default() }), "x\t\t\tt", "an empty column keeps its place");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
+        assert_eq!(stamp_lines("Fri 04 Dec 2026 03:14:00.001").collect::<Vec<_>>(), ["03:14:00.001", "Fri 04 Dec 2026"]);
+        assert_eq!(stamp_lines("12-04 later").collect::<Vec<_>>(), ["12-04 later"], "no clock: one line");
     }
 
     #[test]
