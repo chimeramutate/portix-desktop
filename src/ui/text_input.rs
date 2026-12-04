@@ -617,7 +617,8 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .px_2()
-            .py(px(6.))
+            // 32 tall in all, like a button beside it.
+            .py(px(5.))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER }))

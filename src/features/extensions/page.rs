@@ -16,7 +16,8 @@ use super::root;
 use crate::app::actions::{FindClose, FindNext, FindPrev, PathGo};
 use crate::infra::extension_host::{Runner, ssh_exec};
 use crate::infra::extensions;
-use crate::ui::form_widgets::{button, field, floating_dropdown_search, matching_options, small_button};
+use crate::ui::form_widgets::{button, field, floating_dropdown_search, icon_button, matching_options};
+use crate::ui::icons::Glyph;
 use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
@@ -150,6 +151,24 @@ fn stamp_lines(time: &str) -> impl Iterator<Item = &str> {
         _ => (None, time),
     };
     std::iter::once(clock).chain(day)
+}
+
+/// One half of the find steps: an arrow, 32 px square, a line between the two.
+fn step(p: &'static Palette, id: String, arrow: &'static str, second: bool) -> gpui::Stateful<Div> {
+    let card = p.surface_card;
+    div()
+        .id(gpui::SharedString::from(id))
+        .tab_index(0)
+        .size(px(30.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(rgb(p.text))
+        .when(second, |d| d.border_l_1().border_color(rgb(p.border)))
+        .hover(move |h| h.bg(rgb(card)))
+        .child(arrow)
 }
 
 /// Width for a column of `chars` characters of small text, within bounds.
@@ -875,15 +894,31 @@ impl Workspace {
             }))
             .flex()
             .items_center()
-            .gap_2()
-            .child(div().text_xs().text_color(rgb(p.muted)).child("Find"))
-            .children(input.map(|i| div().w(px(260.)).child(i)))
-            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-prev", key.1)), "Previous").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
-            .child(small_button(p, gpui::SharedString::from(format!("x-{}-find-next", key.1)), "Next").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))))
-            .child(div().min_w(px(72.)).text_xs().text_color(rgb(p.muted)).child(count))
+            .gap_3()
+            // The find field with its steps beside it, one 32 px line.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(p.muted)).child("Find"))
+                    .children(input.map(|i| div().w(px(260.)).child(i)))
+                    .child(
+                        div()
+                            .flex()
+                            .h(px(32.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .overflow_hidden()
+                            .child(step(p, format!("x-{}-find-prev", key.1), "\u{2191}", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
+                            .child(step(p, format!("x-{}-find-next", key.1), "\u{2193}", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx)))),
+                    )
+                    .child(div().min_w(px(72.)).text_sm().text_color(rgb(p.muted)).child(count)),
+            )
             .child(div().flex_1())
-            .child(div().text_xs().text_color(rgb(p.muted)).child(if copied.is_empty() { "Drag over text or lines to copy; click copies the line".to_owned() } else { copied }))
-            .child(small_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), "Copy all").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(div().text_sm().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag over text or lines to copy; click copies the line".to_owned() } else { copied }))
+            .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
                 this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {} lines", all.len()));
