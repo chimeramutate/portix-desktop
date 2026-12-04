@@ -42,12 +42,47 @@ interface files {
     remove: func(name: string) -> result<_, string>;
 }
 
+/// Passwords for this extension, kept in the system's keychain (Keychain,
+/// Secret Service, Credential Manager); same `storage` capability. An
+/// extension can save and remove them but never read one back: Portix uses
+/// them itself, as `ssh` does. Names are letters, digits, `.`, `-` and `_`.
+interface secrets {
+    set: func(name: string, value: string) -> result<_, string>;
+
+    /// Removes `name`; a missing secret is fine.
+    remove: func(name: string) -> result<_, string>;
+}
+
+/// Commands on a server the user added, over Portix's own SSH. A call runs
+/// only if one of the extension's `ssh:exec` capabilities allows that exact
+/// command and arguments. Portix quotes every argument for the server's
+/// shell, so nothing in it is expanded there. The server's host key is
+/// checked as for any Portix connection: an unknown key fails, and Portix
+/// asks the user to confirm it.
+interface ssh {
+    record server {
+        host: string,
+        port: u16,
+        user: string,
+        /// The name of a secret (see `secrets`) that holds the password.
+        password-secret: option<string>,
+        /// A private key file on this computer.
+        key-file: option<string>,
+    }
+
+    /// What the command printed (its output and errors together), or why
+    /// it failed: the connection, or its last line when it exits non-zero.
+    run: func(server: server, command: string, args: list<string>) -> result<string, string>;
+}
+
 /// An extension: views it draws, as UI trees Portix renders.
 world extension {
     import host;
     import process;
     import storage;
     import files;
+    import secrets;
+    import ssh;
 
     /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
     /// JSON in the layout of the `ui` module of the portix-extension crate.

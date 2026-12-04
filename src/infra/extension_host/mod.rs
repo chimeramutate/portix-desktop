@@ -8,11 +8,12 @@
 //! the user accepted at install.
 
 mod process_run;
+pub mod ssh_exec;
 
 use std::path::PathBuf;
 use std::sync::{OnceLock, mpsc};
 
-use portix_extension::manifest::{Capability, may_run};
+use portix_extension::manifest::{Capability, may_run, may_run_ssh};
 use tokio::sync::oneshot;
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
@@ -20,7 +21,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, host, process, storage};
+use self::portix::extension::{files, host, process, secrets, ssh, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -46,6 +47,8 @@ struct State {
     log: Vec<String>,
     /// Where its `storage` settings live.
     data: PathBuf,
+    /// Names its secrets in the keychain.
+    id: String,
 }
 
 impl WasiView for State {
@@ -103,12 +106,76 @@ impl files::Host for State {
     }
 }
 
+/// A secret's keychain account: the extension's own, so one extension never
+/// reaches another's, nor a profile's (those are named by a UUID).
+fn secret_account(id: &str, name: &str) -> Result<String, String> {
+    let ok = !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if ok { Ok(format!("extension:{id}:{name}")) } else { Err(format!("\"{name}\" is not a secret name: letters, digits, . - and _.")) }
+}
+
+/// The keychain, or a map in tests, which never touch the real keychain.
+mod keychain {
+    #[cfg(not(test))]
+    pub use crate::infra::ssh::keychain::{delete_password as delete, read_password as read, save_password as save};
+
+    #[cfg(test)]
+    static SECRETS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+    #[cfg(test)]
+    pub fn read(account: &str) -> Result<Option<String>, String> {
+        Ok(SECRETS.lock().unwrap().iter().find(|(a, _)| a == account).map(|(_, v)| v.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn save(account: &str, value: &str) -> Result<(), String> {
+        delete(account)?;
+        SECRETS.lock().unwrap().push((account.to_owned(), value.to_owned()));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn delete(account: &str) -> Result<(), String> {
+        SECRETS.lock().unwrap().retain(|(a, _)| a != account);
+        Ok(())
+    }
+}
+
+impl secrets::Host for State {
+    fn set(&mut self, name: String, value: String) -> Result<(), String> {
+        if !self.capabilities.contains(&Capability::Storage) {
+            return Err("This extension may not keep passwords: it did not ask for the storage capability.".into());
+        }
+        keychain::save(&secret_account(&self.id, &name)?, &value)
+    }
+
+    fn remove(&mut self, name: String) -> Result<(), String> {
+        if !self.capabilities.contains(&Capability::Storage) {
+            return Err("This extension may not keep passwords: it did not ask for the storage capability.".into());
+        }
+        keychain::delete(&secret_account(&self.id, &name)?)
+    }
+}
+
+impl ssh::Host for State {
+    fn run(&mut self, server: ssh::Server, command: String, args: Vec<String>) -> Result<String, String> {
+        if !may_run_ssh(&self.capabilities, &command, &args) {
+            return Err(format!("This extension may not run `{command} {}` on a server.", args.join(" ")));
+        }
+        let password = match &server.password_secret {
+            Some(name) => Some(keychain::read(&secret_account(&self.id, name)?)?.ok_or("The saved password is gone from the keychain; save the connection again.")?),
+            None => None,
+        };
+        let target = ssh_exec::Target { host: server.host, port: server.port, user: server.user, password, key_file: server.key_file };
+        ssh_exec::run(target, &command, &args)
+    }
+}
+
 struct Loaded {
     store: Store<State>,
     bindings: Extension,
 }
 
-fn load(wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path) -> Result<Loaded, String> {
+fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path) -> Result<Loaded, String> {
     let bytes = std::fs::read(wasm).map_err(|e| format!("Could not read {}: {e}", wasm.display()))?;
     let component = Component::new(engine(), &bytes).map_err(|e| format!("extension.wasm is not a Portix extension component: {e}"))?;
     let mut linker = Linker::<State>::new(engine());
@@ -122,6 +189,7 @@ fn load(wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path) -> 
         capabilities: capabilities.to_vec(),
         log: Vec::new(),
         data: data.to_path_buf(),
+        id: id.to_owned(),
     };
     let mut store = Store::new(engine(), state);
     store.limiter(|s| &mut s.limits);
@@ -154,11 +222,12 @@ impl Runner {
     /// `data` is the file its `storage` settings go in, used only if it has that capability.
     pub fn start(id: &str, wasm: PathBuf, capabilities: Vec<Capability>, data: PathBuf) -> Runner {
         let (jobs, rx) = mpsc::channel::<Job>();
+        let ext = id.to_owned();
         let _ = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
             let mut loaded: Option<Loaded> = None;
             for job in rx {
                 if loaded.is_none() {
-                    match load(&wasm, &capabilities, &data) {
+                    match load(&ext, &wasm, &capabilities, &data) {
                         Ok(l) => loaded = Some(l),
                         Err(e) => {
                             match job {
@@ -235,16 +304,6 @@ mod tests {
         std::fs::write(&kubectl, script).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A fake ssh: records the call, refuses the host `deny`, otherwise runs
-        // the fake kubectl "on the server" with what follows `-- kubectl`.
-        let ssh = bin.join("ssh");
-        let ssh_script = format!(
-            "#!/bin/sh\necho \"ssh $*\" >> {calls}\n[ \"$5\" = deny ] && {{ echo 'deny@x: Permission denied (publickey).' >&2; exit 255; }}\nshift 7\nexec {kubectl} \"$@\"\n",
-            calls = calls.display(),
-            kubectl = kubectl.display()
-        );
-        std::fs::write(&ssh, ssh_script).unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: this ignored test runs alone; nothing else reads PATH meanwhile.
         unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
 
@@ -295,19 +354,30 @@ mod tests {
         assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
         assert!(ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
 
-        // An SSH server: keys only, plain words only, and the host never shows.
+        // An SSH server over Portix's SSH (in tests, `sh` on this computer):
+        // the password goes in the keychain, never in settings or on screen.
         ev("new", "");
         ev("kind", "SSH server");
-        ev("new-ssh", r#"{"name":"x","host":"-oProxyCommand=sh"}"#);
-        assert!(view().contains("cannot start with -"));
-        ev("new-ssh", r#"{"name":"y","host":"deny"}"#);
-        assert!(view().contains("Permission denied (publickey)"));
-        ev("new-ssh", r#"{"name":"edge","host":"deploy@myserver"}"#);
+        ev("new-ssh", r#"{"name":"x","host":"-oProxyCommand=sh","user":"root","password":"pw"}"#);
+        assert!(view().contains("Neither can start with -"));
+        ev("new-ssh", r#"{"name":"y","host":"10.0.0.9","user":"root","password":""}"#);
+        assert!(view().contains("Type the password, or choose a key file."));
+        ev("new-ssh", r#"{"name":"edge","host":"172.24.66.36","port":"2222","user":"root","password":"pw one"}"#);
         let tree = view();
-        assert!(tree.contains(r#""id":"edge""#) && tree.contains("SSH server") && !tree.contains("myserver"), "{tree}");
-        let ran = std::fs::read_to_string(&calls).unwrap();
-        assert!(ran.contains("ssh -o BatchMode=yes -o ConnectTimeout=10 deploy@myserver -- kubectl config get-contexts -o name"), "{ran}");
-        assert!(!ran.contains("ProxyCommand"), "an option in place of the host never reaches ssh");
+        assert!(tree.contains(r#""id":"edge""#) && tree.contains("SSH server") && tree.contains(r#""selected":"prod""#), "{tree}");
+        assert!(!tree.contains("172.24") && !tree.contains("pw one"), "neither the address nor the password shows");
+        let saved = std::fs::read_to_string(&data).unwrap();
+        assert!(!saved.contains("pw one"), "the password is not in the settings");
+        let outer: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let conns: serde_json::Value = serde_json::from_str(outer["connections"].as_str().unwrap()).unwrap();
+        let edge = conns.as_array().unwrap().iter().find(|c| c["name"] == "edge").unwrap().clone();
+        assert_eq!(edge["port"], 2222);
+        let account = format!("extension:kubernetes:{}", edge["secret"].as_str().unwrap());
+        assert_eq!(keychain::read(&account).unwrap().as_deref(), Some("pw one"), "the password is in the keychain");
+        assert!(std::fs::read_to_string(&calls).unwrap().contains("--context prod --namespace default get pods -o json"));
+        ev("remove", "");
+        assert!(!view().contains(r#""id":"edge""#));
+        assert_eq!(keychain::read(&account).unwrap(), None, "removing the connection removes its password");
 
         // Rancher: a username and password get a token, which lists clusters and
         // then sits in a private kubeconfig per cluster. The password is never kept.

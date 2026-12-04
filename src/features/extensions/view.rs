@@ -47,32 +47,36 @@ fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
     let line = |icon: Glyph, text: String| div().flex().items_center().gap_2().text_sm().child(img(glyph(icon, p.muted)).size(px(16.)).flex_none()).child(div().min_w_0().child(text));
     let mut rows: Vec<Div> = Vec::new();
     if list.contains(&Capability::Storage) {
-        rows.push(line(Glyph::Lock, "Keep its own settings and files on this computer, readable by you only".into()));
+        rows.push(line(Glyph::Lock, "Keep its own settings and files on this computer, readable by you only, and passwords in the system keychain".into()));
     }
     for perm in list {
         if let Capability::Network(origin) = perm {
             rows.push(line(Glyph::Wifi, format!("Connect to {origin}")));
         }
     }
-    // Programs in the order they first appear, each with its allowed commands.
-    let mut programs: Vec<(&str, Vec<String>)> = Vec::new();
+    // Programs in the order they first appear, each with its allowed commands;
+    // on this computer and on servers the user adds are told apart.
+    let mut programs: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for perm in list {
-        if let Capability::ProcessExec { command, args } = perm {
-            let full = std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-            match programs.iter_mut().find(|(c, _)| c == command) {
-                Some((_, cmds)) => cmds.push(full),
-                None => programs.push((command, vec![full])),
-            }
+        let (command, args, place) = match perm {
+            Capability::ProcessExec { command, args } => (command, args, "on this computer"),
+            Capability::SshExec { command, args } => (command, args, "on servers you add, over SSH"),
+            _ => continue,
+        };
+        let full = std::iter::once(command.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+        match programs.iter_mut().find(|(c, w, _)| c == command && *w == place) {
+            Some((.., cmds)) => cmds.push(full),
+            None => programs.push((command, place, vec![full])),
         }
     }
-    for (ix, (command, cmds)) in programs.into_iter().enumerate() {
+    for (ix, (command, place, cmds)) in programs.into_iter().enumerate() {
         let count = if cmds.len() == 1 { "1 command".to_string() } else { format!("{} commands", cmds.len()) };
         rows.push(
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(line(Glyph::Cluster, format!("Run {command} on this computer: {count}")))
+                .child(line(Glyph::Cluster, format!("Run {command} {place}: {count}")))
                 .child(
                     div()
                         .id(("ext-cmds", ix))

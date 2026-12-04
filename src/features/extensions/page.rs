@@ -13,7 +13,7 @@ use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
 use super::find;
 use super::root;
 use crate::app::actions::{FindClose, FindNext, FindPrev};
-use crate::infra::extension_host::Runner;
+use crate::infra::extension_host::{Runner, ssh_exec};
 use crate::infra::extensions;
 use crate::ui::form_widgets::{button, field, floating_dropdown, small_button};
 use crate::ui::text_input::TextInput;
@@ -63,6 +63,8 @@ pub struct Pages {
     scrolls: HashMap<Key, LogScroll>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
+    /// A server's key an extension stopped at, for the user to trust or not.
+    host_key: Option<ssh_exec::PendingKey>,
 }
 
 /// Calls `f` on `node` and every node inside it.
@@ -210,6 +212,9 @@ impl Workspace {
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
                 page.quiet = false;
+                if let Some(k) = ssh_exec::take_pending() {
+                    this.extensions.pages.host_key = Some(k);
+                }
                 page.tree = Some(match failed {
                     Some(e) => Err(e),
                     None => tree,
@@ -234,7 +239,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p).size_full().p_5().flex().flex_col().gap_4().child(self.split(&key, side, main, p, cx).flex_1().min_h_0()).into_any_element();
+            return self.header(&label, busy, p, cx).size_full().p_5().flex().flex_col().gap_4().child(self.split(&key, side, main, p, cx).flex_1().min_h_0()).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
@@ -251,12 +256,12 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
-        self.header(&label, busy, p).size_full().flex().flex_col().child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
+        self.header(&label, busy, p, cx).size_full().flex().flex_col().child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
     }
 
     /// The page with the view's name on top; the body goes after it.
-    fn header(&self, label: &str, busy: bool, p: &'static Palette) -> Div {
-        div().child(
+    fn header(&self, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        div().children(self.host_key_bar(p, cx)).child(
             div()
                 .p_5()
                 .pb_4()
@@ -265,6 +270,46 @@ impl Workspace {
                 .gap_2()
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
                 .when(busy, |d| d.child(div().text_xs().text_color(rgb(p.muted)).child("Working\u{2026}"))),
+        )
+    }
+
+    /// Asks to trust a server an extension connects to for the first time,
+    /// as Portix asks for its own connections. The host is not shown: only
+    /// the key, which the server's admin can confirm.
+    fn host_key_bar(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let key = self.extensions.pages.host_key.clone()?;
+        let trust = key.clone();
+        Some(
+            div()
+                .m_5()
+                .mb_0()
+                .p_3()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.amber))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Trust this server?"))
+                .child(div().text_sm().text_color(rgb(p.muted)).child("Portix has not connected to it before. Trust it only if its key matches the one the server's admin gives you."))
+                .child(div().text_xs().font_family("Menlo").child(key.fingerprint.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(button(p, "ext-trust-key", "Trust and continue", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.host_key = None;
+                            // The error names the host, which is not shown here.
+                            if crate::infra::ssh::backend::ssh::trust_host_key(trust.host.clone(), trust.port, trust.fingerprint.clone()).is_err() {
+                                this.toast("Could not trust the server".into(), "Its key changed while Portix was asking. Try again.".into(), None, cx);
+                            }
+                            cx.notify();
+                        })))
+                        .child(button(p, "ext-distrust-key", "Don't trust", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.host_key = None;
+                            cx.notify();
+                        }))),
+                ),
         )
     }
 
