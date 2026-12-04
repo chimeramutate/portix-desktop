@@ -54,6 +54,9 @@ struct State {
     id: String,
     /// The user's SSH profiles, `~/.portix/profiles.json`.
     profiles: PathBuf,
+    /// Passwords read from the keychain, by profile id: read once, so macOS
+    /// asks once and not for every command. Kept only while the extension runs.
+    passwords: std::collections::HashMap<String, String>,
 }
 
 impl WasiView for State {
@@ -121,7 +124,11 @@ mod keychain {
     pub static SAVED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
     #[cfg(test)]
+    pub static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(test)]
     pub fn read(id: &str) -> Result<Option<String>, String> {
+        READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(SAVED.lock().unwrap().iter().find(|(a, _)| a == id).map(|(_, v)| v.clone()))
     }
 }
@@ -156,15 +163,23 @@ impl ssh::Host for State {
         let target = mine.iter().find(|p| p.id == profile_id).ok_or("This server is no longer allowed for this extension: tick it again in the profile's settings.")?;
         // Every hop's saved password, as connecting from Profiles reads them.
         let mut secrets = Secrets::default();
-        for hop in connect::chain(target, &all)? {
-            if hop.auth_method == AuthMethod::Password {
-                match connect::saved_secret(keychain::read(&hop.id)) {
-                    Some(pw) => drop(secrets.passwords.insert(hop.id.clone(), pw)),
-                    None => return Err(format!("The password of {} is not saved. Connect to it once from Profiles and save the password.", hop.name)),
-                }
+        let chain = connect::chain(target, &all)?;
+        for hop in chain.iter().filter(|h| h.auth_method == AuthMethod::Password) {
+            if !self.passwords.contains_key(&hop.id) {
+                let read = keychain::read(&hop.id).map_err(|_| format!("Portix could not read the saved password of {} from the keychain. If macOS asked, choose Always Allow, then try again.", hop.name))?;
+                let pw = connect::saved_secret(Ok(read)).ok_or_else(|| format!("The password of {} is not saved. Connect to it once from Profiles and save the password.", hop.name))?;
+                self.passwords.insert(hop.id.clone(), pw);
+            }
+            secrets.passwords.insert(hop.id.clone(), self.passwords[&hop.id].clone());
+        }
+        let ran = ssh_exec::run(connect::build(target, &all, &secrets)?, &command, &args);
+        // A refused password may have been changed in Profiles since: read it again next time.
+        if ran.as_ref().is_err_and(|e| e.contains("ermission denied") || e.contains("uthentication")) {
+            for hop in &chain {
+                self.passwords.remove(&hop.id);
             }
         }
-        ssh_exec::run(connect::build(target, &all, &secrets)?, &command, &args)
+        ran
     }
 }
 
@@ -189,6 +204,7 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         data: data.to_path_buf(),
         id: id.to_owned(),
         profiles: profiles.to_path_buf(),
+        passwords: Default::default(),
     };
     let mut store = Store::new(engine(), state);
     store.limiter(|s| &mut s.limits);
@@ -385,7 +401,9 @@ mod tests {
         let tree = view();
         assert!(tree.contains(r#""type":"steps""#) && tree.contains("The password of edge is not saved") && tree.contains("Try again"), "{tree}");
         keychain::SAVED.lock().unwrap().push(("p1".into(), "pw one".into()));
+        keychain::READS.store(0, std::sync::atomic::Ordering::SeqCst);
         ev("retry", "");
+        assert_eq!(keychain::READS.load(std::sync::atomic::Ordering::SeqCst), 1, "the keychain is asked once, not for every command");
         let tree = view();
         assert!(tree.contains("edge") && tree.contains(r#""selected":"prod""#) && tree.contains("web-1"), "{tree}");
         assert!(!tree.contains("172.24") && !tree.contains("pw one") && !tree.contains("root"), "neither the address, user nor password shows");
