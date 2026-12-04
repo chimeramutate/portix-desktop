@@ -66,6 +66,8 @@ pub struct Pages {
     pub current: Option<Key>,
     /// The select whose list is open: (view, element id).
     open_select: Option<(Key, String)>,
+    /// The nav item clicked, shown chosen while the extension loads it.
+    nav_pending: HashMap<Key, String>,
     /// The search box of the open select's list, when it is long.
     select_search: Option<Entity<TextInput>>,
     /// A form's text fields: (view, form id, field name).
@@ -304,6 +306,7 @@ impl Workspace {
                         this.extensions.pages.searches.insert(k, input);
                     }
                 }
+                this.extensions.pages.nav_pending.remove(&key);
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
                 page.quiet = false;
@@ -409,11 +412,13 @@ impl Workspace {
     }
 
     fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let busy = self.extensions.pages.pages.get(key).is_some_and(|p| p.busy && !p.quiet);
         div()
             .flex()
             .gap_5()
-            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(320.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
+            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(248.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
+            // While the extension works, what is shown is the old answer: dim it.
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().when(busy, |d| d.opacity(0.55)).children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
     }
 
     /// A dropdown with its label: above it, or beside it in a row of controls.
@@ -697,6 +702,7 @@ impl Workspace {
     /// A list of sections in groups, like a cluster browser's side bar.
     #[allow(clippy::too_many_arguments)]
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let selected = self.extensions.pages.nav_pending.get(key).map(String::as_str).or(selected);
         div().flex().flex_col().gap_3().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
             div()
                 .flex()
@@ -728,7 +734,10 @@ impl Workspace {
                         .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
                         .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)))
                         .child(item.label.clone())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((nid.clone(), value.clone())), cx)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.nav_pending.insert(k.clone(), value.clone());
+                            this.extension_call(k.clone(), Some((nid.clone(), value.clone())), cx)
+                        }))
                 }))
         }))
     }
@@ -946,8 +955,7 @@ impl Workspace {
                     )
                     .child(div().min_w(px(72.)).text_sm().text_color(rgb(p.muted)).child(count)),
             )
-            .child(div().flex_1())
-            .child(div().text_sm().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
+            .child(div().flex_1().min_w_0().text_right().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
             .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
