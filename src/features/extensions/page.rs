@@ -239,7 +239,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p, cx).size_full().p_5().flex().flex_col().gap_4().child(self.split(&key, side, main, p, cx).flex_1().min_h_0()).into_any_element();
+            return self.header(&label, busy, p, cx).size_full().flex().flex_col().child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
@@ -317,7 +317,7 @@ impl Workspace {
         div()
             .flex()
             .gap_5()
-            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(360.)).flex_none().h_full().overflow_y_scroll().flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
+            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(320.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().gap_3().children(main.iter().map(|c| self.ext_node(key, c, p, cx))))
     }
 
@@ -414,8 +414,9 @@ impl Workspace {
                     })
                     .into_arg(),
                 );
+                // At least 220 wide in a row; a column, like a split's side, stretches it.
                 div()
-                    .w(px(220.))
+                    .min_w(px(220.))
                     .flex()
                     .flex_col()
                     .gap(px(6.))

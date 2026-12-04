@@ -367,7 +367,8 @@ fn dropdown_in(
                 .on_click(move |_: &ClickEvent, w, cx| on_toggle(w, cx)),
         )
         .when(open, |d| {
-            let panel = div().flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).children(list);
+            // A long list scrolls inside the panel instead of running off the window.
+            let panel = div().id(SharedString::from(format!("{id}-list"))).flex().flex_col().max_h(px(280.)).overflow_y_scroll().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).children(list);
             if floating {
                 // Drawn after everything else, so it covers what is below and takes its clicks.
                 d.relative().child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(1))
