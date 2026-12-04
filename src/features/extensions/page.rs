@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use portix_extension::ui::{Card, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListHorizontalSizingBehavior, PathPromptOptions, ScrollStrategy, StyledText, UniformListScrollHandle, div, prelude::*, px, rgb, uniform_list};
+use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, uniform_list};
 
 use super::find;
 use super::root;
@@ -43,9 +43,13 @@ type LogAt = (usize, usize);
 
 /// Where a log is scrolled to.
 struct LogScroll {
-    handle: UniformListScrollHandle,
-    /// Lines it had when last drawn: more means new lines to scroll to.
+    /// Lines wrap, so each has its own height; the list keeps to the bottom
+    /// like a chat, so new lines show while you are at the end.
+    handle: ListState,
+    /// Lines it had when last drawn, and its first line: more lines after
+    /// the same first are added; anything else is a new log.
     lines: Cell<usize>,
+    first: RefCell<String>,
     /// The match last scrolled to, as "index:query".
     target: RefCell<String>,
 }
@@ -263,7 +267,7 @@ impl Workspace {
                         })
                         .detach();
                         if k.1 == LOG {
-                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: UniformListScrollHandle::new(), lines: Cell::new(0), target: RefCell::default() });
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lines: Cell::new(0), first: RefCell::default(), target: RefCell::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
                     }
@@ -812,19 +816,26 @@ impl Workspace {
         let count_lines = rows.len();
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
-            if query.is_empty() {
-                if s.lines.get() != count_lines && count_lines > 0 {
-                    s.handle.scroll_to_item(count_lines - 1, ScrollStrategy::Bottom);
+            let first = rows.first().map(|l| format!("{}{}", l.time, l.text)).unwrap_or_default();
+            let (old, same_start) = (s.lines.get(), *s.first.borrow() == first);
+            if old != count_lines || !same_start {
+                if same_start && count_lines > old {
+                    s.handle.splice(old..old, count_lines - old);
+                } else {
+                    s.handle.reset(count_lines);
                 }
+                *s.first.borrow_mut() = first;
+                s.lines.set(count_lines);
+            }
+            if query.is_empty() {
                 s.target.borrow_mut().clear();
             } else if let Some((line, _)) = matches.get(current) {
                 let target = format!("{current}:{query}");
                 if *s.target.borrow() != target {
-                    s.handle.scroll_to_item(*line, ScrollStrategy::Center);
+                    s.handle.scroll_to_reveal_item(*line);
                     *s.target.borrow_mut() = target;
                 }
             }
-            s.lines.set(count_lines);
         }
         let mut by_line: HashMap<usize, Vec<(std::ops::Range<usize>, HighlightStyle)>> = HashMap::new();
         for (ix, (line, range)) in matches.iter().enumerate() {
@@ -877,114 +888,111 @@ impl Workspace {
         let picked = pages.picked.get(key).copied();
         let pick_bg = gpui::rgba((p.accent << 8) | 0x55);
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
-        let list = uniform_list(list_id.clone(), count_lines, move |range, _, _| {
-            range
-                .map(|ix| {
-                    let line = &list_rows[ix];
-                    let tone = line.status.map(|s| status_color(p, s));
-                    // The badge, the bar and the tint say the level; the message stays
-                    // readable. Without a badge, the colour is the only sign.
-                    let text_color = match (line.status, line.level.is_empty()) {
-                        (Some(Status::Error), true) => p.danger,
-                        (Some(Status::Warning), true) => p.amber,
-                        _ => p.text,
-                    };
-                    // An empty line still takes a line's height.
-                    let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
-                    let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
-                    let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
-                    // Several lines picked: whole rows; text in one line: just that text.
-                    let (on, text_pick) = match picked {
-                        Some((a, b)) if a.0 != b.0 => ((a.0.min(b.0)..=a.0.max(b.0)).contains(&ix), None),
-                        Some((a, b)) if a.0 == ix && a.1 != b.1 => (false, Some(a.1.min(b.1)..a.1.max(b.1).min(message.len()))),
-                        _ => (false, None),
-                    };
-                    let highlights = match text_pick {
-                        Some(r) => vec![(r, HighlightStyle { background_color: Some(pick_bg.into()), ..Default::default() })],
-                        None => by_line.borrow_mut().remove(&ix).unwrap_or_default(),
-                    };
-                    let styled = StyledText::new(message.clone()).with_highlights(highlights);
-                    let layout = styled.layout().clone();
-                    let (at_down, at_move) = (layout.clone(), layout);
-                    let len = message.len();
-                    let at = move |l: &gpui::TextLayout, pos| l.index_for_position(pos).unwrap_or_else(|i| i).min(len);
-                    let hover = p.selected_soft;
-                    div()
-                        .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .pl_2()
-                        .pr_3()
-                        .py(px(3.))
-                        .border_l_2()
-                        .border_color(match line.status {
-                            Some(Status::Error | Status::Warning) => rgb(tone.unwrap_or(p.border)),
-                            _ => gpui::rgba(0),
-                        })
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x14)))
-                        .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
-                        .hover(move |h| h.bg(rgb(hover)))
-                        .when(on, |d| d.bg(rgb(p.selected)))
-                        .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().text_color(rgb(p.muted)).child(line.time.clone())))
-                        .when_some(level_w, |d, w| {
-                            d.child(div().w(px(w)).flex_none().flex().when(!line.level.is_empty(), |d| {
-                                let c = tone.unwrap_or(p.muted);
-                                d.child(div().px_1().rounded(px(3.)).bg(gpui::rgba((c << 8) | 0x24)).text_color(rgb(c)).child(line.level.clone()))
-                            }))
-                        })
-                        .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.muted)).child(line.source.clone())))
-                        .child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled))
-                        // Press and drag within a line's text to pick some of it, or across
-                        // lines (or Shift+click) to pick them; letting go copies what is
-                        // picked, the whole line for a plain click.
-                        .on_mouse_down(gpui::MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
-                            let here = (ix, at(&at_down, ev.position));
-                            let _ = this_down.update(cx, |this, cx| {
-                                let pages = &mut this.extensions.pages;
-                                let anchor = if ev.modifiers.shift { pages.picked.get(&k_down).map_or(here, |p| p.0) } else { here };
-                                pages.picked.insert(k_down.clone(), (anchor, here));
-                                pages.dragging = Some(k_down.clone());
-                                cx.notify();
-                            });
-                        })
-                        .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, cx: &mut gpui::App| {
-                            if ev.pressed_button != Some(gpui::MouseButton::Left) {
-                                return;
-                            }
-                            let here = (ix, at(&at_move, ev.position));
-                            let _ = this_move.update(cx, |this, cx| {
-                                let pages = &mut this.extensions.pages;
-                                if pages.dragging.as_ref() == Some(&k_move) && let Some(p) = pages.picked.get_mut(&k_move) && p.1 != here {
-                                    p.1 = here;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .on_mouse_up(gpui::MouseButton::Left, move |_: &gpui::MouseUpEvent, _, cx: &mut gpui::App| {
-                            let picked = this_up.update(cx, |this, _| {
-                                let pages = &mut this.extensions.pages;
-                                pages.dragging.take()?;
-                                pages.picked.get(&k_up).copied()
-                            });
-                            let Ok(Some((a, b))) = picked else { return };
-                            let (copy, said) = picked_text(&all, a, b);
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy));
-                            let _ = this_up.update(cx, |this, cx| {
-                                this.extensions.pages.copied.insert(k_up.clone(), said);
-                                cx.notify();
-                            });
-                        })
+        let state = scroll.map_or_else(|| ListState::new(count_lines, ListAlignment::Bottom, px(600.)), |s| s.handle.clone());
+        let list = list(state, move |ix, _, _| {
+            let line = &list_rows[ix];
+            let tone = line.status.map(|s| status_color(p, s));
+            // The badge, the bar and the tint say the level; the message stays
+            // readable. Without a badge, the colour is the only sign.
+            let text_color = match (line.status, line.level.is_empty()) {
+                (Some(Status::Error), true) => p.danger,
+                (Some(Status::Warning), true) => p.amber,
+                _ => p.text,
+            };
+            // An empty line still takes a line's height.
+            let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
+            let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
+            let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
+            // Several lines picked: whole rows; text in one line: just that text.
+            let (on, text_pick) = match picked {
+                Some((a, b)) if a.0 != b.0 => ((a.0.min(b.0)..=a.0.max(b.0)).contains(&ix), None),
+                Some((a, b)) if a.0 == ix && a.1 != b.1 => (false, Some(a.1.min(b.1)..a.1.max(b.1).min(message.len()))),
+                _ => (false, None),
+            };
+            let highlights = match text_pick {
+                Some(r) => vec![(r, HighlightStyle { background_color: Some(pick_bg.into()), ..Default::default() })],
+                None => by_line.borrow().get(&ix).cloned().unwrap_or_default(),
+            };
+            let styled = StyledText::new(message.clone()).with_highlights(highlights);
+            let layout = styled.layout().clone();
+            let (at_down, at_move) = (layout.clone(), layout);
+            let len = message.len();
+            let at = move |l: &gpui::TextLayout, pos| l.index_for_position(pos).unwrap_or_else(|i| i).min(len);
+            let hover = p.selected_soft;
+            div()
+                .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_3()
+                .pl_2()
+                .pr_3()
+                .py(px(4.))
+                .line_height(px(18.))
+                .border_l_2()
+                .border_color(match line.status {
+                    Some(Status::Error | Status::Warning) => rgb(tone.unwrap_or(p.border)),
+                    _ => gpui::rgba(0),
                 })
-                .collect()
+                .cursor_pointer()
+                .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x14)))
+                .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
+                .hover(move |h| h.bg(rgb(hover)))
+                .when(on, |d| d.bg(rgb(p.selected)))
+                .when_some(time_w, |d, w| d.child(div().w(px(w)).flex_none().whitespace_nowrap().text_color(rgb(p.muted)).child(line.time.clone())))
+                .when_some(level_w, |d, w| {
+                    d.child(div().w(px(w)).flex_none().flex().when(!line.level.is_empty(), |d| {
+                        let c = tone.unwrap_or(p.muted);
+                        d.child(div().px_1().rounded(px(3.)).bg(gpui::rgba((c << 8) | 0x24)).text_color(rgb(c)).child(line.level.clone()))
+                    }))
+                })
+                .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().truncate().text_color(rgb(p.muted)).child(line.source.clone())))
+                // The message wraps in the room left.
+                .child(div().flex_1().min_w_0().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled))
+                // Press and drag within a line's text to pick some of it, or across
+                // lines (or Shift+click) to pick them; letting go copies what is
+                // picked, the whole line for a plain click.
+                .on_mouse_down(gpui::MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, cx: &mut gpui::App| {
+                    let here = (ix, at(&at_down, ev.position));
+                    let _ = this_down.update(cx, |this, cx| {
+                        let pages = &mut this.extensions.pages;
+                        let anchor = if ev.modifiers.shift { pages.picked.get(&k_down).map_or(here, |p| p.0) } else { here };
+                        pages.picked.insert(k_down.clone(), (anchor, here));
+                        pages.dragging = Some(k_down.clone());
+                        cx.notify();
+                    });
+                })
+                .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, cx: &mut gpui::App| {
+                    if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                        return;
+                    }
+                    let here = (ix, at(&at_move, ev.position));
+                    let _ = this_move.update(cx, |this, cx| {
+                        let pages = &mut this.extensions.pages;
+                        if pages.dragging.as_ref() == Some(&k_move) && let Some(p) = pages.picked.get_mut(&k_move) && p.1 != here {
+                            p.1 = here;
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_up(gpui::MouseButton::Left, move |_: &gpui::MouseUpEvent, _, cx: &mut gpui::App| {
+                    let picked = this_up.update(cx, |this, _| {
+                        let pages = &mut this.extensions.pages;
+                        pages.dragging.take()?;
+                        pages.picked.get(&k_up).copied()
+                    });
+                    let Ok(Some((a, b))) = picked else { return };
+                    let (copy, said) = picked_text(&all, a, b);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy));
+                    let _ = this_up.update(cx, |this, cx| {
+                        this.extensions.pages.copied.insert(k_up.clone(), said);
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
         })
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .flex_1()
-        .py_1()
-        .when_some(scroll, |d, s| d.track_scroll(s.handle.clone()));
+        .py_1();
         // Column headings, as wide as the columns below; only for a log in columns.
         let header = (time_w.is_some() || level_w.is_some() || source_w.is_some()).then(|| {
             let name = |i: usize| columns.get(i).cloned().unwrap_or_else(|| ["Time", "Level", "Source", "Message"][i].to_owned());
