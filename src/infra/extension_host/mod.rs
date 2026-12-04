@@ -410,11 +410,21 @@ mod tests {
         assert!(view().contains(r#""cells":["shop","1/3","0","0","-","default"]"#), "{}", view());
         // A deployment's page: counts, image, conditions and its pods; a change runs only once confirmed.
         ev("resources", "default/shop");
+        // It opens on its pods; the other parts are tabs.
         let tree = view();
-        assert!(tree.contains(r#""cells":["1/3","3","1","RollingUpdate","#) && tree.contains(r#""cells":["web","shop:1.2","—","—","—"]"#) && tree.contains(r#""cells":["web","—","8080","TCP"]"#) && tree.contains("MinimumReplicasUnavailable") && tree.contains(r#""id":"deployment-pods""#) && tree.contains(r#""id":"default/web-1""#), "{tree}");
+        assert!(tree.contains(r#""cells":["1/3","3","1","RollingUpdate","#) && tree.contains(r#""id":"detail-tabs""#) && tree.contains(r#""selected":"pods""#) && tree.contains(r#""id":"default/web-1""#), "{tree}");
+        assert!(!tree.contains("MinimumReplicasUnavailable"), "one tab at a time: {tree}");
+        ev("detail-tabs", "containers");
+        let tree = view();
+        assert!(tree.contains(r#""cells":["web","shop:1.2","—","—","—"]"#) && tree.contains(r#""cells":["web","—","8080","TCP"]"#), "{tree}");
+        ev("detail-tabs", "reached");
+        let tree = view();
         assert!(tree.contains(r#""cells":["Service shop","ClusterIP","10.0.0.5:80","8080/TCP","—"]"#) && tree.contains(r#""copy":true"#), "where it is reached, to copy: {tree}");
-        ev("deployment-yaml", "");
+        ev("detail-tabs", "conditions");
+        assert!(view().contains("MinimumReplicasUnavailable"), "{}", view());
+        ev("detail-tabs", "yaml");
         assert!(view().contains("kind: Deployment"), "{}", view());
+        ev("detail-tabs", "pods");
         ev("redeploy", "");
         assert!(view().contains("Redeploy shop?"), "{}", view());
         assert!(!std::fs::read_to_string(&calls).unwrap().contains("rollout"), "nothing changes before it is confirmed");
