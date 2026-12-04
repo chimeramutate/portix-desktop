@@ -27,8 +27,45 @@ pub fn installed() -> Vec<Editor> {
     installed_in(&apps)
 }
 
-/// Linux has no `.app` folders to look in: the desktop's default app opens files.
-#[cfg(not(target_os = "macos"))]
+/// The first of `commands` that is an executable file in one of `dirs`.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn find_in(dirs: &[PathBuf], commands: &[&'static str]) -> Option<(&'static str, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    commands.iter().find_map(|c| {
+        dirs.iter().map(|d| d.join(c)).find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)).map(|p| (*c, p))
+    })
+}
+
+/// The editors of `LINUX_EDITORS` found in `dirs`, then the default app.
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn linux_editors_in(dirs: &[PathBuf]) -> Vec<Editor> {
+    let mut found: Vec<Editor> = crate::domain::sftp::editors::LINUX_EDITORS.iter().filter_map(|(name, commands)| find_in(dirs, commands).map(|(c, _)| Editor { name, app: Some(c) })).collect();
+    found.push(DEFAULT_APP);
+    found
+}
+
+/// Where Linux keeps programs: PATH, and the places an app opened from the
+/// desktop may not have on its PATH (Snap, Flatpak, `~/.local/bin`).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn program_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    dirs.extend(["/usr/local/bin", "/usr/bin", "/snap/bin", "/var/lib/flatpak/exports/bin"].map(PathBuf::from));
+    if let Some(home) = std::env::home_dir() {
+        dirs.extend([home.join(".local/bin"), home.join(".local/share/flatpak/exports/bin")]);
+    }
+    dirs
+}
+
+/// The code and text editors installed, then the default app. Touches the disk.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn installed() -> Vec<Editor> {
+    linux_editors_in(&program_dirs())
+}
+
+/// Windows opens files with their default app.
+#[cfg(windows)]
 pub fn installed() -> Vec<Editor> {
     vec![DEFAULT_APP]
 }
@@ -51,11 +88,19 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     Command::new("/usr/bin/open").arg("-R").arg(path).status().map(drop)
 }
 
-/// The default app for the file; the path is one argument, never a shell's.
+/// The editor chosen, else the default app; the path is one argument, never
+/// a shell's. An editor keeps running after this returns.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn open(editor: Editor, path: &Path) -> io::Result<()> {
-    let status = Command::new("xdg-open").arg(path).status()?;
-    if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} could not open the file", editor.name))) }
+    let Some(command) = editor.app else {
+        let status = Command::new("xdg-open").arg(path).status()?;
+        return if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} could not open the file", editor.name))) };
+    };
+    let (_, program) = find_in(&program_dirs(), &[command]).ok_or_else(|| io::Error::other(format!("{} is no longer installed", editor.name)))?;
+    let mut child = Command::new(program).arg(path).spawn()?;
+    // Waited for elsewhere, so it does not linger once closed.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// The folder holding `path`, in the file manager.
@@ -101,5 +146,26 @@ mod tests {
         let got: Vec<&str> = installed_in(std::slice::from_ref(&dir)).iter().map(|e| e.name).collect();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, ["Zed", DEFAULT_APP.name]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_editors_are_found_by_their_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("portix-linux-editors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bin, flatpak) = (dir.join("bin"), dir.join("flatpak"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&flatpak).unwrap();
+        for (d, name, mode) in [(&bin, "gedit", 0o755), (&flatpak, "com.visualstudio.code", 0o755), (&bin, "subl", 0o644)] {
+            std::fs::write(d.join(name), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(d.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        std::fs::create_dir_all(bin.join("kate")).unwrap();
+        let got = linux_editors_in(&[bin, flatpak]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let names: Vec<&str> = got.iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Visual Studio Code", "gedit", DEFAULT_APP.name], "code editors first; a file that cannot run, or a folder, is not an editor");
+        assert_eq!(got[0].app, Some("com.visualstudio.code"));
     }
 }

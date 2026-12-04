@@ -41,6 +41,9 @@ pub fn run() {
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(11.))),
                 }),
+                // Linux matches the window to portix.desktop by this (Wayland's
+                // app id, X11's WM_CLASS): its name and icon in the dock and switcher.
+                app_id: Some("portix".into()),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Workspace::new(store, window, cx)),
