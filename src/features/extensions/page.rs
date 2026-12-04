@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Duration;
 
-use portix_extension::ui::{Node, Status, TextStyle};
+use portix_extension::ui::{Card, Node, Status, Step, StepState, TextStyle};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, PathPromptOptions, ScrollHandle, StyledText, div, prelude::*, px, rgb};
 
@@ -159,7 +159,7 @@ impl Workspace {
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
         let capabilities = installed.manifest.capabilities.clone();
         let pages = &mut self.extensions.pages;
-        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext)));
+        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext), crate::infra::ssh::backend::home().unwrap_or_default().join(".portix/profiles.json")));
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
         let page = pages.pages.entry(key.clone()).or_default();
@@ -180,7 +180,7 @@ impl Workspace {
                 if let Ok(t) = &tree {
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
-                        Node::Table { id, search: Some(_), .. } => boxes.push(id.clone()),
+                        Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
                         Node::Log { .. } => boxes.push(LOG.to_owned()),
                         _ => {}
                     });
@@ -425,6 +425,8 @@ impl Workspace {
             }
             Node::Table { id, columns, rows, selected, search } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), p, cx).into_any_element(),
             Node::Log { text, .. } => self.log(key, text, p, cx),
+            Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
+            Node::Steps { steps } => steps_row(p, steps).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Empty { title, text } => div()
                 .py_6()
@@ -503,6 +505,49 @@ impl Workspace {
         match (input, search) {
             (Some(input), Some(label)) => div().flex().flex_col().gap_2().child(field(p, label, input.into_any_element())).child(rows),
             _ => rows,
+        }
+    }
+
+    /// Cards in a grid, like the SSH profiles; the search box hides cards
+    /// without the typed text.
+    fn ext_cards(&self, key: &Key, id: &str, cards: &[Card], search: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
+        let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
+        let shown: Vec<(usize, &Card)> = cards.iter().enumerate().filter(|(_, c)| find::row_shown(&[c.title.clone(), c.subtitle.clone(), c.badge.clone()], &query)).collect();
+        let none = shown.is_empty() && !cards.is_empty();
+        let grid = div().flex().flex_wrap().gap_3().children(shown.into_iter().map(|(ix, c)| {
+            let (k, cid, value) = (key.clone(), id.to_owned(), c.id.clone());
+            let accent = p.accent;
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
+                .tab_index(0)
+                .w(px(240.))
+                .p_4()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface_card))
+                .cursor_pointer()
+                .hover(move |h| h.border_color(rgb(accent)))
+                .focus(move |f| f.border_color(rgb(accent)))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(c.title.clone()))
+                        .when(!c.badge.is_empty(), |d| d.child(div().flex_none().px_2().rounded(px(4.)).bg(rgb(p.surface_dark)).text_xs().text_color(rgb(p.muted)).child(c.badge.clone()))),
+                )
+                .when(!c.subtitle.is_empty(), |d| d.child(div().truncate().text_sm().text_color(rgb(p.muted)).child(c.subtitle.clone())))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((cid.clone(), value.clone())), cx)))
+        }));
+        let grid = grid.when(none, |d| d.child(div().text_sm().text_color(rgb(p.muted)).child(format!("Nothing matches \u{201c}{}\u{201d}.", query.trim()))));
+        match (input, search) {
+            (Some(input), Some(label)) => div().flex().flex_col().gap_3().child(field(p, label, input.into_any_element()).max_w(px(360.))).child(grid),
+            _ => grid,
         }
     }
 
@@ -602,6 +647,31 @@ impl Workspace {
             }));
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
+}
+
+/// Steps in a row: a mark that says done, failed or waiting (in words as
+/// well as color), the label, and what it found.
+fn steps_row(p: &'static Palette, steps: &[Step]) -> Div {
+    div().flex().flex_wrap().gap_6().children(steps.iter().map(|s| {
+        let (mark, color) = match s.state {
+            StepState::Done => ("\u{2713}", p.green),
+            StepState::Failed => ("\u{2715}", p.danger),
+            StepState::Waiting => ("\u{2022}", p.muted),
+        };
+        div()
+            .w(px(220.))
+            .flex()
+            .gap_2()
+            .child(div().size(px(22.)).flex_none().rounded_full().border_1().border_color(rgb(color)).text_color(rgb(color)).text_xs().flex().items_center().justify_center().child(mark))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(s.label.clone()))
+                    .when(!s.detail.is_empty(), |d| d.child(div().text_xs().text_color(rgb(if s.state == StepState::Failed { p.danger } else { p.muted })).child(s.detail.clone()))),
+            )
+    }))
 }
 
 /// Ties an element's listener to Workspace callbacks the form widgets take.

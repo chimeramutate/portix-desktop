@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use crate::domain::ssh::connect;
-use crate::domain::ssh::profiles::{AuthMethod, Profile, SAVED_PASSWORD};
+use crate::domain::ssh::profiles::{AuthMethod, KUBERNETES, Profile, SAVED_PASSWORD};
 use crate::domain::ssh::profiles::Fields;
 
 /// Holds no secret: the password lives only in the TextInput.
@@ -22,6 +22,8 @@ pub struct Draft {
     pub startup_command: String,
     pub font_size: String,
     pub forward_agent: bool,
+    /// Extensions allowed to run their commands here, by id.
+    pub extensions: Vec<String>,
 }
 
 fn num(n: f32) -> String {
@@ -48,6 +50,12 @@ impl Draft {
             startup_command: p.startup_command.clone(),
             font_size: num(p.terminal_font_size.unwrap_or(14.0)),
             forward_agent: p.forward_agent,
+            extensions: p.extensions.iter().cloned().chain(p.allows_extension(KUBERNETES).then(|| KUBERNETES.to_owned())).fold(Vec::new(), |mut v, e| {
+                if !v.contains(&e) {
+                    v.push(e);
+                }
+                v
+            }),
         }
     }
 
@@ -111,6 +119,11 @@ impl Draft {
             if before.as_ref().is_none_or(|b| b[i].1 != v) {
                 out.insert(k.into(), v);
             }
+        }
+        // Written only when it changed, with the Flutter app's switch kept in step.
+        if original.map_or(!self.extensions.is_empty(), |o| o.extensions != self.extensions) {
+            out.insert("extensions".into(), json!(self.extensions));
+            out.insert("runsKubernetes".into(), json!(self.extensions.iter().any(|e| e == KUBERNETES)));
         }
         let label = self.label(password_typed || had_saved);
         if original.is_none_or(|o| o.auth != self.auth || o.label(had_saved) != label) {
@@ -210,6 +223,11 @@ mod tests {
         edited.name = "m".into();
         assert!(!edited.changes(Some(&d), false, false).contains_key("runsKubernetes"));
         assert!(!named("N", "h").changes(None, false, false).contains_key("runsKubernetes"));
+        assert_eq!(d.extensions, ["kubernetes"], "the Flutter switch shows as the Kubernetes extension");
+        let mut off = d.clone();
+        off.extensions.clear();
+        let c = off.changes(Some(&d), false, false);
+        assert_eq!((c["extensions"].clone(), c["runsKubernetes"].clone()), (json!([]), json!(false)), "unticking turns the Flutter switch off too");
     }
 
     #[test]

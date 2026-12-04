@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, mpsc};
 
 use portix_extension::manifest::{Capability, may_run, may_run_ssh};
+
+use crate::domain::ssh::connect::{self, Secrets};
+use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use tokio::sync::oneshot;
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
@@ -21,7 +24,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, host, process, secrets, ssh, storage};
+use self::portix::extension::{files, host, process, ssh, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -47,8 +50,10 @@ struct State {
     log: Vec<String>,
     /// Where its `storage` settings live.
     data: PathBuf,
-    /// Names its secrets in the keychain.
+    /// Which SSH profiles it may use: those that allow this id.
     id: String,
+    /// The user's SSH profiles, `~/.portix/profiles.json`.
+    profiles: PathBuf,
 }
 
 impl WasiView for State {
@@ -106,67 +111,60 @@ impl files::Host for State {
     }
 }
 
-/// A secret's keychain account: the extension's own, so one extension never
-/// reaches another's, nor a profile's (those are named by a UUID).
-fn secret_account(id: &str, name: &str) -> Result<String, String> {
-    let ok = !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if ok { Ok(format!("extension:{id}:{name}")) } else { Err(format!("\"{name}\" is not a secret name: letters, digits, . - and _.")) }
-}
-
-/// The keychain, or a map in tests, which never touch the real keychain.
+/// Saved profile passwords: the keychain, or a map in tests, which never
+/// touch the real keychain.
 mod keychain {
     #[cfg(not(test))]
-    pub use crate::infra::ssh::keychain::{delete_password as delete, read_password as read, save_password as save};
+    pub use crate::infra::ssh::keychain::read_password as read;
 
     #[cfg(test)]
-    static SECRETS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    pub static SAVED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
     #[cfg(test)]
-    pub fn read(account: &str) -> Result<Option<String>, String> {
-        Ok(SECRETS.lock().unwrap().iter().find(|(a, _)| a == account).map(|(_, v)| v.clone()))
-    }
-
-    #[cfg(test)]
-    pub fn save(account: &str, value: &str) -> Result<(), String> {
-        delete(account)?;
-        SECRETS.lock().unwrap().push((account.to_owned(), value.to_owned()));
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn delete(account: &str) -> Result<(), String> {
-        SECRETS.lock().unwrap().retain(|(a, _)| a != account);
-        Ok(())
+    pub fn read(id: &str) -> Result<Option<String>, String> {
+        Ok(SAVED.lock().unwrap().iter().find(|(a, _)| a == id).map(|(_, v)| v.clone()))
     }
 }
 
-impl secrets::Host for State {
-    fn set(&mut self, name: String, value: String) -> Result<(), String> {
-        if !self.capabilities.contains(&Capability::Storage) {
-            return Err("This extension may not keep passwords: it did not ask for the storage capability.".into());
-        }
-        keychain::save(&secret_account(&self.id, &name)?, &value)
+impl State {
+    fn may_use_ssh(&self) -> bool {
+        self.capabilities.iter().any(|c| matches!(c, Capability::SshExec { .. }))
     }
 
-    fn remove(&mut self, name: String) -> Result<(), String> {
-        if !self.capabilities.contains(&Capability::Storage) {
-            return Err("This extension may not keep passwords: it did not ask for the storage capability.".into());
-        }
-        keychain::delete(&secret_account(&self.id, &name)?)
+    /// The profiles the user allowed this extension to use.
+    fn allowed(&self) -> Result<(Vec<Profile>, Vec<Profile>), String> {
+        let all = crate::infra::ssh::store::load_profiles(&self.profiles)?;
+        let mine = all.iter().filter(|p| p.allows_extension(&self.id)).cloned().collect();
+        Ok((mine, all))
     }
 }
 
 impl ssh::Host for State {
-    fn run(&mut self, server: ssh::Server, command: String, args: Vec<String>) -> Result<String, String> {
+    fn profiles(&mut self) -> Vec<ssh::Profile> {
+        if !self.may_use_ssh() {
+            return Vec::new();
+        }
+        let (mine, _) = self.allowed().unwrap_or_default();
+        mine.into_iter().map(|p| ssh::Profile { id: p.id, name: p.name, group: p.group }).collect()
+    }
+
+    fn run(&mut self, profile_id: String, command: String, args: Vec<String>) -> Result<String, String> {
         if !may_run_ssh(&self.capabilities, &command, &args) {
             return Err(format!("This extension may not run `{command} {}` on a server.", args.join(" ")));
         }
-        let password = match &server.password_secret {
-            Some(name) => Some(keychain::read(&secret_account(&self.id, name)?)?.ok_or("The saved password is gone from the keychain; save the connection again.")?),
-            None => None,
-        };
-        let target = ssh_exec::Target { host: server.host, port: server.port, user: server.user, password, key_file: server.key_file };
-        ssh_exec::run(target, &command, &args)
+        let (mine, all) = self.allowed()?;
+        let target = mine.iter().find(|p| p.id == profile_id).ok_or("This server is no longer allowed for this extension: tick it again in the profile's settings.")?;
+        // Every hop's saved password, as connecting from Profiles reads them.
+        let mut secrets = Secrets::default();
+        for hop in connect::chain(target, &all)? {
+            if hop.auth_method == AuthMethod::Password {
+                match connect::saved_secret(keychain::read(&hop.id)) {
+                    Some(pw) => drop(secrets.passwords.insert(hop.id.clone(), pw)),
+                    None => return Err(format!("The password of {} is not saved. Connect to it once from Profiles and save the password.", hop.name)),
+                }
+            }
+        }
+        ssh_exec::run(connect::build(target, &all, &secrets)?, &command, &args)
     }
 }
 
@@ -175,7 +173,7 @@ struct Loaded {
     bindings: Extension,
 }
 
-fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path) -> Result<Loaded, String> {
+fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path, profiles: &std::path::Path) -> Result<Loaded, String> {
     let bytes = std::fs::read(wasm).map_err(|e| format!("Could not read {}: {e}", wasm.display()))?;
     let component = Component::new(engine(), &bytes).map_err(|e| format!("extension.wasm is not a Portix extension component: {e}"))?;
     let mut linker = Linker::<State>::new(engine());
@@ -190,6 +188,7 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         log: Vec::new(),
         data: data.to_path_buf(),
         id: id.to_owned(),
+        profiles: profiles.to_path_buf(),
     };
     let mut store = Store::new(engine(), state);
     store.limiter(|s| &mut s.limits);
@@ -219,15 +218,16 @@ pub struct Runner {
 
 impl Runner {
     /// Starts the thread; the code is compiled on the first call.
-    /// `data` is the file its `storage` settings go in, used only if it has that capability.
-    pub fn start(id: &str, wasm: PathBuf, capabilities: Vec<Capability>, data: PathBuf) -> Runner {
+    /// `data` is the file its `storage` settings go in, used only if it has that capability;
+    /// `profiles` is the user's SSH profiles file, used only with `ssh:exec`.
+    pub fn start(id: &str, wasm: PathBuf, capabilities: Vec<Capability>, data: PathBuf, profiles: PathBuf) -> Runner {
         let (jobs, rx) = mpsc::channel::<Job>();
         let ext = id.to_owned();
         let _ = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
             let mut loaded: Option<Loaded> = None;
             for job in rx {
                 if loaded.is_none() {
-                    match load(&ext, &wasm, &capabilities, &data) {
+                    match load(&ext, &wasm, &capabilities, &data, &profiles) {
                         Ok(l) => loaded = Some(l),
                         Err(e) => {
                             match job {
@@ -296,7 +296,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display(),
             expired = bin.join("expired").display()
         );
@@ -309,24 +309,46 @@ mod tests {
 
         let wasm = folder.join("extension.wasm");
         let data = bin.join("data.json");
-        let r = Runner::start("kubernetes", wasm.clone(), pkg.manifest.capabilities.clone(), data.clone());
-        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
-        portix_extension::ui::Node::parse(&tree).unwrap();
-        assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains("prod"), "{tree}");
-        r.event("pods", "pods", "web-1").blocking_recv().unwrap().unwrap();
-        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
-        assert!(tree.contains("12-04 10:00:02 line two") && tree.contains(r#""search":"Search pods""#) && tree.contains(r#""type":"split""#), "logs open after picking a pod: {tree}");
-        r.event("pods", "window", "Last hour").blocking_recv().unwrap().unwrap();
-        r.event("pods", "from", r#"{"time":"tomorrow; id"}"#).blocking_recv().unwrap().unwrap();
-        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains("Type the time as"), "a bad time is refused");
-        r.event("pods", "live", "").blocking_recv().unwrap().unwrap();
-        assert!(r.render("pods").blocking_recv().unwrap().unwrap().contains(r#""follow":"tick""#), "a live log asks Portix for ticks");
-        r.event("pods", "tick", "").blocking_recv().unwrap().unwrap();
-        let tree = r.render("pods").blocking_recv().unwrap().unwrap();
-        assert!(tree.contains("line three") && tree.matches("line two").count() == 1, "a tick adds new lines once: {tree}");
-        // A kubeconfig file connection: kubectl reads it, Portix keeps its path, only its name shows.
+        // The user's SSH profiles: edge allows Kubernetes as Flutter wrote it, gate by
+        // the new list, db not at all.
+        let profiles = bin.join("profiles.json");
+        std::fs::write(
+            &profiles,
+            r#"[{"id":"p1","name":"edge","group":"Prod","host":"172.24.66.36","port":22,"username":"root","authMethod":"password","runsKubernetes":true},
+                {"id":"p2","name":"db","host":"10.9.9.9","username":"admin","authMethod":"password"},
+                {"id":"p3","name":"gate","host":"10.1.1.1","username":"ops","authMethod":"password","extensions":["kubernetes"]}]"#,
+        )
+        .unwrap();
+        let start = |caps: Vec<Capability>, data: PathBuf| Runner::start("kubernetes", wasm.clone(), caps, data, profiles.clone());
+        let r = start(pkg.manifest.capabilities.clone(), data.clone());
         let ev = |id: &str, v: &str| r.event("pods", id, v).blocking_recv().unwrap().unwrap();
         let view = || r.render("pods").blocking_recv().unwrap().unwrap();
+
+        // The servers to pick from: this computer and the profiles that allow Kubernetes.
+        let tree = view();
+        portix_extension::ui::Node::parse(&tree).unwrap();
+        assert!(tree.contains(r#""type":"cards""#) && tree.contains(r#""id":"local""#) && tree.contains(r#""id":"ssh:p1""#) && tree.contains(r#""id":"ssh:p3""#), "{tree}");
+        assert!(!tree.contains("ssh:p2") && !tree.contains("172.24") && !tree.contains("root"), "only allowed profiles, and never their address or user: {tree}");
+
+        // Connecting checks the server, kubectl and the cluster, then shows the pods.
+        ev("servers", "local");
+        let tree = view();
+        assert!(tree.contains("web-1") && tree.contains("CrashLoopBackOff") && tree.contains(r#""type":"split""#) && tree.contains("← Servers"), "{tree}");
+        ev("pods", "web-1");
+        let tree = view();
+        assert!(tree.contains("12-04 10:00:02 line two") && tree.contains(r#""search":"Search pods""#), "logs open after picking a pod: {tree}");
+        ev("window", "Last hour");
+        ev("from", r#"{"time":"tomorrow; id"}"#);
+        assert!(view().contains("Type the time as"), "a bad time is refused");
+        ev("live", "");
+        assert!(view().contains(r#""follow":"tick""#), "a live log asks Portix for ticks");
+        ev("tick", "");
+        let tree = view();
+        assert!(tree.contains("line three") && tree.matches("line two").count() == 1, "a tick adds new lines once: {tree}");
+        ev("back", "");
+        assert!(view().contains(r#""type":"cards""#), "back to the servers");
+
+        // A kubeconfig file connection: kubectl reads it, Portix keeps its path, only its name shows.
         let kubeconfig = bin.join("rancher.yaml");
         std::fs::write(&kubeconfig, "apiVersion: v1\n").unwrap();
         ev("new", "");
@@ -334,50 +356,41 @@ mod tests {
         assert!(view().contains("rancher.yaml"), "the chosen file's name shows in the form");
         ev("new-file", r#"{"name":"staging-file"}"#);
         let tree = view();
-        assert!(tree.contains(r#""id":"staging-file""#) && tree.contains("rancher-prod") && tree.contains("Remove connection"), "{tree}");
+        assert!(tree.contains("staging-file") && tree.contains("rancher-prod") && tree.contains("Remove connection"), "{tree}");
         assert!(!tree.contains(&bin.to_string_lossy().to_string()), "the view never shows the full path");
         assert!(std::fs::read_to_string(&data).unwrap().contains("rancher.yaml"), "the path is in the extension's settings");
+        ev("back", "");
         ev("new", "");
         ev("new-file", r#"{"name":"STAGING-FILE"}"#);
         assert!(view().contains("already a connection"), "names are unique");
         ev("pick-file", &bin.join("broken.yaml").to_string_lossy());
         ev("new-file", r#"{"name":"broken"}"#);
-        assert!(view().contains("Could not connect: error: invalid configuration"));
+        assert!(view().contains("kubectl could not read this file: error: invalid configuration"), "{}", view());
         ev("cancel", "");
 
         // A fresh start lists the saved connection.
-        let again = Runner::start("kubernetes", wasm.clone(), pkg.manifest.capabilities.clone(), data.clone());
-        assert!(again.render("pods").blocking_recv().unwrap().unwrap().contains(r#""id":"staging-file""#));
+        let again = start(pkg.manifest.capabilities.clone(), data.clone());
+        assert!(again.render("pods").blocking_recv().unwrap().unwrap().contains(r#""id":"conn:staging-file""#));
 
         let ran = std::fs::read_to_string(&calls).unwrap();
-        assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ")), "only reading commands ran:\n{ran}");
+        assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ") || l.contains("version ")), "only reading commands ran:\n{ran}");
         assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
-        assert!(ran.contains("rancher.yaml --context rancher-prod --namespace default get pods"), "{ran}");
+        assert!(ran.contains("rancher.yaml --context rancher-prod --namespace default get pods") && ran.contains("--context prod version -o json --request-timeout=10s"), "{ran}");
 
-        // An SSH server over Portix's SSH (in tests, `sh` on this computer):
-        // the password goes in the keychain, never in settings or on screen.
-        ev("new", "");
-        ev("kind", "SSH server");
-        ev("new-ssh", r#"{"name":"x","host":"-oProxyCommand=sh","user":"root","password":"pw"}"#);
-        assert!(view().contains("Neither can start with -"));
-        ev("new-ssh", r#"{"name":"y","host":"10.0.0.9","user":"root","password":""}"#);
-        assert!(view().contains("Type the password, or choose a key file."));
-        ev("new-ssh", r#"{"name":"edge","host":"172.24.66.36","port":"2222","user":"root","password":"pw one"}"#);
+        // An SSH profile, over Portix's SSH (in tests, `sh` on this computer):
+        // its saved password is read from the keychain; nothing of it shows.
+        ev("servers", "ssh:p2");
+        assert!(view().contains(r#""type":"cards""#), "a profile that does not allow Kubernetes does not open");
+        ev("servers", "ssh:p1");
         let tree = view();
-        assert!(tree.contains(r#""id":"edge""#) && tree.contains("SSH server") && tree.contains(r#""selected":"prod""#), "{tree}");
-        assert!(!tree.contains("172.24") && !tree.contains("pw one"), "neither the address nor the password shows");
-        let saved = std::fs::read_to_string(&data).unwrap();
-        assert!(!saved.contains("pw one"), "the password is not in the settings");
-        let outer: serde_json::Value = serde_json::from_str(&saved).unwrap();
-        let conns: serde_json::Value = serde_json::from_str(outer["connections"].as_str().unwrap()).unwrap();
-        let edge = conns.as_array().unwrap().iter().find(|c| c["name"] == "edge").unwrap().clone();
-        assert_eq!(edge["port"], 2222);
-        let account = format!("extension:kubernetes:{}", edge["secret"].as_str().unwrap());
-        assert_eq!(keychain::read(&account).unwrap().as_deref(), Some("pw one"), "the password is in the keychain");
-        assert!(std::fs::read_to_string(&calls).unwrap().contains("--context prod --namespace default get pods -o json"));
-        ev("remove", "");
-        assert!(!view().contains(r#""id":"edge""#));
-        assert_eq!(keychain::read(&account).unwrap(), None, "removing the connection removes its password");
+        assert!(tree.contains(r#""type":"steps""#) && tree.contains("The password of edge is not saved") && tree.contains("Try again"), "{tree}");
+        keychain::SAVED.lock().unwrap().push(("p1".into(), "pw one".into()));
+        ev("retry", "");
+        let tree = view();
+        assert!(tree.contains("edge") && tree.contains(r#""selected":"prod""#) && tree.contains("web-1"), "{tree}");
+        assert!(!tree.contains("172.24") && !tree.contains("pw one") && !tree.contains("root"), "neither the address, user nor password shows");
+        assert!(!std::fs::read_to_string(&data).unwrap().contains("pw one"), "the password is not in the settings");
+        ev("back", "");
 
         // Rancher: a username and password get a token, which lists clusters and
         // then sits in a private kubeconfig per cluster. The password is never kept.
@@ -388,7 +401,7 @@ mod tests {
         assert!(view().contains("Rancher refused the username or password."));
         ev("new-rancher", &login("ranch", "s3cret pass"));
         let tree = view();
-        assert!(tree.contains(r#""id":"ranch""#) && tree.contains(r#""selected":"prod""#), "{tree}");
+        assert!(tree.contains("ranch") && tree.contains(r#""selected":"prod""#), "{tree}");
         assert!(!tree.contains("SECRETsecret") && !tree.contains("admin"), "the token and user are never on screen");
         let files_dir = crate::infra::extensions::files_dir(&data);
         let cluster_file = files_dir.join("rancher-ranch-c-m-abc12.yaml");
@@ -414,19 +427,23 @@ mod tests {
         ev("remove", "");
         assert!(!cluster_file.exists(), "removing the connection deletes the token");
         assert!(std::fs::read_to_string(&calls).unwrap().contains("create --raw /v3/tokens?action=logout"), "and logs it out of Rancher");
-        assert!(!view().contains(r#""id":"ranch""#));
+        let tree = view();
+        assert!(tree.contains(r#""type":"cards""#) && !tree.contains("conn:ranch"), "{tree}");
 
         // Without the storage capability, nothing is kept.
         let caps: Vec<Capability> = pkg.manifest.capabilities.iter().filter(|c| **c != Capability::Storage).cloned().collect();
-        let no_storage = Runner::start("kubernetes", wasm.clone(), caps, bin.join("other.json"));
+        let no_storage = start(caps, bin.join("other.json"));
         for (id, v) in [("new", String::new()), ("pick-file", kubeconfig.to_string_lossy().into_owned()), ("new-file", r#"{"name":"a"}"#.to_owned())] {
             no_storage.event("pods", id, &v).blocking_recv().unwrap().unwrap();
         }
         assert!(no_storage.render("pods").blocking_recv().unwrap().unwrap().contains("may not keep settings"));
         assert!(!bin.join("other.json").exists());
 
-        // Without its capabilities, no kubectl call gets through.
-        let denied = Runner::start("kubernetes", wasm, vec![], data);
+        // Without its capabilities, no kubectl call and no SSH profile gets through.
+        let denied = start(vec![], data);
+        let tree = denied.render("pods").blocking_recv().unwrap().unwrap();
+        assert!(!tree.contains("ssh:p1"), "{tree}");
+        denied.event("pods", "servers", "local").blocking_recv().unwrap().unwrap();
         assert!(denied.render("pods").blocking_recv().unwrap().unwrap().contains("may not run"));
         std::fs::remove_dir_all(&bin).unwrap();
     }
