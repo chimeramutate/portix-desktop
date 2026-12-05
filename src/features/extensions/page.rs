@@ -168,7 +168,12 @@ fn size(chars: usize) -> String {
 /// the row's: they neither pick nor copy the row.
 fn long_line_bar(p: &'static Palette, line: &LogLine, this: gpui::WeakEntity<Workspace>, key: Key) -> Div {
     let shown = line.text.chars().count();
-    let said = if line.expanded { format!("{} chars", size(line.total)) } else { format!("+{} more of {} chars", size(line.total.saturating_sub(shown)), size(line.total)) };
+    let said = match (line.expanded, line.total_lines) {
+        (true, 0) => format!("{} chars", size(line.total)),
+        (true, n) => format!("{n} lines, {} chars", size(line.total)),
+        (false, 0) => format!("+{} more of {} chars", size(line.total.saturating_sub(shown)), size(line.total)),
+        (false, n) => format!("+{} more lines", n - 1),
+    };
     type Act = Rc<dyn Fn(&mut Workspace, &mut Context<Workspace>)>;
     let link = |label: &'static str, act: Act| {
         let this = this.clone();
