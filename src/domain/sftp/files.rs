@@ -11,6 +11,8 @@ pub struct Entry {
     pub size: u64,
     pub modified: i64,
     pub mode: Option<u32>,
+    /// Remote only: the owning user, as the server names it.
+    pub owner: Option<String>,
 }
 
 pub fn sort_entries(v: &mut Vec<Entry>) {
@@ -25,6 +27,7 @@ pub enum SortBy {
     Size,
     Modified,
     Permissions,
+    Owner,
 }
 
 impl SortBy {
@@ -43,6 +46,7 @@ pub fn sort_view(v: &mut [&Entry], by: SortBy, descending: bool) {
             SortBy::Size => a.size.cmp(&b.size),
             SortBy::Modified => a.modified.cmp(&b.modified),
             SortBy::Permissions => a.mode.cmp(&b.mode),
+            SortBy::Owner => a.owner.cmp(&b.owner),
         };
         let key = if descending { key.reverse() } else { key };
         group(a).cmp(&group(b)).then(key).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -56,7 +60,7 @@ pub fn with_parent(mut v: Vec<Entry>, dir: &str, remote: bool) -> Vec<Entry> {
         Path::new(dir).parent().map(|p| p.to_string_lossy().into_owned())
     };
     if let Some(path) = parent {
-        v.insert(0, Entry { name: "..".into(), path, is_dir: true, size: 0, modified: 0, mode: None });
+        v.insert(0, Entry { name: "..".into(), path, is_dir: true, size: 0, modified: 0, mode: None, owner: None });
     }
     v
 }
@@ -140,7 +144,7 @@ mod tests {
 
     #[test]
     fn sorting_keeps_parent_and_folders_on_top() {
-        let e = |name: &str, is_dir: bool, size: u64, modified: i64| Entry { name: name.into(), path: name.into(), is_dir, size, modified, mode: None };
+        let e = |name: &str, is_dir: bool, size: u64, modified: i64| Entry { name: name.into(), path: name.into(), is_dir, size, modified, mode: None, owner: None };
         let all = [e("..", true, 0, 0), e("b.txt", false, 10, 3), e("src", true, 0, 1), e("a.log", false, 30, 2), e("docs", true, 0, 5)];
         let names = |by, desc| {
             let mut v: Vec<&Entry> = all.iter().collect();
@@ -155,7 +159,7 @@ mod tests {
     }
 
     fn e(name: &str, dir: bool) -> Entry {
-        Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None }
+        Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None, owner: None }
     }
 
     fn local_noon() -> i64 {
