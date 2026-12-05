@@ -73,9 +73,18 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Starts the next job if none is running; when all have ended, clears the list after `CLEAR_AFTER`.
+    /// Starts queued jobs up to `RUNNING_AT_ONCE`; when all have ended, clears the list after `CLEAR_AFTER`.
     pub(super) fn pump_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(job) = self.queue.start_next() else { return self.schedule_clear(window, cx) };
+        if self.queue.jobs.iter().all(|j| j.state != JobState::Queued) {
+            return self.schedule_clear(window, cx);
+        }
+        while self.start_job(window, cx) {}
+        cx.notify();
+    }
+
+    /// Starts the next queued job; false when none may start.
+    fn start_job(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(job) = self.queue.start_next() else { return false };
         let id = job.id;
         let spec = job.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -93,7 +102,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| this.transfer_done(id, result, window, cx));
         })
         .detach();
-        cx.notify();
+        true
     }
 
     pub(super) fn progress(&mut self, id: u64, p: Progress, cx: &mut Context<Self>) {
@@ -102,6 +111,7 @@ impl Workspace {
         match p {
             Progress::Bytes(done, total) => j.bytes = (done, total),
             Progress::File(n, m) => j.files = (n, m),
+            Progress::Scan(n) => j.files = (n, 0),
         }
         if job_progress(j.bytes, j.files).1 != before {
             cx.notify();
@@ -155,7 +165,8 @@ impl Workspace {
         let rows = self.queue.jobs.iter().map(|j| {
             let (fill, label) = job_progress(j.bytes, j.files);
             let (fill, status, color) = match &j.state {
-                JobState::Queued | JobState::Running => (fill, label, p.muted),
+                JobState::Queued => (0., "Waiting".into(), p.muted),
+                JobState::Running => (fill, label, p.muted),
                 JobState::Done => (1., "Done".into(), p.muted),
                 JobState::Failed(e) => (fill, e.clone(), p.danger),
                 JobState::Cancelled => (fill, "Cancelled".into(), p.muted),

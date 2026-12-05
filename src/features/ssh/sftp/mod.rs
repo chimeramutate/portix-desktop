@@ -1,5 +1,6 @@
 //! The Files view: a tab per SFTP session, each with a local and a remote pane.
 
+mod complete;
 mod dialog;
 mod edit;
 mod menu;
@@ -53,6 +54,10 @@ pub struct Pane {
     pub find_seq: u64,
     /// The column the rows are sorted by, and whether it runs high to low.
     pub sort: (files::SortBy, bool),
+    /// Folders a Tab in the path box left to choose from.
+    pub suggest: Option<complete::Suggest>,
+    /// Bumped per Tab; only the newest listing completes.
+    pub suggest_seq: u64,
     _find_typed: gpui::Subscription,
 }
 
@@ -74,6 +79,8 @@ impl Pane {
             find: None,
             find_seq: 0,
             sort: (files::SortBy::Name, false),
+            suggest: None,
+            suggest_seq: 0,
             _find_typed,
         }
     }
@@ -209,10 +216,14 @@ fn clashes(names: &[String], existing: &[Entry], jobs: &[transfers::Job], tab: u
     names.iter().filter(|n| on_disk.contains(n) || queued(n)).cloned().collect()
 }
 
-/// Bar fill and label: `file N of M` once a folder knows its total, else the byte percent.
+/// Bar fill and label: `file N of M` once a folder knows its total, the files
+/// found while it is still listing, else the byte percent.
 fn job_progress(bytes: (u64, u64), files: (usize, usize)) -> (f32, String) {
     if files.1 > 0 {
         return (files.0 as f32 / files.1 as f32, format!("file {} of {}", files.0, files.1));
+    }
+    if files.0 > 0 {
+        return (0., format!("listing\u{2026} {} files", files.0));
     }
     let pct = if bytes.1 == 0 { 0 } else { (bytes.0.min(bytes.1) * 100 / bytes.1) as u32 };
     (pct as f32 / 100., format!("{pct}%"))
@@ -578,7 +589,7 @@ mod tests {
     use super::*;
 
     fn e(name: &str) -> Entry {
-        Entry { name: name.into(), path: format!("/d/{name}"), is_dir: false, size: 0, modified: 0, mode: None }
+        Entry { name: name.into(), path: format!("/d/{name}"), is_dir: false, size: 0, modified: 0, mode: None, owner: None }
     }
 
     #[test]
@@ -644,6 +655,7 @@ mod tests {
         assert_eq!(job_progress((42, 100), (0, 0)), (0.42, "42%".into()));
         assert_eq!(job_progress((1, 3), (0, 0)).1, "33%");
         assert_eq!(job_progress((50, 100), (1, 4)), (0.25, "file 1 of 4".into()));
+        assert_eq!(job_progress((0, 0), (120, 0)), (0., "listing\u{2026} 120 files".into()));
     }
 
     #[test]
@@ -667,7 +679,7 @@ mod tests {
     #[test]
     fn select_ignores_parent_row() {
         let mut s = vec!["/d/a".to_string()];
-        let up = Entry { name: "..".into(), path: "/".into(), is_dir: true, size: 0, modified: 0, mode: None };
+        let up = Entry { name: "..".into(), path: "/".into(), is_dir: true, size: 0, modified: 0, mode: None, owner: None };
         select(&mut s, &up, false);
         select(&mut s, &up, true);
         assert_eq!(s, ["/d/a"]);

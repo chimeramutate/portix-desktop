@@ -50,11 +50,18 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
     let header = div()
         .key_context("PathBar")
         .on_action(cx.listener(move |this, _: &PathGo, window, cx| {
+            if this.pick_suggest(id, remote, None, window, cx) {
+                return;
+            }
             let typed = input.read(cx).text();
             if !typed.trim().is_empty() {
                 this.load_pane(id, remote, typed.trim().to_string(), window, cx);
             }
         }))
+        .on_action(cx.listener(move |this, _: &crate::app::actions::PathComplete, window, cx| this.complete_path(id, remote, window, cx)))
+        .on_action(cx.listener(move |this, _: &crate::app::actions::Up, _, cx| this.step_suggest(id, remote, -1, cx)))
+        .on_action(cx.listener(move |this, _: &crate::app::actions::Down, _, cx| this.step_suggest(id, remote, 1, cx)))
+        .on_action(cx.listener(move |this, _: &crate::app::actions::FindClose, _, cx| this.close_suggest(id, remote, cx)))
         .flex()
         .flex_none()
         .items_center()
@@ -68,7 +75,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                 .text_color(rgb(if focused { p.text } else { p.muted }))
                 .child(if remote { "Remote" } else { "Local" }),
         )
-        .child(div().flex_1().min_w_0().flex().flex_col().child(pane.path_input.clone()))
+        .child(div().relative().flex_1().min_w_0().flex().flex_col().child(pane.path_input.clone()).children(super::complete::suggest_view(pane, id, remote, p, cx)))
         .child(button(p, (side, 0usize), "\u{2191}", false).tooltip(ui::tooltip("Up".into())).on_click(cx.listener(
             move |this, _, window, cx| {
                 // Nothing listed yet, so no parent to go to.
@@ -128,7 +135,8 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
         _ => None,
     };
 
-    let cols = |name: gpui::AnyElement, size: gpui::AnyElement, modified: gpui::AnyElement, perm: Option<gpui::AnyElement>| {
+    // Remote rows add permissions and owner.
+    let cols = |name: gpui::AnyElement, size: gpui::AnyElement, modified: gpui::AnyElement, extra: Option<(gpui::AnyElement, gpui::AnyElement)>| {
         div()
             .flex()
             .items_center()
@@ -137,7 +145,9 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
             .child(div().flex_1().min_w_0().child(name))
             .child(div().w(px(72.)).flex_none().flex().justify_end().child(size))
             .child(div().w(px(110.)).flex_none().child(modified))
-            .when_some(perm, |d, perm| d.child(div().w(px(84.)).flex_none().child(perm)))
+            .when_some(extra, |d, (perm, owner)| {
+                d.child(div().w(px(84.)).flex_none().child(perm)).child(div().w(px(88.)).flex_none().min_w_0().truncate().child(owner))
+            })
     };
     // A click on a head sorts by it; again turns it around. The sorted one shows its direction.
     let head = |by: files::SortBy, label: &'static str| {
@@ -159,7 +169,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
         head(files::SortBy::Name, "Name"),
         head(files::SortBy::Size, "Size"),
         head(files::SortBy::Modified, "Modified"),
-        remote.then(|| head(files::SortBy::Permissions, "Permissions")),
+        remote.then(|| (head(files::SortBy::Permissions, "Permissions"), head(files::SortBy::Owner, "Owner"))),
     )
     .py_1()
     .text_xs()
@@ -243,7 +253,8 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                     .items_center()
                     .gap_2()
                     .child(icon)
-                    .child(div().flex_none().max_w(relative(0.6)).truncate().child(e.name.clone()))
+                    // Capped only when the folder it was found in follows it.
+                    .child(div().min_w_0().truncate().when(located, |d| d.flex_none().max_w(relative(0.6))).child(e.name.clone()))
                     .when(located, |d| {
                         d.child(div().min_w_0().truncate().text_xs().text_color(rgb(p.muted)).child(files::parent_remote(&e.path)))
                     });
@@ -257,7 +268,12 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                     name.into_any_element(),
                     files::size_label(e).into_any_element(),
                     files::date_label(e.modified, now).into_any_element(),
-                    remote.then(|| e.mode.map(files::perm_text).unwrap_or_default().into_any_element()),
+                    remote.then(|| {
+                        (
+                            e.mode.map(files::perm_text).unwrap_or_default().into_any_element(),
+                            e.owner.clone().unwrap_or_default().into_any_element(),
+                        )
+                    }),
                 )
                 .id((if remote { "remote-row" } else { "local-row" }, ix))
                 .py(px(3.))

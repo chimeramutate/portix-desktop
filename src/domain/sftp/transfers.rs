@@ -57,6 +57,9 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
 }
 
+/// Jobs that transfer at the same time; the rest wait their turn.
+pub const RUNNING_AT_ONCE: usize = 3;
+
 #[derive(Default)]
 pub struct Queue {
     pub jobs: Vec<Job>,
@@ -86,8 +89,9 @@ impl Queue {
         self.next_id
     }
 
+    /// The next queued job, while fewer than `RUNNING_AT_ONCE` run.
     pub fn start_next(&mut self) -> Option<&mut Job> {
-        if self.jobs.iter().any(|j| j.state == JobState::Running) {
+        if self.jobs.iter().filter(|j| j.state == JobState::Running).count() >= RUNNING_AT_ONCE {
             return None;
         }
         let job = self.jobs.iter_mut().find(|j| j.state == JobState::Queued)?;
@@ -158,6 +162,8 @@ pub fn conflicts(names: &[String], existing: &[Entry]) -> Vec<String> {
 pub enum Progress {
     Bytes(u64, u64),
     File(usize, usize),
+    /// A folder download still listing its tree: files found so far.
+    Scan(usize),
 }
 
 #[cfg(test)]
@@ -166,7 +172,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn e(name: &str, dir: bool) -> crate::domain::sftp::files::Entry {
-        crate::domain::sftp::files::Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None }
+        crate::domain::sftp::files::Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None, owner: None }
     }
 
     fn push(q: &mut Queue, tab: u64, sid: &str) -> u64 {
@@ -187,13 +193,18 @@ mod tests {
     fn queue_runs_in_order_and_clears_when_idle() {
         let mut q = Queue::default();
         let (a, b, c) = (push(&mut q, 1, "s"), push(&mut q, 1, "s"), push(&mut q, 1, "s"));
+        let (d, e) = (push(&mut q, 1, "s"), push(&mut q, 1, "s"));
         assert_eq!(q.start_next().unwrap().id, a);
-        assert!(q.start_next().is_none());
-        q.cancel(b);
-        assert_eq!(state(&q, b), JobState::Cancelled);
+        assert_eq!(q.start_next().unwrap().id, b);
+        assert_eq!(q.start_next().unwrap().id, c);
+        assert!(q.start_next().is_none(), "three at once");
+        q.cancel(d);
+        assert_eq!(state(&q, d), JobState::Cancelled);
         let t = Instant::now();
         q.finish(a, Ok(()), t);
-        assert_eq!(q.start_next().unwrap().id, c);
+        assert_eq!(q.start_next().unwrap().id, e);
+        q.finish(b, Ok(()), t);
+        q.finish(e, Ok(()), t);
         assert!(!q.clear_if_idle(t + Duration::from_secs(100)));
         q.finish(c, Err("x".into()), t);
         assert_eq!(state(&q, c), JobState::Failed("x".into()));
