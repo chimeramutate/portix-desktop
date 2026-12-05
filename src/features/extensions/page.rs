@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use portix_extension::ui::{Card, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, uniform_list};
+use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
 use super::find;
 use super::root;
@@ -1027,7 +1027,9 @@ impl Workspace {
         let mut by_line: HashMap<usize, Vec<(std::ops::Range<usize>, HighlightStyle)>> = HashMap::new();
         for (ix, (line, range)) in matches.iter().enumerate() {
             let on = ix == current;
-            let style = HighlightStyle { background_color: Some(rgb(if on { p.amber } else { p.selected }).into()), color: on.then(|| rgb(p.bg).into()), ..Default::default() };
+            // The current match is solid amber; the others are the same amber at a quarter strength, so they read as one family on any log background.
+            let background = if on { rgb(p.amber) } else { rgba(p.amber << 8 | 0x47) };
+            let style = HighlightStyle { background_color: Some(background.into()), color: on.then(|| rgb(p.bg).into()), ..Default::default() };
             by_line.entry(*line).or_default().push((range.clone(), style));
         }
         let count = match matches.len() {
