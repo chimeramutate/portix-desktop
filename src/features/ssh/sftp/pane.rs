@@ -169,52 +169,46 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
     let body = if remote && tab.lost && tab.reconnecting {
         div().flex_1().flex().items_center().justify_center().text_sm().text_color(rgb(p.muted)).child("Reconnecting\u{2026}").into_any_element()
     } else if remote && tab.lost {
-        // The listing is gone with the session: say so plainly, and the one way on.
+        // The listing is gone with the session: one message, and the one way on.
+        // After a failed Reconnect the same place says why it failed instead.
+        let why = tab.reconnect_error.as_deref().map(crate::domain::ssh::connect::explain);
+        let (title, lead, hint, action) = match &why {
+            Some(w) => ("Couldn't reconnect", w.reason, w.hint, "Try again"),
+            None => (
+                "Connection lost",
+                "The server stopped answering.",
+                "Transfers to or from it were stopped. Your local files are untouched.",
+                "Reconnect",
+            ),
+        };
         div()
             .flex_1()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_2()
             .px_6()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(rgb(p.danger)))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Connection lost")),
-            )
-            .child(
-                div()
-                    .max_w(px(320.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(rgb(p.muted))
-                    .child("The server stopped answering. Transfers to or from it were stopped; your local files are untouched."),
-            )
-            .children(tab.reconnect_error.as_ref().map(|e| {
-                let why = crate::domain::ssh::connect::explain(e);
-                div()
-                    .mt_2()
-                    .max_w(px(360.))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .bg(rgb(p.surface))
+                    .max_w(px(340.))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .text_sm()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("Couldn't reconnect: {}", why.reason)))
-                    .child(div().text_color(rgb(p.muted)).child(why.hint))
-            }))
-            .child(div().pt_2().child(button(p, ("reconnect", id as usize), "Reconnect", true).on_click(cx.listener(
-                move |this, _, window, cx| this.reconnect_files(id, window, cx),
-            ))))
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(8.)).rounded_full().bg(rgb(p.danger)))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
+                    )
+                    .child(div().mt_3().text_sm().child(lead))
+                    .child(div().mt_1().text_sm().text_color(rgb(p.muted)).child(hint))
+                    .child(div().mt_5().child(button(p, ("reconnect", id as usize), action, true).on_click(cx.listener(
+                        move |this, _, window, cx| this.reconnect_files(id, window, cx),
+                    )))),
+            )
             .into_any_element()
     } else {
         // ponytail: every row is an element; switch to uniform_list if huge folders get slow.

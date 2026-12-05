@@ -316,15 +316,12 @@ fn ended_bar(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Co
                 .min_w(px(160.))
                 .flex()
                 .flex_col()
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Disconnected"))
-                .child(match &s.reconnect_error {
-                    // A failed Reconnect says why here, where it was asked for.
-                    Some(e) => {
-                        let why = crate::domain::ssh::connect::explain(e);
-                        div().text_xs().text_color(rgb(p.muted)).child(format!("Couldn't reconnect: {} {}", why.reason, why.hint))
-                    }
-                    None => div().text_xs().text_color(rgb(p.muted)).child(format!("The session to {} ended. Its output stays above.", s.name)),
-                }),
+                // A failed Reconnect says why here, where it was asked for.
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(if s.reconnect_error.is_some() { "Couldn't reconnect" } else { "Disconnected" }))
+                .child(div().text_xs().text_color(rgb(p.muted)).child(match s.reconnect_error.as_deref().map(crate::domain::ssh::connect::explain) {
+                    Some(why) => format!("{} {}", why.reason, why.hint),
+                    None => format!("The session to {} ended. Its output stays above.", s.name),
+                })),
         )
         .child(
             crate::ui::form_widgets::button(p, ("ended-close", tab as usize), "Close", false).on_click(cx.listener(move |this, _, window, cx| {
@@ -334,7 +331,7 @@ fn ended_bar(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Co
             })),
         )
         .child(
-            crate::ui::form_widgets::button(p, ("ended-reconnect", tab as usize), "Reconnect", true)
+            crate::ui::form_widgets::button(p, ("ended-reconnect", tab as usize), if s.reconnect_error.is_some() { "Try again" } else { "Reconnect" }, true)
                 .on_click(cx.listener(move |this, _, window, cx| this.reconnect_session(tab, window, cx))),
         )
         .into_any_element()
