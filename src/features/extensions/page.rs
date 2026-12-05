@@ -1219,7 +1219,34 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(div().text_sm().text_color(rgb(p.muted)).child("Find"))
-                    .children(input.map(|i| div().w(px(260.)).flex().flex_col().child(i)))
+                    .children(input.map(|i| {
+                        // An × inside the field empties it, as Esc does.
+                        let clear = (!query.is_empty()).then(|| {
+                            let i = i.clone();
+                            div()
+                                .id(gpui::SharedString::from(format!("x-{}-find-clear", key.1)))
+                                .absolute()
+                                .right(px(6.))
+                                .top(px(6.))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_color(rgb(p.muted))
+                                .hover(|h| h.bg(rgb(p.selected_soft)).text_color(rgb(p.text)))
+                                .cursor_pointer()
+                                .child("\u{2715}")
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    i.update(cx, |i, cx| {
+                                        i.clear();
+                                        cx.notify();
+                                    });
+                                    i.read(cx).focus_handle(cx).focus(window);
+                                })
+                        });
+                        div().w(px(260.)).relative().flex().flex_col().child(i).children(clear)
+                    }))
                     .child(
                         div()
                             .flex()
