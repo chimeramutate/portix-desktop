@@ -88,6 +88,7 @@ mod tests {
             sha256: sha256(bytes),
             size: bytes.len() as u64,
             provides: vec![],
+            min_portix: None,
         };
         file("good.tar.gz", &good);
         file("liar.tar.gz", &good);
