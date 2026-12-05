@@ -6,7 +6,7 @@ use gpui::{AnyElement, ClickEvent, Context, FontWeight, Stateful, Div, div, img,
 
 use crate::app::actions::DialogCancel;
 use portix_extension::manifest::{Capability, Manifest};
-use crate::infra::extensions::Installed;
+use crate::infra::extensions::{Installed, PORTIX};
 use crate::ui::dialogs;
 use super::{Category, Filter};
 use crate::ui::form_widgets::{INPUT_BORDER, button, danger_button, icon_button};
@@ -342,9 +342,11 @@ impl Workspace {
 
     fn card(&self, ix: usize, c: Card, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let expanded = self.extensions.expanded.as_ref() == Some(&c.id);
-        let update = match (c.installed, c.store) {
-            (Some(i), Some(s)) if newer(&s.version, &i.manifest.version) => Some(s.version.clone()),
-            _ => None,
+        // A newer version this Portix can run is offered; one needing a newer Portix is only named.
+        let (update, needs) = match (c.installed, c.store) {
+            (Some(i), Some(s)) if newer(&s.version, &i.manifest.version) && s.fits(PORTIX) => (Some(s.version.clone()), None),
+            (Some(i), Some(s)) if newer(&s.version, &i.manifest.version) => (None, Some(format!("{} needs Portix {}", s.version, s.min_portix.clone().unwrap_or_default()))),
+            _ => (None, None),
         };
         let id = c.id.clone();
         let actions = div().flex().items_center().gap_2().map(|d| match c.installed {
@@ -360,7 +362,8 @@ impl Workspace {
             }
             Some(i) => {
                 let (up_id, rm_id, toggle_id, on) = (id.clone(), id.clone(), id.clone(), i.enabled);
-                d.children(update.clone().map(|v| {
+                d.children(needs.map(|n| div().text_xs().text_color(rgb(p.muted)).child(n)))
+                .children(update.clone().map(|v| {
                     button(p, ("ext-update", ix), &format!("Update to {v}"), true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.install_from_store(up_id.clone(), window, cx)
@@ -516,7 +519,7 @@ impl Workspace {
 
 /// Whether version `a` comes after `b`, number by number (`0.1.10` after
 /// `0.1.9`): only then does the Store offer an update, never a step back.
-fn newer(a: &str, b: &str) -> bool {
+pub(super) fn newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| v.split(['.', '-', '+']).map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     parts(a) > parts(b)
 }

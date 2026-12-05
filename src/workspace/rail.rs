@@ -63,7 +63,7 @@ impl Workspace {
             // Tools added to Portix, apart from SSH: each view of a switched-on extension, then Extensions.
             .child(div().mx_3().my_2().h(px(1.)).bg(rgb(p.border)))
             .children(self.extension_rail_items(p, cx))
-            .child(glyph_rail_item(p, "rail-extensions", Glyph::Extension, "Extensions", self.view == View::Extensions).on_click(cx.listener(
+            .child(glyph_rail_item(p, "rail-extensions", Glyph::Extension, "Extensions", self.view == View::Extensions).children(update_badge(p, self.extensions.updates())).on_click(cx.listener(
                 |this, _, _, cx| {
                     if this.view == View::Extensions {
                         this.panel_collapsed = !this.panel_collapsed;
@@ -97,6 +97,30 @@ impl Workspace {
         }
         items
     }
+}
+
+/// The number of extension updates on the Extensions item's corner, none at 0.
+fn update_badge(p: &'static Palette, n: usize) -> Option<gpui::Div> {
+    (n > 0).then(|| {
+        div()
+            .absolute()
+            .top(px(6.))
+            .right(px(6.))
+            .min_w(px(16.))
+            .h(px(16.))
+            .px(px(4.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(p.accent))
+            .border_2()
+            .border_color(rgb(p.surface_dark))
+            .text_color(rgb(p.bg))
+            .text_size(px(10.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .child(if n > 9 { "9+".to_owned() } else { n.to_string() })
+    })
 }
 
 /// `ui::rail_item` for a Material glyph, which portix-ui's own icons lack.

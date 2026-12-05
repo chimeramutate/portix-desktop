@@ -206,7 +206,14 @@ impl Workspace {
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
         // Extensions load in the background; their terminal themes join the picker.
-        cx.spawn(async move |this, cx| drop(this.update(cx, |this, cx| this.reload_extensions(cx)))).detach();
+        // The Store's list too, so the rail can say how many extensions have an update.
+        cx.spawn(async move |this, cx| {
+            drop(this.update(cx, |this, cx| {
+                this.reload_extensions(cx);
+                this.load_store(cx);
+            }))
+        })
+        .detach();
         // A newer Portix, looked for once at start; offline or failing, nothing shows.
         cx.spawn(async move |this, cx| {
             let found = crate::infra::runtime::runtime().spawn_blocking(crate::infra::app_update::check).await;
