@@ -118,8 +118,9 @@ pub enum FileDialog {
     OpenWith { tab: u64, remote: bool, file: Entry, editors: Vec<crate::domain::sftp::editors::Editor> },
     /// A remote file the default app might run as a program.
     Runnable { tab: u64, file: Entry, editor: crate::domain::sftp::editors::Editor },
-    /// A watched copy was saved: write it over the remote file?
-    Upload { tab: u64, edit: u64, name: String, remote_path: String, diff: crate::domain::sftp::text_diff::TextDiff, error: Option<String>, busy: bool },
+    /// A watched copy was saved: write it over the remote file? `overwrite`
+    /// once the server's file turned out changed since the copy was made.
+    Upload { tab: u64, edit: u64, name: String, remote_path: String, diff: crate::domain::sftp::text_diff::TextDiff, error: Option<String>, busy: bool, overwrite: bool },
 }
 
 impl FileDialog {

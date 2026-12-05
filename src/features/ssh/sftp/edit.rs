@@ -1,10 +1,12 @@
 //! Open and Open With: a local file opens in place; a remote file opens as a
 //! temporary copy that is watched, and each save asks whether to upload it.
 //!
-//! A copy lives only as long as its connection. When the session ends, or its
-//! tab closes, the copy is locked (`open_copies::lock`): deleted, and its
-//! folder made read-only, so the app that had it can neither reopen it nor
-//! save it back, saved-but-not-uploaded changes included. Portix cannot take
+//! A lost connection keeps the copy: saves made meanwhile stay on this
+//! computer and are offered for upload once its tab reconnects. An upload
+//! replaces the server's file whole and first checks it has not changed
+//! there since the copy was made. When the tab closes the copy is locked
+//! (`open_copies::lock`): deleted, and its folder made read-only, so the app
+//! that had it can neither reopen it nor save it back. Portix cannot take
 //! back what that app already holds in memory or in its own backups.
 
 use std::path::PathBuf;
@@ -34,6 +36,13 @@ pub struct EditCopy {
     /// The bytes the open upload prompt showed, and their modified time:
     /// exactly what Upload sends, whatever the file holds by then.
     pending: Option<(Vec<u8>, SystemTime)>,
+    /// The save last asked about, so each save asks once.
+    asked: SystemTime,
+    /// The server's file (modified time, size) when the copy was made or last
+    /// uploaded; a different one means someone else changed it.
+    stamp: Option<(i64, u64)>,
+    /// Its tab's connection is down: saves are noted, not asked about.
+    offline: bool,
     _watch: gpui::Task<()>,
 }
 
@@ -109,27 +118,28 @@ impl Workspace {
                         // The engine already refuses listed names with a slash or "..".
                         let local = dir.join(&file.name);
                         let to = local.to_string_lossy().into_owned();
-                        if let Err(e) = sftp::sftp_download(sftp_id, file.path.clone(), to, |_| true).await {
+                        if let Err(e) = sftp::sftp_download(sftp_id.clone(), file.path.clone(), to, |_| true).await {
                             let _ = open_copies::remove(&dir);
                             return Err(sftp_error(e).to_string());
                         }
                         open_copies::seal(&local).map_err(|e| e.to_string())?;
-                        local
+                        (local, stamp_of(sftp_id, file.path.clone()).await)
                     } else {
-                        PathBuf::from(&file.path)
+                        (PathBuf::from(&file.path), None)
                     };
+                    let (local, stamp) = local;
                     let at = modified(&local).map_err(|e| e.to_string())?;
                     let base = if remote { std::fs::read(&local).ok().and_then(text_diff::as_text) } else { None };
                     let path = local.clone();
                     tokio::task::spawn_blocking(move || apps::open(editor, &path)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-                    Ok::<_, String>((local, at, base))
+                    Ok::<_, String>((local, at, base, stamp))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update_in(cx, |this, window, cx| {
                 let notice = match opened {
-                    Ok((local, at, base)) if remote => {
-                        this.watch_copy(tab, remote_path, local, at, base, window, cx);
+                    Ok((local, at, base, stamp)) if remote => {
+                        this.watch_copy(tab, remote_path, local, at, base, stamp, window, cx);
                         format!("Opened a temporary copy in {}. Save it to be asked whether to upload it.", editor.name)
                     }
                     Ok(_) => format!("Opened in {}.", editor.name),
@@ -152,6 +162,7 @@ impl Workspace {
         local: PathBuf,
         at: SystemTime,
         base: Option<String>,
+        stamp: Option<(i64, u64)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -161,20 +172,19 @@ impl Workspace {
         let watch = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH).await;
-                // The connection first: a copy of an ended session is locked at once.
+                // The connection first; a copy whose tab is gone ends its watch.
                 let live = match this.update(cx, |this, _| this.copy_session(id)) {
-                    Ok(Some(Ok(sftp_id))) => sftp::sftp_is_alive(sftp_id).await,
-                    Ok(Some(Err(()))) => false,
+                    Ok(Some(Some(sftp_id))) => sftp::sftp_is_alive(sftp_id).await,
+                    Ok(Some(None)) => false,
                     _ => return,
                 };
                 if !live {
-                    let _ = this.update_in(cx, |this, window, cx| this.lose_copies(tab, window, cx));
-                    return;
+                    let _ = this.update_in(cx, |this, window, cx| this.copies_offline(tab, window, cx));
                 }
                 let p = path.clone();
                 // A copy deleted from disk ends its watch.
                 let Ok(Ok(now)) = runtime().spawn_blocking(move || modified(&p)).await else { return };
-                let Ok(saved) = this.update(cx, |this, _| this.copy_saved(id, now)) else { return };
+                let Ok(saved) = this.update(cx, |this, _| this.copy_due(id, now, live)) else { return };
                 let Some(base) = saved else { continue };
                 // Read once, off the UI thread: the diff shown and the bytes uploaded are the same.
                 let p = path.clone();
@@ -190,35 +200,48 @@ impl Workspace {
                     let Some(copy) = this.edits.iter_mut().find(|c| c.id == id) else { return };
                     copy.pending = Some((bytes, now));
                     let (tab, name, remote_path) = (copy.tab, base_name(&copy.remote_path), copy.remote_path.clone());
-                    this.push_file_dialog(FileDialog::Upload { tab, edit: id, name, remote_path, diff, error: None, busy: false }, window, cx);
+                    let d = FileDialog::Upload { tab, edit: id, name, remote_path, diff, error: None, busy: false, overwrite: false };
+                    this.push_file_dialog(d, window, cx);
                 });
                 if shown.is_err() {
                     return;
                 }
             }
         });
-        self.edits.push(EditCopy { id, tab, remote_path, local, synced: at, seen: at, base, pending: None, _watch: watch });
+        self.edits.push(EditCopy { id, tab, remote_path, local, synced: at, seen: at, base, pending: None, asked: at, stamp, offline: false, _watch: watch });
     }
 
-    /// The session of copy `id`'s tab: None when the copy is gone, `Err` when
-    /// its tab is gone or already marked lost.
-    fn copy_session(&self, id: u64) -> Option<Result<String, ()>> {
+    /// The session of copy `id`'s tab: None when the copy is gone, `Some(None)`
+    /// while that tab's connection is down.
+    fn copy_session(&self, id: u64) -> Option<Option<String>> {
         let copy = self.edits.iter().find(|c| c.id == id)?;
-        Some(self.files.iter().find(|t| t.id == copy.tab && !t.lost).map(|t| t.sftp_id.clone()).ok_or(()))
+        Some(self.files.iter().find(|t| t.id == copy.tab && !t.lost).map(|t| t.sftp_id.clone()))
     }
 
-    /// The connection of `tab` ended: its copies are locked and their upload prompts closed.
-    pub(super) fn lose_copies(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let gone: Vec<EditCopy> = self.edits.extract_if(.., |c| c.tab == tab).collect();
-        if let Some(t) = self.files.iter_mut().find(|t| t.id == tab) {
-            t.lost = true;
-            if !gone.is_empty() {
-                let names: Vec<String> = gone.iter().map(|c| base_name(&c.remote_path)).collect();
-                t.notice = Some(format!("Connection lost. Opened copies were closed and can no longer be saved: {}.", names.join(", ")));
-            }
+    /// The connection of `tab` ended: its copies stay, their upload prompts
+    /// close, and a save asks again once the tab reconnects.
+    pub(super) fn copies_offline(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let mut went: Vec<u64> = Vec::new();
+        for c in self.edits.iter_mut().filter(|c| c.tab == tab && !c.offline) {
+            c.offline = true;
+            c.asked = c.synced;
+            c.pending = None;
+            went.push(c.id);
         }
-        self.close_upload_prompts(&gone, window, cx);
-        lock_all(&gone);
+        if let Some(sftp_id) = self.files.iter().find(|t| t.id == tab).map(|t| t.sftp_id.clone()) {
+            self.files_lost(tab, &sftp_id, window, cx);
+        }
+        if went.is_empty() {
+            return;
+        }
+        if let Some(t) = self.files.iter_mut().find(|t| t.id == tab) {
+            t.notice = Some("Connection lost. Open files stay open: save as usual, and you'll be asked to upload after Reconnect.".into());
+        }
+        let was_first = matches!(self.file_dialogs.first(), Some(FileDialog::Upload { edit, .. }) if went.contains(edit));
+        self.file_dialogs.retain(|d| !matches!(d, FileDialog::Upload { edit, .. } if went.contains(edit)));
+        if was_first {
+            self.focus_file_dialog(window, cx);
+        }
         cx.notify();
     }
 
@@ -230,13 +253,20 @@ impl Workspace {
         }
     }
 
-    /// A new save: the text to diff it against. Each save asks once.
-    fn copy_saved(&mut self, id: u64, now: SystemTime) -> Option<Option<String>> {
+    /// Notes the copy's modified time `now`. A save not yet asked about gives
+    /// the text to diff it against, but only while connected: one made offline
+    /// is asked about after Reconnect.
+    fn copy_due(&mut self, id: u64, now: SystemTime, live: bool) -> Option<Option<String>> {
         let copy = self.edits.iter_mut().find(|c| c.id == id)?;
-        if now == copy.seen {
+        copy.seen = now;
+        if !live {
             return None;
         }
-        copy.seen = now;
+        copy.offline = false;
+        if copy.seen == copy.synced || copy.asked == copy.seen {
+            return None;
+        }
+        copy.asked = copy.seen;
         Some(copy.base.clone())
     }
 
@@ -245,7 +275,8 @@ impl Workspace {
         let Some(copy) = self.edits.iter().find(|c| c.id == edit) else { return self.close_file_dialog(window, cx) };
         let Some(t) = self.files.iter().find(|t| t.id == copy.tab) else { return };
         let Some((bytes, at)) = copy.pending.clone() else { return self.close_file_dialog(window, cx) };
-        let (sftp_id, remote_path, tab) = (t.sftp_id.clone(), copy.remote_path.clone(), t.id);
+        let (sftp_id, remote_path, tab, stamp) = (t.sftp_id.clone(), copy.remote_path.clone(), t.id, copy.stamp);
+        let overwrite = matches!(self.file_dialogs.first(), Some(FileDialog::Upload { overwrite: true, .. }));
         if t.lost {
             if let Some((error, _)) = self.file_dialogs.first_mut().and_then(FileDialog::state) {
                 *error = Some("The connection is gone, so nothing was uploaded.".into());
@@ -257,20 +288,25 @@ impl Workspace {
             *busy = true;
         }
         let task = runtime().spawn(async move {
+            // Someone else's change on the server is shown before it is overwritten.
+            if !overwrite && let Some(was) = stamp && stamp_of(sftp_id.clone(), remote_path.clone()).await.is_some_and(|now| now != was) {
+                return Err(Refused::Changed);
+            }
             let text = text_diff::as_text(bytes.clone());
-            sftp::sftp_write(sftp_id, remote_path, bytes).await.map_err(|e| sftp_error(e).to_string())?;
-            Ok::<_, String>((at, text))
+            sftp::sftp_write(sftp_id.clone(), remote_path.clone(), bytes).await.map_err(|e| Refused::Failed(sftp_error(e).to_string()))?;
+            Ok((at, text, stamp_of(sftp_id, remote_path).await))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let result = task.await.unwrap_or_else(|e| Err(Refused::Failed(e.to_string())));
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((at, text)) => {
+                Ok((at, text, stamp)) => {
                     if let Some(c) = this.edits.iter_mut().find(|c| c.id == edit) {
                         c.synced = at;
                         c.seen = c.seen.max(at);
                         c.pending = None;
                         // The next save diffs against what the server now has.
                         c.base = text;
+                        c.stamp = stamp;
                     }
                     if let Some(t) = this.files.iter_mut().find(|t| t.id == tab) {
                         t.notice = Some(format!("Uploaded {name}."));
@@ -281,7 +317,14 @@ impl Workspace {
                         this.load_pane(tab, true, dir, window, cx);
                     }
                 }
-                Err(e) => {
+                Err(Refused::Changed) => {
+                    if let Some(FileDialog::Upload { error, busy, overwrite, .. }) = this.file_dialogs.first_mut() {
+                        let text = "This file was changed on the server since you opened it. Overwrite replaces those changes with yours.";
+                        (*error, *busy, *overwrite) = (Some(text.into()), false, true);
+                    }
+                    cx.notify();
+                }
+                Err(Refused::Failed(e)) => {
                     if let Some((error, busy)) = this.file_dialogs.first_mut().and_then(FileDialog::state) {
                         (*error, *busy) = (Some(e), false);
                     }
@@ -313,6 +356,18 @@ impl Workspace {
             }
         }
     }
+}
+
+/// Why an upload did not happen.
+enum Refused {
+    /// The server's file is not the one the copy was made from.
+    Changed,
+    Failed(String),
+}
+
+/// The server's file as (modified time, size); None when it cannot be read.
+async fn stamp_of(sftp_id: String, path: String) -> Option<(i64, u64)> {
+    sftp::sftp_stat(sftp_id, path).await.ok().map(|e| (e.modified_unix_seconds, e.size_bytes))
 }
 
 /// Locks off the UI thread; a copy that cannot be locked is removed instead.

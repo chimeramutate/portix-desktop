@@ -26,7 +26,7 @@ wasmtime = "=48.0.7"
 wasmtime-wasi = "=48.0.7"
 # Downloads the Store's list and packages (rustls, no OpenSSL).
 ureq = "3"
-portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49" }
+portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "fb459a4c871e4e7e36df47717035bf6a7eeedfb6" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 # ponytail: below 0.2.191, which dropped ENOATTR on Linux that gpui's xattr 0.2.3 needs; lift once gpui moves to xattr 1.
 libc = ">=0.2, <0.2.191"

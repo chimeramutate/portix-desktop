@@ -486,6 +486,24 @@ pub mod sftp {
         Ok(())
     }
 
+    /// The file at `path` now: compared with what an open copy started from.
+    pub async fn sftp_stat(id: String, path: String) -> anyhow::Result<RemoteFileEntry> {
+        if !on() {
+            return real::sftp_stat(id, path).await;
+        }
+        live(&id)?;
+        let path = clean(&path);
+        let md = fs::metadata(server_path(&path))?;
+        Ok(RemoteFileEntry {
+            name: files::base_name(&path),
+            path,
+            is_directory: md.is_dir(),
+            size_bytes: md.len(),
+            modified_unix_seconds: md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
+            mode: super::mode_of(&md),
+        })
+    }
+
     pub async fn sftp_write(id: String, path: String, data: Vec<u8>) -> anyhow::Result<()> {
         if !on() {
             return real::sftp_write(id, path, data).await;
