@@ -104,6 +104,7 @@ impl Workspace {
             .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
             .on_click(toggle);
         div()
+            .flex_none()
             .relative()
             .flex()
             .flex_col()

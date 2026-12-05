@@ -627,13 +627,17 @@ impl Workspace {
             .into_arg(),
         );
         if inline {
-            // In a row of controls: the label over it.
+            // In a row of controls: the label over it. The selects share the
+            // row's room alike, so they keep even gaps and the row wraps late.
             return div()
+                .flex_1()
+                .min_w(px(160.))
+                .max_w(px(320.))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.to_owned()))
-                .child(div().min_w(px(180.)).max_w(px(360.)).child(list))
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).truncate().child(label.to_owned()))
+                .child(div().w_full().child(list))
                 .into_any_element();
         }
         // A column, like a split's side, stretches it.
