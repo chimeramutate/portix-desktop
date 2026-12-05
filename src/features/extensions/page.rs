@@ -1371,9 +1371,13 @@ impl Workspace {
                         let (Some(text), Some((_, at))) = (bounds.first(), aim.take()) else { return };
                         let Some(pos) = layout.position_for_index(at) else { return };
                         let down = pos.y - text.origin.y + px(4.) - px(36.);
+                        // The list is mid-layout here and holds its state: scroll once it is done.
                         if down > px(0.) {
-                            aim_list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: down });
-                            window.refresh();
+                            let list = aim_list.clone();
+                            window.on_next_frame(move |window, _| {
+                                list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: down });
+                                window.refresh();
+                            });
                         }
                     })
                 })).when(line.total > 0, |d| d.child(long_line_bar(p, line, this.clone(), list_key.clone()))))
