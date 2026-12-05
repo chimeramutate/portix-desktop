@@ -1,10 +1,11 @@
 //! The window's layout: top bar, rail, side panel, the active view, and dialogs on top.
 
 use portix_ui::{self as ui, gpui};
-use gpui::{ClickEvent, Context, MouseButton, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, Focusable, MouseButton, Render, Window, WindowControlArea, div, prelude::*, px, rgb};
 
 use super::{View, Workspace, title};
-use crate::app::actions::{DialogCancel, DialogConfirm, Find, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
+use super::zoom;
+use crate::app::actions::{About, CheckForUpdates, ShowAppearance, ShowMenu, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::{button, icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
@@ -15,7 +16,12 @@ use crate::features::ssh::session;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        portix_tour::begin_frame(cx);
         self.sync_footer(window, cx);
+        self.maybe_start_tour(window, cx);
+        if window.focused(cx).is_none() {
+            window.focus(&self.root_focus);
+        }
         let p = ui::palette(window);
         let width = f32::from(window.viewport_size().width);
         let terminals = self.view == View::Terminals;
@@ -48,6 +54,7 @@ impl Render for Workspace {
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
             .key_context("Workspace")
+            .track_focus(&self.root_focus)
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if this.resizing {
                     this.resizing = false;
@@ -64,6 +71,33 @@ impl Render for Workspace {
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Tab, window, _| window.focus_next())
             .on_action(|_: &TabPrev, window, _| window.focus_prev())
+            .on_action(cx.listener(|this, _: &UiZoomIn, window, cx| this.set_ui_zoom(zoom::step(window.zoom(), true), window, cx)))
+            .on_action(cx.listener(|this, _: &UiZoomOut, window, cx| this.set_ui_zoom(zoom::step(window.zoom(), false), window, cx)))
+            .on_action(cx.listener(|this, _: &UiZoomReset, window, cx| this.set_ui_zoom(1., window, cx)))
+            .on_action(cx.listener(|this, _: &About, _, cx| {
+                let detail = format!("Version {} for {} {}. Open source under Apache-2.0.", crate::infra::extensions::PORTIX, std::env::consts::OS, std::env::consts::ARCH);
+                this.toast("Portix".into(), detail, None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
+            .on_action(cx.listener(|this, _: &ShowTour, window, cx| this.show_tours_again(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAppearance, window, cx| this.open_appearance(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowMenu, window, cx| this.open_app_menu(0, window, cx)))
+            // Edit's Copy and Paste reach a terminal, which takes its keys itself.
+            .on_action(cx.listener(|this, _: &crate::ui::text_input::Copy, window, cx| {
+                if let Some(s) = this.sessions.iter().find(|s| s.view.focus_handle(cx).contains_focused(window, cx)) {
+                    s.view.update(cx, |v, cx| v.copy(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::ui::text_input::Paste, window, cx| {
+                if let Some(s) = this.sessions.iter().find(|s| s.view.focus_handle(cx).contains_focused(window, cx)) {
+                    s.view.update(cx, |v, cx| v.paste(cx));
+                }
+            }))
+            // From the File menu, in any view.
+            .on_action(cx.listener(|this, _: &NewProfile, window, cx| {
+                this.show_profiles(window, cx);
+                this.request_panel(None, window, cx);
+            }))
             .relative()
             .size_full()
             .flex()
@@ -87,10 +121,14 @@ impl Render for Workspace {
                             }
                         }
                     })
+                    // Linux and Windows draw no menu bar: the menus sit at the bar's left.
+                    .when(!cfg!(target_os = "macos"), |bar| {
+                        bar.child(div().absolute().left_2().top_0().h_full().child(self.menu_bar(p, cx)))
+                    })
                     .when(profiles_view && self.load_error.is_none(), |bar| {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
-                            div().absolute().right_3().top_0().h_full().flex().items_center().gap_2().children(update.take()).child(self.layout_switch(p, cx).occlude()).child(
+                            div().absolute().right_3().top_0().h_full().flex().items_center().gap_2().children(update.take()).child(portix_tour::anchor("tour-layout", self.layout_switch(p, cx).occlude())).child(portix_tour::anchor("tour-profile-files",
                                 // Narrow windows get icons only, so the buttons stay clear of the title.
                                 if compact {
                                     icon_only_button(p, "profile-files", Glyph::Download, false).w(px(26.))
@@ -114,8 +152,8 @@ impl Render for Workspace {
                                             this.open_card_menu(MenuFor::Profiles, e.position(), window, cx)
                                         }
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(portix_tour::anchor("tour-new-profile",
                                 if compact {
                                     icon_only_button(p, "new-profile", Glyph::Add, true).w(px(26.))
                                 } else {
@@ -124,11 +162,11 @@ impl Render for Workspace {
                                     .occlude()
                                     .h(px(26.))
                                     .text_xs()
-                                    .tooltip(ui::tooltip("New profile (\u{2318}N)".into()))
+                                    .tooltip(ui::tooltip(format!("New profile ({})", super::app_menu::keys(&NewProfile, cx)).into()))
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.request_panel(None, window, cx)
                                     })),
-                            ),
+                            )),
                         )
                     })
                     // Other views: the button alone at the right.
@@ -142,7 +180,7 @@ impl Render for Workspace {
                     .child(
                         self.rail(p, cx),
                     )
-                    .when(show_panel && profiles_view, |row| row.child(self.side_panel(p, cx)))
+                    .when(show_panel && profiles_view, |row| row.child(portix_tour::anchor("tour-groups", self.side_panel(p, cx)).flex()))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
                     // The banner sits above either view: a Keychain error comes
                     // after a connect, when Terminals is showing.
@@ -174,6 +212,8 @@ impl Render for Workspace {
             .children(self.toast_view(p, cx))
             .children(self.theme_picker(p, cx))
             .children(self.extension_dialog(p, cx))
+            .children(self.tour_view(p, window, cx))
+            .children(self.appearance_view(p, cx))
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
                 let (cancel, primary) = session::dialog_keys(asking);

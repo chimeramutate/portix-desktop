@@ -1,31 +1,95 @@
-//! The native menu bar and the app-wide actions it triggers.
+//! The menus and the app-wide actions they trigger. macOS shows them in its
+//! menu bar; on Linux and Windows the top bar draws them (workspace::app_menu).
 
-use portix_ui::gpui::{App, Menu, MenuItem};
+use portix_ui::gpui::{App, Menu, MenuItem, OsAction};
 
-use super::actions::{Hide, HideOthers, Minimize, Quit, ShowAll, ToggleFullScreen, Zoom};
+use super::actions::{
+    About, CheckForUpdates, Hide, ShowAppearance, ShowTour, HideOthers, Minimize, NewProfile, OpenRepository, Quit, ReleaseNotes, ReportIssue, ShowAll, ToggleFullScreen,
+    UiZoomIn, UiZoomOut, UiZoomReset, Zoom,
+};
+use crate::infra::sftp::apps;
+use crate::ui::text_input;
+
+const REPOSITORY: &str = "https://github.com/chimeramutate/portix-desktop";
+
+fn open(url: &str) {
+    let _ = apps::open_url(url);
+}
 
 pub fn install(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    // In full screen the menu bar is the only visible way to reach the
-    // window controls, and it gives the standard shortcuts.
-    cx.set_menus(vec![
-        Menu {
+    cx.on_action(|_: &OpenRepository, _| open(REPOSITORY));
+    cx.on_action(|_: &ReleaseNotes, _| open(&format!("{REPOSITORY}/releases")));
+    cx.on_action(|_: &ReportIssue, _| open(&format!("{REPOSITORY}/issues/new")));
+    cx.set_menus(menus());
+}
+
+fn menus() -> Vec<Menu> {
+    let mac = cfg!(target_os = "macos");
+    let mut list = Vec::new();
+    if mac {
+        list.push(Menu {
             name: "Portix".into(),
             items: vec![
+                MenuItem::action("About Portix", About),
+                MenuItem::separator(),
                 MenuItem::action("Hide Portix", Hide),
                 MenuItem::action("Hide Others", HideOthers),
                 MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
                 MenuItem::action("Quit Portix", Quit),
             ],
+        });
+    }
+    let mut file = vec![MenuItem::action("New Profile", NewProfile)];
+    if !mac {
+        file.extend([MenuItem::separator(), MenuItem::action("Quit", Quit)]);
+    }
+    list.extend([
+        Menu { name: "File".into(), items: file },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Cut", text_input::Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", text_input::Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", text_input::Paste, OsAction::Paste),
+                MenuItem::separator(),
+                MenuItem::os_action("Select All", text_input::SelectAll, OsAction::SelectAll),
+            ],
         },
-        Menu { name: "View".into(), items: vec![MenuItem::action("Toggle Full Screen", ToggleFullScreen)] },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Zoom In", UiZoomIn),
+                MenuItem::action("Zoom Out", UiZoomOut),
+                MenuItem::action("Actual Size", UiZoomReset),
+                MenuItem::separator(),
+                MenuItem::action("Appearance\u{2026}", ShowAppearance),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+            ],
+        },
         Menu {
             name: "Window".into(),
-            items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)],
+            items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action(if mac { "Zoom" } else { "Maximize" }, Zoom)],
         },
     ]);
+    let mut help = vec![
+        MenuItem::action("Show Tour Again", ShowTour),
+        MenuItem::separator(),
+        MenuItem::action("Portix on GitHub", OpenRepository),
+        MenuItem::action("Release Notes", ReleaseNotes),
+        MenuItem::action("Check for Updates\u{2026}", CheckForUpdates),
+        MenuItem::separator(),
+        MenuItem::action("Report an Issue", ReportIssue),
+    ];
+    // macOS keeps About in the app menu; elsewhere it closes Help, as in other apps.
+    if !mac {
+        help.extend([MenuItem::separator(), MenuItem::action("About Portix", About)]);
+    }
+    list.push(Menu { name: "Help".into(), items: help });
+    list
 }

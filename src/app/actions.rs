@@ -9,7 +9,8 @@ actions!(
     [
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
         PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
-        FindNext, FindPrev, FindClose, PathGo, PathComplete, Broadcast
+        FindNext, FindPrev, FindClose, PathGo, PathComplete, Broadcast, UiZoomIn, UiZoomOut, UiZoomReset,
+        OpenRepository, ReleaseNotes, ReportIssue, About, CheckForUpdates, ShowMenu, ShowTour, ShowAppearance
     ]
 );
 
@@ -37,7 +38,12 @@ fn window_keys() -> Vec<KeyBinding> {
 
 #[cfg(not(target_os = "macos"))]
 fn window_keys() -> Vec<KeyBinding> {
-    vec![KeyBinding::new("ctrl-shift-q", Quit, None), KeyBinding::new("f11", ToggleFullScreen, None)]
+    vec![
+        KeyBinding::new("ctrl-shift-q", Quit, None),
+        KeyBinding::new("f11", ToggleFullScreen, None),
+        // F10 opens the menus, as in GNOME and Windows; a terminal keeps it (mc, htop).
+        KeyBinding::new("f10", ShowMenu, Some("Workspace && !Terminal && !Tour")),
+    ]
 }
 
 /// Key bindings, by the key context they apply in.
@@ -49,8 +55,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", Up, Some("ProfileGrid")),
         KeyBinding::new("down", Down, Some("ProfileGrid")),
         KeyBinding::new("enter", Open, Some("ProfileGrid")),
-        KeyBinding::new("tab", Tab, Some("!Terminal && !PathBar")),
-        KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
+        KeyBinding::new("tab", Tab, Some("!Terminal && !PathBar && !Tour")),
+        KeyBinding::new("shift-tab", TabPrev, Some("!Terminal && !Tour")),
         KeyBinding::new("tab", PathComplete, Some("PathBar")),
         KeyBinding::new("up", Up, Some("PathBar")),
         KeyBinding::new("down", Down, Some("PathBar")),
@@ -60,9 +66,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(TERM_FIND, Find, Some("Terminal")),
         KeyBinding::new("secondary-f", Find, Some("Workspace && !Terminal")),
         KeyBinding::new(TERM_BROADCAST, Broadcast, Some("Terminal")),
-        KeyBinding::new("secondary-=", ZoomIn, Some("Terminal")),
-        KeyBinding::new("secondary--", ZoomOut, Some("Terminal")),
-        KeyBinding::new("secondary-0", ZoomReset, Some("Terminal")),
+        // The whole window zooms, as in a browser; the terminal's own text size takes Alt too.
+        KeyBinding::new("secondary-=", UiZoomIn, None),
+        KeyBinding::new("secondary-+", UiZoomIn, None),
+        KeyBinding::new("secondary--", UiZoomOut, None),
+        KeyBinding::new("secondary-0", UiZoomReset, None),
+        KeyBinding::new("secondary-alt-=", ZoomIn, Some("Terminal")),
+        KeyBinding::new("secondary-alt--", ZoomOut, Some("Terminal")),
+        KeyBinding::new("secondary-alt-0", ZoomReset, Some("Terminal")),
         KeyBinding::new("enter", FindNext, Some("FindBar")),
         KeyBinding::new("shift-enter", FindPrev, Some("FindBar")),
         KeyBinding::new("escape", FindClose, Some("FindBar")),
