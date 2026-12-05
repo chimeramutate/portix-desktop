@@ -198,8 +198,8 @@ mod tests {
 
     fn labels(m: &FileMenu, selected: &[&str]) -> Vec<(&'static str, bool)> {
         let entries = [
-            Entry { name: "app".into(), path: "/h/app".into(), is_dir: true, size: 0, modified: 0, mode: Some(0o755) },
-            Entry { name: "a.txt".into(), path: "/h/a.txt".into(), is_dir: false, size: 1, modified: 0, mode: Some(0o644) },
+            Entry { name: "app".into(), path: "/h/app".into(), is_dir: true, size: 0, modified: 0, mode: Some(0o755), owner: None },
+            Entry { name: "a.txt".into(), path: "/h/a.txt".into(), is_dir: false, size: 1, modified: 0, mode: Some(0o644), owner: None },
         ];
         let selected: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
         let one_dir = matches!(selected.as_slice(), [p] if entries.iter().any(|e| e.is_dir && e.path == *p));

@@ -172,7 +172,7 @@ mod tests {
 
     fn e(path: &str, dir: bool) -> Entry {
         let name = files::base_name(path);
-        Entry { name, path: path.into(), is_dir: dir, size: 0, modified: 0, mode: None }
+        Entry { name, path: path.into(), is_dir: dir, size: 0, modified: 0, mode: None, owner: None }
     }
 
     fn run(tree: &HashMap<&str, Vec<Entry>>, base: &str, query: &str) -> anyhow::Result<Vec<String>> {

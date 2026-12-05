@@ -1,8 +1,9 @@
 //! Running one transfer job over SFTP: files and whole folders, with progress,
 //! cancel, and a fresh check that the target is free unless Replace was chosen.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use portix_ssh::domain::errors::PortixError;
@@ -54,6 +55,45 @@ async fn local_absent(dir: String, name: String) -> anyhow::Result<()> {
 async fn remote_absent(id: String, dir: String, name: String) -> anyhow::Result<()> {
     if sftp_list(id, dir).await?.iter().any(|e| e.name == name) {
         anyhow::bail!("{name} already exists");
+    }
+    Ok(())
+}
+
+/// Remote folders listed at once while a download walks its tree.
+const WALKERS: usize = 8;
+
+/// Files of one folder job copied at once: one at a time, every small file
+/// waits out a full round trip to the server.
+const FILES_AT_ONCE: usize = 4;
+
+/// Runs `copy` over (from, to) `pairs`, `FILES_AT_ONCE` at a time, reporting
+/// files done. The first failure or a Cancel stops the rest.
+async fn copy_all<Fut>(
+    job: &Job,
+    pairs: Vec<(String, String)>,
+    copy: impl Fn(String, String, Arc<AtomicBool>) -> Fut,
+    progress: &mut (impl FnMut(Progress) + Send),
+) -> anyhow::Result<()>
+where
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let total = pairs.len();
+    progress(Progress::File(0, total));
+    let mut pairs = pairs.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    let mut done = 0;
+    loop {
+        while running.len() < FILES_AT_ONCE
+            && let Some((from, to)) = pairs.next()
+        {
+            check(&job.cancel)?;
+            running.spawn(copy(from, to, job.cancel.clone()));
+        }
+        // Returning drops the set, which stops the copies still running.
+        let Some(copied) = running.join_next().await else { break };
+        copied??;
+        done += 1;
+        progress(Progress::File(done, total));
     }
     Ok(())
 }
@@ -110,8 +150,6 @@ async fn upload(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> anyh
         move || local_tree(&src)
     })
     .await?;
-    let total = tree.iter().filter(|(_, d)| !d).count();
-    let mut done = 0;
     for dir in std::iter::once(None).chain(tree.iter().filter(|(_, d)| *d).map(|(p, _)| Some(p))) {
         check(&job.cancel)?;
         let remote = dir.map_or(remote_root.clone(), |p| join_remote(&remote_root, &p.to_string_lossy()));
@@ -122,13 +160,13 @@ async fn upload(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> anyh
             }
         }
     }
-    progress(Progress::File(0, total));
-    for (rel, _) in tree.iter().filter(|(_, d)| !d) {
-        upload_file(job, &src.join(rel), join_remote(&remote_root, &rel.to_string_lossy()), progress).await?;
-        done += 1;
-        progress(Progress::File(done, total));
-    }
-    Ok(())
+    let pairs = tree
+        .iter()
+        .filter(|(_, d)| !d)
+        .map(|(rel, _)| (src.join(rel).to_string_lossy().into_owned(), join_remote(&remote_root, &rel.to_string_lossy())))
+        .collect();
+    let id = job.sftp_id.clone();
+    copy_all(job, pairs, |from, to, cancel| sftp_upload(id.clone(), from, to, move |_| !cancel.load(Ordering::Relaxed)), progress).await
 }
 
 async fn download(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {
@@ -144,37 +182,49 @@ async fn download(job: &Job, progress: &mut (impl FnMut(Progress) + Send)) -> an
         blocking(move || std::fs::create_dir_all(dir)).await?;
         return download_file(job, job.source.clone(), local_root, progress).await;
     };
-    // Walk the whole remote tree first so the file total is fixed before any transfer starts.
+    // Walk the whole remote tree first so the file total is fixed before any
+    // transfer starts. Several folders are listed at once: one at a time, a
+    // project with thousands of folders took minutes with nothing to show.
     let (mut seen, mut dirs, mut files) = (HashSet::new(), Vec::new(), Vec::new());
-    let mut stack = vec![(job.source.clone(), local_root, Some(top))];
-    while let Some((remote, local, listing)) = stack.pop() {
+    let mut queue = VecDeque::from([(job.source.clone(), local_root)]);
+    let mut first = Some(top);
+    let mut walkers = tokio::task::JoinSet::new();
+    loop {
+        while walkers.len() < WALKERS
+            && let Some((remote, local)) = queue.pop_front()
+        {
+            let (id, listing) = (id.clone(), first.take());
+            walkers.spawn(async move {
+                let real = sftp_resolve(id.clone(), remote.clone()).await?;
+                let listing = match listing {
+                    Some(l) => l,
+                    None => sftp_list(id, remote).await?,
+                };
+                anyhow::Ok((real, local, listing))
+            });
+        }
+        let Some(listed) = walkers.join_next().await else { break };
         check(&job.cancel)?;
-        if !seen.insert(sftp_resolve(id.clone(), remote.clone()).await?) {
+        let (real, local, listing) = listed??;
+        // A symlink back up the tree is listed once.
+        if !seen.insert(real) {
             continue;
         }
-        let listing = match listing {
-            Some(l) => l,
-            None => sftp_list(id.clone(), remote).await?,
-        };
-        let mut ents: Vec<Entry> = listing.into_iter().map(Entry::from).filter(|e| e.name != "." && e.name != "..").collect();
-        crate::domain::sftp::files::sort_entries(&mut ents);
-        // Reversed so the stack pops folders in name order.
-        for e in ents.into_iter().rev() {
+        for e in listing.into_iter().map(Entry::from).filter(|e| e.name != "." && e.name != "..") {
             if e.is_dir {
-                stack.push((e.path.clone(), local.join(&e.name), None));
+                queue.push_back((e.path.clone(), local.join(&e.name)));
             } else {
                 files.push((e.path, local.join(&e.name)));
             }
         }
         dirs.push(local);
+        progress(Progress::Scan(files.len()));
     }
+    // Listings finish in any order; files still go in path order.
+    files.sort();
     blocking(move || dirs.iter().try_for_each(std::fs::create_dir_all)).await?;
-    progress(Progress::File(0, files.len()));
-    for (i, (r, l)) in files.iter().enumerate() {
-        download_file(job, r.clone(), l.clone(), progress).await?;
-        progress(Progress::File(i + 1, files.len()));
-    }
-    Ok(())
+    let pairs = files.into_iter().map(|(r, l)| (r, l.to_string_lossy().into_owned())).collect();
+    copy_all(job, pairs, |from, to, cancel| sftp_download(id.clone(), from, to, move |_| !cancel.load(Ordering::Relaxed)), progress).await
 }
 
 async fn download_file(job: &Job, remote: String, local: PathBuf, progress: &mut (impl FnMut(Progress) + Send)) -> anyhow::Result<()> {

@@ -9,7 +9,7 @@ actions!(
     [
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
         PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
-        FindNext, FindPrev, FindClose, PathGo, Broadcast
+        FindNext, FindPrev, FindClose, PathGo, PathComplete, Broadcast
     ]
 );
 
@@ -49,8 +49,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", Up, Some("ProfileGrid")),
         KeyBinding::new("down", Down, Some("ProfileGrid")),
         KeyBinding::new("enter", Open, Some("ProfileGrid")),
-        KeyBinding::new("tab", Tab, Some("!Terminal")),
+        KeyBinding::new("tab", Tab, Some("!Terminal && !PathBar")),
         KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
+        KeyBinding::new("tab", PathComplete, Some("PathBar")),
+        KeyBinding::new("up", Up, Some("PathBar")),
+        KeyBinding::new("down", Down, Some("PathBar")),
+        KeyBinding::new("escape", FindClose, Some("PathBar")),
         // Off macOS, Ctrl+F and Ctrl+B belong to the shell (less, vim, tmux,
         // readline), so the terminal's own find and broadcast take Shift too.
         KeyBinding::new(TERM_FIND, Find, Some("Terminal")),

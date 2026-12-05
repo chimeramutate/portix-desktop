@@ -31,6 +31,7 @@ pub fn local_entry(path: &Path) -> io::Result<Entry> {
         size: md.len(),
         modified,
         mode: None,
+        owner: None,
     })
 }
 

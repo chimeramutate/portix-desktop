@@ -2,6 +2,7 @@
 //! and the diff shown before uploading an edit.
 
 pub mod editors;
+pub mod complete;
 pub mod files;
 pub mod text_diff;
 pub mod transfers;

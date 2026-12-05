@@ -26,6 +26,7 @@ impl From<portix_ssh::domain::sftp::RemoteFileEntry> for crate::domain::sftp::fi
             size: e.size_bytes,
             modified: e.modified_unix_seconds,
             mode: Some(e.mode),
+            owner: e.owner,
         }
     }
 }
@@ -464,6 +465,7 @@ pub mod sftp {
                 size_bytes: md.len(),
                 modified_unix_seconds: md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
                 mode: super::mode_of(&md),
+                owner: Some("portix".into()),
             });
         }
         Ok(out)
@@ -501,6 +503,7 @@ pub mod sftp {
             size_bytes: md.len(),
             modified_unix_seconds: md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
             mode: super::mode_of(&md),
+            owner: Some("portix".into()),
         })
     }
 
