@@ -301,10 +301,11 @@ impl Workspace {
                     this.close_panel(w, cx)
                 }
             })))
-            .child(
+            .child(portix_tour::anchor(
+                "tour-save",
                 button(p, "panel-save", if panel.busy { "Saving\u{2026}" } else { "Save" }, true)
                     .on_click(cx.listener(|this, _, w, cx| this.panel_save(w, cx))),
-            );
+            ));
 
         Some(
             div()
@@ -357,11 +358,11 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(identity)
+                        .child(portix_tour::anchor("tour-identity", identity))
                         .child(rule())
-                        .child(endpoint)
+                        .child(portix_tour::anchor("tour-endpoint", endpoint))
                         .child(rule())
-                        .child(auth)
+                        .child(portix_tour::anchor("tour-auth", auth))
                         .child(rule())
                         .child(advanced),
                 )

@@ -13,8 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
-portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "1a1b71894951f96d44730c646da257cc8070f13f" }
-portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "da6f442b851875d894e23b871fc712acf1e12f76" }
+portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "dffda9422144182ae185b27a46ccf191b158e81e" }
+# First-run tours.
+portix-tour = { git = "https://github.com/chimeramutate/portix-tour", rev = "01ac6e3b49a260d97a97ee5fe7c55eac6c1fdb3f" }
+portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "3c46d2a0c1289f402a551862ea6835243a08f62c" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Extension manifests are TOML, as in Zed; already in the lock through another crate.

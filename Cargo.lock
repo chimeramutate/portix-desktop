@@ -4892,6 +4892,7 @@ dependencies = [
  "portix-extension",
  "portix-ssh",
  "portix-terminal",
+ "portix-tour",
  "portix-ui",
  "security-framework",
  "serde",
@@ -4920,7 +4921,7 @@ dependencies = [
 [[package]]
 name = "portix-gpui"
 version = "0.2.2"
-source = "git+https://github.com/chimeramutate/portix-gpui?rev=f669ad8938c05240062cf5b002da31cb2d2f0088#f669ad8938c05240062cf5b002da31cb2d2f0088"
+source = "git+https://github.com/chimeramutate/portix-gpui?rev=067e61b98cfbae445eed16d1e3fd91e9fa3432a8#067e61b98cfbae445eed16d1e3fd91e9fa3432a8"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
@@ -5033,7 +5034,7 @@ dependencies = [
 [[package]]
 name = "portix-terminal"
 version = "0.26.0"
-source = "git+https://github.com/chimeramutate/portix-terminal?rev=da6f442b851875d894e23b871fc712acf1e12f76#da6f442b851875d894e23b871fc712acf1e12f76"
+source = "git+https://github.com/chimeramutate/portix-terminal?rev=3c46d2a0c1289f402a551862ea6835243a08f62c#3c46d2a0c1289f402a551862ea6835243a08f62c"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5056,9 +5057,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "portix-tour"
+version = "0.1.0"
+source = "git+https://github.com/chimeramutate/portix-tour?rev=01ac6e3b49a260d97a97ee5fe7c55eac6c1fdb3f#01ac6e3b49a260d97a97ee5fe7c55eac6c1fdb3f"
+dependencies = [
+ "portix-ui",
+]
+
+[[package]]
 name = "portix-ui"
 version = "0.1.0"
-source = "git+https://github.com/chimeramutate/portix-ui?rev=1a1b71894951f96d44730c646da257cc8070f13f#1a1b71894951f96d44730c646da257cc8070f13f"
+source = "git+https://github.com/chimeramutate/portix-ui?rev=dffda9422144182ae185b27a46ccf191b158e81e#dffda9422144182ae185b27a46ccf191b158e81e"
 dependencies = [
  "anyhow",
  "portix-gpui",

@@ -45,6 +45,26 @@ impl Workspace {
         .detach();
     }
 
+    /// Looks for a newer Portix now, from Help, and says what it found.
+    pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let found = runtime().spawn_blocking(crate::infra::app_update::check).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match found {
+                    Ok(Some(release)) => {
+                        let title = format!("Portix {} is out", release.version());
+                        this.update = Some(release);
+                        this.toast(title, "Update in the top bar gets it.".into(), None, cx);
+                    }
+                    Ok(None) => this.toast("Portix is up to date".into(), format!("Version {} is the latest.", crate::infra::extensions::PORTIX), None, cx),
+                    Err(e) => this.toast("Could not check for updates".into(), e, None, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn toast(&mut self, title: String, detail: String, file: Option<PathBuf>, cx: &mut Context<Self>) {
         self.toast_made += 1;
         let id = self.toast_made;

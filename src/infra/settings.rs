@@ -16,6 +16,10 @@ pub const TERMINAL_OPACITY: &str = "general.terminal_opacity";
 pub const OPTION_AS_META: &str = "general.option_as_meta";
 /// Desktop only: profiles as "gallery" cards or a "list".
 pub const PROFILE_VIEW: &str = "general.profile_view";
+/// Desktop only: the whole window's zoom, "1" being as the system draws it.
+pub const UI_ZOOM: &str = "general.ui_zoom";
+/// Desktop only: "dark" (the default), "light" or "system".
+pub const APPEARANCE: &str = "general.appearance";
 
 /// The settings file for the profiles file at `store`.
 pub fn path(store: &Path) -> PathBuf {

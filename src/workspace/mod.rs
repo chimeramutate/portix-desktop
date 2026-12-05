@@ -1,10 +1,14 @@
 //! The window's state: profiles, terminal sessions, Files tabs, dialogs,
 //! and which view shows. Each feature module adds its own `impl Workspace`.
 
+mod app_menu;
+mod appearance;
+mod tours;
 mod rail;
 mod render;
 mod terminals;
 mod toast;
+pub(crate) mod zoom;
 
 use std::path::PathBuf;
 
@@ -169,6 +173,25 @@ pub struct Workspace {
     pub(crate) update: Option<crate::infra::app_update::Release>,
     /// Its installer is downloading.
     pub(crate) updating: bool,
+    /// The top bar's menu that is open, on Linux and Windows.
+    pub(crate) app_menu: Option<usize>,
+    /// The menu a click outside it just closed: a click on its name keeps it closed.
+    app_menu_closed: Option<usize>,
+    /// The row arrow keys have reached in the open menu.
+    app_menu_row: Option<usize>,
+    /// Takes the keys while a menu is open; focus goes back after.
+    app_menu_focus: FocusHandle,
+    app_menu_return: Option<FocusHandle>,
+    /// The first-run tour on screen, and the tours already shown.
+    pub(crate) tour: Option<portix_tour::TourState>,
+    tours_seen: portix_tour::Seen,
+    tour_focus: FocusHandle,
+    /// The window's own focus: menus' actions reach the workspace through it when nothing else has focus.
+    pub(crate) root_focus: FocusHandle,
+    /// The appearance picker is open.
+    appearance_open: bool,
+    appearance_focus: FocusHandle,
+    tour_return: Option<FocusHandle>,
     /// The last connect that failed, shown as a card with Try again.
     pub(crate) connect_failed: Option<crate::features::ssh::session::ConnectFailed>,
     pub(crate) attempts: Attempts,
@@ -203,6 +226,8 @@ impl Workspace {
         window.set_background_appearance(opacity::appearance(opacity));
         let option_as_meta = settings::get(&settings::path(&store), settings::OPTION_AS_META).as_deref() != Some("false");
         let layout = Layout::from_setting(settings::get(&settings::path(&store), settings::PROFILE_VIEW).as_deref());
+        portix_ui::set_appearance(appearance::saved(settings::get(&settings::path(&store), settings::APPEARANCE).as_deref()));
+        window.set_zoom(zoom::saved(settings::get(&settings::path(&store), settings::UI_ZOOM).as_deref()));
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
         // Extensions load in the background; their terminal themes join the picker.
@@ -225,6 +250,7 @@ impl Workspace {
             }
         })
         .detach();
+        let tours_seen = tours::seen(&store);
         Self {
             grid_focus,
             files_focus: cx.focus_handle().tab_stop(true),
@@ -272,6 +298,18 @@ impl Workspace {
             open_error: None,
             update: None,
             updating: false,
+            app_menu: None,
+            app_menu_closed: None,
+            app_menu_row: None,
+            app_menu_focus: cx.focus_handle(),
+            app_menu_return: None,
+            tour: None,
+            tours_seen,
+            tour_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
+            appearance_open: false,
+            appearance_focus: cx.focus_handle(),
+            tour_return: None,
             connect_failed: None,
             attempts: Attempts::default(),
             asking: None,

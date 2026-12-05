@@ -48,6 +48,16 @@ pub fn newer(latest: &str, running: &str) -> bool {
     numbers(latest) > numbers(running)
 }
 
+/// What went wrong with GitHub, in words a person can act on.
+fn why(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(403 | 429) => "GitHub allows only a few checks an hour from one network. Try again later.".into(),
+        ureq::Error::StatusCode(404) => "No release of Portix is published yet.".into(),
+        ureq::Error::StatusCode(_) => "GitHub did not answer as it should. Try again later.".into(),
+        _ => "Portix could not reach GitHub. Check your connection and try again.".into(),
+    }
+}
+
 /// The latest release, if it is newer than this Portix. Blocks; run it off the UI thread.
 pub fn check() -> Result<Option<Release>, String> {
     if backend::on() {
@@ -57,10 +67,10 @@ pub fn check() -> Result<Option<Release>, String> {
         .header("User-Agent", "Portix")
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Could not check for a newer Portix: {e}"))?;
+        .map_err(|e| why(&e))?;
     let mut text = String::new();
-    response.into_body().into_reader().take(2 << 20).read_to_string(&mut text).map_err(|e| e.to_string())?;
-    let release: Release = serde_json::from_str(&text).map_err(|e| format!("GitHub's answer was not a release: {e}"))?;
+    response.into_body().into_reader().take(2 << 20).read_to_string(&mut text).map_err(|_| "The answer from GitHub was cut off. Try again later.")?;
+    let release: Release = serde_json::from_str(&text).map_err(|_| "GitHub's answer could not be read. Try again later.")?;
     Ok(newer(release.version(), PORTIX).then_some(release))
 }
 
@@ -82,7 +92,7 @@ fn download(asset: &Asset) -> Result<Vec<u8>, String> {
     if asset.size > MAX_INSTALLER || !asset.browser_download_url.starts_with("https://") {
         return Err("The release's installer does not look right, so it was not downloaded.".into());
     }
-    let response = ureq::get(&asset.browser_download_url).header("User-Agent", "Portix").call().map_err(|e| format!("Could not download {}: {e}", asset.name))?;
+    let response = ureq::get(&asset.browser_download_url).header("User-Agent", "Portix").call().map_err(|e| why(&e))?;
     let mut bytes = Vec::new();
     response.into_body().into_reader().take(asset.size + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let sha_ok = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).is_none_or(|want| portix_extension::package::sha256(&bytes) == want);
@@ -149,6 +159,13 @@ mod tests {
         assert_eq!(asset_for(&new, "linux", "x86_64", false), None, "a .deb install: its package manager updates it");
         let old = ["Portix-0.1.1-macos-universal.dmg"];
         assert_eq!(asset_for(&old, "macos", "aarch64", false), Some("Portix-0.1.1-macos-universal.dmg"));
+    }
+
+    #[test]
+    fn github_errors_read_plainly() {
+        assert!(why(&ureq::Error::StatusCode(403)).contains("Try again later"));
+        assert!(why(&ureq::Error::HostNotFound).contains("connection"));
+        assert!(!why(&ureq::Error::StatusCode(500)).contains("500"));
     }
 
     #[test]
