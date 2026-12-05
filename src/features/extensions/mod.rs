@@ -114,6 +114,14 @@ pub struct Extensions {
 }
 
 impl Extensions {
+    /// Installed extensions with a newer version in the Store that this Portix can run.
+    pub fn updates(&self) -> usize {
+        self.installed
+            .iter()
+            .filter(|i| self.store_entry(&i.manifest.id).is_some_and(|s| view::newer(&s.version, &i.manifest.version) && s.fits(extensions::PORTIX)))
+            .count()
+    }
+
     /// The Store's entry for `id`, if the Store has it.
     pub fn store_entry(&self, id: &str) -> Option<&Entry> {
         self.store.as_ref()?.as_ref().ok()?.iter().find(|e| e.id == id)

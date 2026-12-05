@@ -376,6 +376,8 @@ fn dropdown_in(
             div()
                 .id(SharedString::from(format!("{id}-button")))
                 .tab_index(0)
+                .min_w_0()
+                .overflow_hidden()
                 .h(px(32.))
                 .flex()
                 .items_center()
@@ -390,8 +392,9 @@ fn dropdown_in(
                 .text_sm()
                 .text_color(rgb(p.text))
                 .focus(|f| f.border_color(rgb(p.accent)))
-                .child(current.to_owned())
-                .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
+                // A long choice is cut with an ellipsis inside the box; the arrow stays.
+                .child(div().flex_1().min_w_0().truncate().child(current.to_owned()))
+                .child(div().flex_none().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
                 .on_click({
                     let on_toggle = on_toggle.clone();
                     move |_: &ClickEvent, w, cx| on_toggle(w, cx)
@@ -424,7 +427,8 @@ fn dropdown_in(
                     .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| on_toggle(w, cx));
                 d.relative()
                     .child(deferred(cover).with_priority(1))
-                    .child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(2))
+                    // As wide as the button at least, wider for long options, so a long name reads whole.
+                    .child(deferred(panel.absolute().top_full().left_0().min_w_full().max_w(px(560.)).mt_1().occlude().shadow_lg()).with_priority(2))
             } else {
                 d.child(panel)
             }

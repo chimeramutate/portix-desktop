@@ -3,7 +3,7 @@
 //! runs on the extension's own thread (`infra::extension_host`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ use crate::workspace::{View, Workspace};
 
 /// (extension id, view id).
 pub type Key = (String, String);
+
+mod time_range;
 
 #[derive(Default)]
 pub struct Page {
@@ -49,7 +51,9 @@ struct LogScroll {
     handle: ListState,
     /// Lines it had when last drawn, and its first line: more lines after
     /// the same first are added; anything else is a new log.
-    lines: Cell<usize>,
+    /// Each line's text length when last drawn: a line whose text changed
+    /// (shown whole, or folded again) is measured again.
+    lens: RefCell<Vec<usize>>,
     first: RefCell<String>,
     /// The match last scrolled to, as "index:query".
     target: RefCell<String>,
@@ -79,6 +83,8 @@ pub struct Pages {
     /// The match a view's log find bar is on.
     found: HashMap<Key, usize>,
     scrolls: HashMap<Key, LogScroll>,
+    /// Logs that show every line while a search is typed, not only the lines it keeps.
+    all_lines: HashSet<Key>,
     /// What a view's log copied last, said beside its find bar.
     copied: HashMap<Key, String>,
     /// What is picked in a log, from where the mouse was pressed to where it
@@ -86,6 +92,13 @@ pub struct Pages {
     /// being dragged across.
     picked: HashMap<Key, (LogAt, LogAt)>,
     dragging: Option<Key>,
+    /// The time field whose picker is open.
+    /// The time range whose quick ranges are open: (view, id).
+    range_panel: Option<(Key, String)>,
+    /// The absolute range being picked.
+    range_dialog: Option<time_range::RangeDialog>,
+    /// A log line to copy once the extension sends it whole: (view, its event).
+    pending_copy: Option<(Key, String)>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
     /// A server's key an extension stopped at, for the user to trust or not.
@@ -116,7 +129,98 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
 
 /// What find searches in a log: the text, or each line's message.
 fn log_text(text: &str, lines: &[LogLine]) -> String {
-    if lines.is_empty() { text.to_owned() } else { lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") }
+    if lines.is_empty() { text_rows(text).join("\n") } else { lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") }
+}
+
+/// Plain log text as shown: a row per line, a very long line cut into rows
+/// of `CHUNK` bytes so each stays quick to lay out. Copy all copies the text.
+const CHUNK: usize = 2000;
+fn text_rows(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for mut line in text.lines() {
+        while line.len() > CHUNK {
+            let mut at = CHUNK;
+            while !line.is_char_boundary(at) {
+                at -= 1;
+            }
+            let (row, rest) = line.split_at(at);
+            out.push(row);
+            line = rest;
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Characters of a line sent whole that are drawn: more is slow to lay out.
+const SHOWN: usize = 50_000;
+
+/// `950`, `3.5k`, `12k`, `1.2M`: a count of characters, short.
+fn size(chars: usize) -> String {
+    match chars {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n if n >= 1000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
+    }
+}
+
+/// Under a line the extension cut short: how much more there is, Show more
+/// or less, and Copy line, which copies all of it. Presses here are not
+/// the row's: they neither pick nor copy the row.
+fn long_line_bar(p: &'static Palette, line: &LogLine, this: gpui::WeakEntity<Workspace>, key: Key) -> Div {
+    let shown = line.text.chars().count();
+    let said = match (line.expanded, line.total_lines) {
+        (true, 0) => format!("{} chars", size(line.total)),
+        (true, n) => format!("{n} lines, {} chars", size(line.total)),
+        (false, 0) => format!("+{} more of {} chars", size(line.total.saturating_sub(shown)), size(line.total)),
+        (false, n) => format!("+{} more lines", n - 1),
+    };
+    type Act = Rc<dyn Fn(&mut Workspace, &mut Context<Workspace>)>;
+    let link = |label: &'static str, act: Act| {
+        let this = this.clone();
+        div()
+            .px_1()
+            .rounded(px(4.))
+            .text_color(rgb(p.accent))
+            .cursor_pointer()
+            .hover(|h| h.bg(rgb(p.selected_soft)))
+            .child(label)
+            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx: &mut gpui::App| {
+                cx.stop_propagation();
+                let act = act.clone();
+                let _ = this.update(cx, |this, cx| act(this, cx));
+            })
+    };
+    let (open, expanded, text) = (line.open.clone(), line.expanded, line.text.clone());
+    let (k1, o1, k2, o2) = (key.clone(), open.clone(), key, open);
+    div()
+        .mt_1()
+        .flex()
+        .items_center()
+        .gap_2()
+        .font_family(".SystemUIFont")
+        .text_xs()
+        .child(div().text_color(rgb(p.muted)).child(said))
+        .child(link(
+            if expanded { "Show less" } else { "Show more" },
+            Rc::new(move |this, cx| this.extension_call(k1.clone(), Some((o1.clone(), if expanded { "less" } else { "more" }.into())), cx)),
+        ))
+        .child(link(
+            "Copy line",
+            Rc::new(move |this, cx| {
+                if expanded {
+                    let said = format!("Copied the line, {} characters", text.chars().count());
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                    this.extensions.pages.copied.insert(k2.clone(), said);
+                    cx.notify();
+                } else {
+                    // The extension sends it whole; it is copied when it arrives.
+                    this.extension_call(k2.clone(), Some((o2.clone(), "copy".into())), cx);
+                    this.extensions.pages.pending_copy = Some((k2.clone(), o2.clone()));
+                }
+            }),
+        ))
 }
 
 /// A log line's time: an RFC 3339 one in local time with its day,
@@ -145,8 +249,15 @@ fn picked_text(lines: &[LogLine], a: LogAt, b: LogAt) -> (String, String) {
         return (text, said);
     }
     let range = a.0.min(b.0).min(last)..=a.0.max(b.0).min(last);
-    let picked: Vec<String> = lines.get(range).unwrap_or_default().iter().map(copy_line).collect();
-    let said = if picked.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", picked.len()) };
+    let rows = lines.get(range).unwrap_or_default();
+    let picked: Vec<String> = rows.iter().map(copy_line).collect();
+    let mut said = if picked.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", picked.len()) };
+    // The list holds only the start of a cut line: say so, and where the rest is.
+    match rows.iter().filter(|l| !l.open.is_empty() && !l.expanded).count() {
+        0 => {}
+        1 if picked.len() == 1 => said.push_str(", cut short: Copy line under it copies all of it"),
+        n => said.push_str(&format!(", {n} cut short: Copy line under one copies all of it")),
+    }
     (picked.join("\n"), said)
 }
 
@@ -285,6 +396,23 @@ impl Workspace {
                         _ => {}
                     });
                 }
+                // Copy line on a cut line: the extension has sent it whole now.
+                if let (Ok(t), Some((at, open))) = (&tree, this.extensions.pages.pending_copy.clone())
+                    && at == key
+                {
+                    let mut whole = None;
+                    each(t, &mut |n| {
+                        if let Node::Log { lines, .. } = n {
+                            whole = whole.take().or_else(|| lines.iter().find(|l| l.open == open && l.expanded).map(|l| l.text.clone()));
+                        }
+                    });
+                    if let Some(text) = whole {
+                        let said = format!("Copied the line, {} characters", text.chars().count());
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        this.extensions.pages.copied.insert(key.clone(), said);
+                        this.extensions.pages.pending_copy = None;
+                    }
+                }
                 for (form, name, secret) in wanted {
                     let k = (key.clone(), form, name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
@@ -304,7 +432,7 @@ impl Workspace {
                         })
                         .detach();
                         if k.1 == LOG {
-                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lines: Cell::new(0), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lens: RefCell::default(), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
                     }
@@ -340,7 +468,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p, cx).size_full().flex().flex_col().child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
+            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
@@ -357,7 +485,7 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
-        self.header(&label, busy, p, cx).size_full().flex().flex_col().child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
+        self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
     }
 
     /// The page with the view's name on top; the body goes after it.
@@ -499,13 +627,17 @@ impl Workspace {
             .into_arg(),
         );
         if inline {
-            // In a row of controls: the label beside it, one line for the row.
+            // In a row of controls: the label over it. The selects share the
+            // row's room alike, so they keep even gaps and the row wraps late.
             return div()
+                .flex_1()
+                .min_w(px(160.))
+                .max_w(px(320.))
                 .flex()
-                .items_center()
-                .gap_2()
-                .child(div().text_sm().text_color(rgb(p.muted)).child(label.to_owned()))
-                .child(div().min_w(px(160.)).max_w(px(360.)).child(list))
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).truncate().child(label.to_owned()))
+                .child(div().w_full().child(list))
                 .into_any_element();
         }
         // A column, like a split's side, stretches it.
@@ -525,9 +657,11 @@ impl Workspace {
             Node::Row { children } => div()
                 .flex()
                 .flex_wrap()
-                .items_center()
+                // Labelled controls have their label on top: the row lines up at the bottom.
+                .when(children.iter().any(|c| matches!(c, Node::Select { .. } | Node::TimeRange { .. })), |d| d.items_end())
+                .when(!children.iter().any(|c| matches!(c, Node::Select { .. } | Node::TimeRange { .. })), |d| d.items_center())
                 .gap_x_4()
-                .gap_y_2()
+                .gap_y_3()
                 .children(children.iter().map(|c| match c {
                     Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), true, p, cx),
                     c => self.ext_node(key, c, p, cx),
@@ -601,12 +735,13 @@ impl Workspace {
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, columns, .. } => self.log(key, text, lines, columns, p, cx),
+            Node::Log { text, lines, columns, follow } => self.log(key, text, lines, columns, follow.is_some(), p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
+            Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, selected.as_deref(), from, to, p, cx),
             Node::Empty { title, text } => div()
                 .py_6()
                 .flex()
@@ -985,31 +1120,50 @@ impl Workspace {
 
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
-        let matches = find::find_in(&log_text(text, lines), &query);
-        let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
+        let q = find::Query::parse(&query);
+        // As the log search did: a search shows only the lines it keeps, unless turned off.
+        let only = !pages.all_lines.contains(key) && !q.is_empty();
         // Plain text has only messages.
-        let rows: Rc<Vec<LogLine>> = Rc::new(if lines.is_empty() {
-            text.lines().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
+        let mut all: Vec<LogLine> = if lines.is_empty() {
+            text_rows(text).into_iter().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
         } else {
             lines.iter().map(|l| LogLine { time: local_time(&l.time), ..l.clone() }).collect()
-        });
+        };
+        let total_rows = all.len();
+        if only {
+            all.retain(|l| q.keeps(&l.text));
+        }
+        let rows: Rc<Vec<LogLine>> = Rc::new(all);
+        let matches = find::find_in(&rows.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"), &query);
+        let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
         let count_lines = rows.len();
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
-            let first = rows.first().map(|l| format!("{}{}", l.time, l.text)).unwrap_or_default();
-            let (old, same_start) = (s.lines.get(), *s.first.borrow() == first);
-            if old != count_lines || !same_start {
-                if same_start && count_lines > old {
+            // A line that can be shown whole is known by its event, which stays as it opens.
+            let first = rows.first().map(|l| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() }).unwrap_or_default();
+            let lens: Vec<usize> = rows.iter().map(|l| l.text.len()).collect();
+            let (old, same_start) = (s.lens.borrow().len(), *s.first.borrow() == first);
+            if old != count_lines || !same_start || *s.lens.borrow() != lens {
+                if same_start && count_lines >= old {
+                    let changed: Vec<usize> = s.lens.borrow().iter().zip(&lens).enumerate().filter(|(_, (a, b))| a != b).map(|(ix, _)| ix).collect();
+                    for ix in changed {
+                        s.handle.splice(ix..ix + 1, 1);
+                    }
                     s.handle.splice(old..old, count_lines - old);
                 } else {
                     s.handle.reset(count_lines);
+                    // A text that does not grow reads from its start.
+                    if !live && lines.is_empty() {
+                        s.handle.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                    }
                 }
                 *s.first.borrow_mut() = first;
-                s.lines.set(count_lines);
+                *s.lens.borrow_mut() = lens;
             }
             if query.is_empty() {
                 s.target.borrow_mut().clear();
@@ -1032,13 +1186,17 @@ impl Workspace {
             let style = HighlightStyle { background_color: Some(background.into()), color: on.then(|| rgb(p.bg).into()), ..Default::default() };
             by_line.entry(*line).or_default().push((range.clone(), style));
         }
+        let no_match = only && rows.is_empty() && total_rows > 0;
         let count = match matches.len() {
             _ if query.is_empty() => String::new(),
+            _ if only => format!("{} of {total_rows} lines", rows.len()),
             0 => "No match".into(),
             n => format!("{} of {n}{}", current + 1, if n == find::MAX_MATCHES { "+" } else { "" }),
         };
         let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
         let (copy_key, copy_lines) = (key.clone(), rows.clone());
+        // Copy all copies a text as it is, unless a search shows only some of it.
+        let whole = (lines.is_empty() && !only).then(|| text.to_owned());
         let copied = pages.copied.get(key).cloned().unwrap_or_default();
         let bar = div()
             .key_context("FindBar")
@@ -1062,7 +1220,34 @@ impl Workspace {
                     .items_center()
                     .gap_2()
                     .child(div().text_sm().text_color(rgb(p.muted)).child("Find"))
-                    .children(input.map(|i| div().w(px(260.)).flex().flex_col().child(i)))
+                    .children(input.map(|i| {
+                        // An × inside the field empties it, as Esc does.
+                        let clear = (!query.is_empty()).then(|| {
+                            let i = i.clone();
+                            div()
+                                .id(gpui::SharedString::from(format!("x-{}-find-clear", key.1)))
+                                .absolute()
+                                .right(px(6.))
+                                .top(px(6.))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_color(rgb(p.muted))
+                                .hover(|h| h.bg(rgb(p.selected_soft)).text_color(rgb(p.text)))
+                                .cursor_pointer()
+                                .child("\u{2715}")
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    i.update(cx, |i, cx| {
+                                        i.clear();
+                                        cx.notify();
+                                    });
+                                    i.read(cx).focus_handle(cx).focus(window);
+                                })
+                        });
+                        div().w(px(260.)).relative().flex().flex_col().child(i).children(clear)
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1074,13 +1259,49 @@ impl Workspace {
                             .child(step(p, format!("x-{}-find-prev", key.1), "\u{2191}", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
                             .child(step(p, format!("x-{}-find-next", key.1), "\u{2193}", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx)))),
                     )
-                    .child(div().min_w(px(72.)).text_sm().text_color(rgb(p.muted)).child(count)),
+                    .child({
+                        // Only matching: the lines the search keeps, or every line with the matches marked.
+                        let on = !self.extensions.pages.all_lines.contains(key);
+                        let k = key.clone();
+                        div()
+                            .id(gpui::SharedString::from(format!("x-{}-only", key.1)))
+                            .h(px(32.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.border }))
+                            .when(on, |d| d.bg(gpui::rgba((p.accent << 8) | 0x1f)))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(if on { p.accent } else { p.muted }))
+                            .child(if on { "\u{2713} Only matching" } else { "Only matching" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let all = &mut this.extensions.pages.all_lines;
+                                if !all.remove(&k) {
+                                    all.insert(k.clone());
+                                }
+                                this.extensions.pages.found.remove(&k);
+                                cx.notify();
+                            }))
+                    })
+                    .child(div().flex_none().min_w(px(72.)).whitespace_nowrap().text_sm().text_color(rgb(p.muted)).child(count)),
             )
-            .child(div().flex_1().min_w_0().text_right().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
+            // Kept to the right; too narrow, it ends in "…" rather than losing its start.
+            .child(
+                div().flex_1().min_w_0().flex().justify_end().child(
+                    div().min_w_0().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }),
+                ),
+            )
             .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
-                this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {} lines", all.len()));
+                let (all, n) = match &whole {
+                    Some(t) => (t.clone(), t.lines().count()),
+                    None => (copy_lines.iter().map(copy_line).collect::<Vec<_>>().join("\n"), copy_lines.len()),
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all));
+                this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {n} lines"));
                 cx.notify();
             })));
         // Columns: time, level, source, message. Only the lines in view are drawn.
@@ -1107,7 +1328,12 @@ impl Workspace {
                 _ => p.text,
             };
             // An empty line still takes a line's height.
-            let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
+            // A line sent whole shows its first SHOWN characters; Copy line copies all.
+            let message = match line.text.char_indices().nth(SHOWN) {
+                _ if line.text.is_empty() => " ".to_owned(),
+                Some((end, _)) => format!("{} \u{2026}", &line.text[..end]),
+                None => line.text.clone(),
+            };
             let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
             let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
             // Several lines picked: whole rows; text in one line: just that text.
@@ -1172,18 +1398,22 @@ impl Workspace {
                     }))
                 })
                 .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().min_w_0().text_color(rgb(p.muted)).child(line.source.clone())))
-                // The message wraps in the room left.
-                .child(div().flex_1().min_w_0().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
+                // The message wraps in the room left; a cut line says what is left under it.
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
                     d.on_children_prepainted(move |bounds, window, _| {
                         let (Some(text), Some((_, at))) = (bounds.first(), aim.take()) else { return };
                         let Some(pos) = layout.position_for_index(at) else { return };
                         let down = pos.y - text.origin.y + px(4.) - px(36.);
+                        // The list is mid-layout here and holds its state: scroll once it is done.
                         if down > px(0.) {
-                            aim_list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: down });
-                            window.refresh();
+                            let list = aim_list.clone();
+                            window.on_next_frame(move |window, _| {
+                                list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: down });
+                                window.refresh();
+                            });
                         }
                     })
-                }))
+                })).when(line.total > 0, |d| d.child(long_line_bar(p, line, this.clone(), list_key.clone()))))
                 // Press and drag within a line's text to pick some of it, or across
                 // lines (or Shift+click) to pick them; letting go copies what is
                 // picked, the whole line for a plain click.
@@ -1226,7 +1456,11 @@ impl Workspace {
                 })
                 .into_any_element()
         })
-        .flex_1()
+        // As tall as its lines, up to the room there is: a few lines (a search's)
+        // sit at the top, not at the bottom under an empty space.
+        .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+        .flex_shrink()
+        .min_h_0()
         .py_1();
         // Column headings, as wide as the columns below; only for a log in columns.
         let header = (time_w.is_some() || level_w.is_some() || source_w.is_some()).then(|| {
@@ -1251,7 +1485,16 @@ impl Workspace {
                 .when_some(source_w, |d, w| d.child(head(w, 2)))
                 .child(div().flex_1().child(name(3)))
         });
-        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().children(header).child(list);
+        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
+            d.child(
+                div()
+                    .p_4()
+                    .font_family(".SystemUIFont")
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(format!("No line matches. Find looks through the {total_rows} lines loaded; pick another time range to look through others.")),
+            )
+        });
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }
@@ -1315,10 +1558,12 @@ mod tests {
         assert_eq!(t, want);
         assert_eq!(t.len(), "Tue 01 Dec 2026 10:23:48.813".len());
         assert_eq!(local_time("12-04 10:00"), "12-04 10:00", "other text stays as it is");
-        let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error) };
+        let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error), ..LogLine::default() };
         assert_eq!(copy_line(&l), "x\tERROR\tweb-1/web\tdb down");
         assert_eq!(copy_line(&LogLine { time: "x".into(), text: "t".into(), ..LogLine::default() }), "x\t\t\tt", "an empty column keeps its place");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
+        let cut = LogLine { text: "long…".into(), open: "line:3".into(), ..LogLine::default() };
+        assert_eq!(picked_text(&[cut], (0, 0), (0, 0)).1, "Copied the line, cut short: Copy line under it copies all of it");
         assert_eq!(stamp_lines("Fri 04 Dec 2026 03:14:00.001").collect::<Vec<_>>(), ["03:14:00.001", "Fri 04 Dec 2026"]);
         assert_eq!(stamp_lines("12-04 later").collect::<Vec<_>>(), ["12-04 later"], "no clock: one line");
     }
@@ -1333,7 +1578,7 @@ mod tests {
 
     #[test]
     fn a_log_pick_copies_text_a_line_or_lines() {
-        let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None };
+        let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None, ..LogLine::default() };
         let lines = [l("connected to db"), l("ready")];
         assert_eq!(picked_text(&lines, (0, 12), (0, 3)), ("nected to".to_owned(), "Copied 9 characters".to_owned()), "backwards drags work");
         assert_eq!(picked_text(&lines, (0, 4), (0, 4)).0, "\tINFO\t\tconnected to db", "a click copies the line");
@@ -1346,5 +1591,21 @@ mod tests {
         let p = &ui::DARK;
         assert_eq!(status_color(p, Status::Error), p.danger);
         assert_ne!(status_color(p, Status::Ok), status_color(p, Status::Warning));
+    }
+
+    #[test]
+    fn long_text_lines_show_in_rows_and_find_sees_the_same_rows() {
+        let long = "é".repeat(1500);
+        let text = format!("a\n{long}\nb");
+        let rows = text_rows(&text);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.len() <= CHUNK));
+        assert_eq!(rows[1..3].concat(), long, "cut at a character's edge, nothing lost");
+        assert_eq!(find::find_in(&log_text(&text, &[]), "b")[0].0, 3);
+    }
+
+    #[test]
+    fn character_counts_read_short() {
+        assert_eq!([950, 3506, 12_400, 1_234_567].map(size), ["950", "3.5k", "12k", "1.2M"]);
     }
 }

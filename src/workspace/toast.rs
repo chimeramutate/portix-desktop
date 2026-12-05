@@ -26,6 +26,25 @@ pub struct Toast {
 }
 
 impl Workspace {
+    /// Downloads the newer Portix's installer and starts it, or says why not.
+    pub(crate) fn update_portix(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.clone().filter(|_| !self.updating) else { return };
+        self.updating = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = runtime().spawn_blocking(move || crate::infra::app_update::install(&release)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.updating = false;
+                match done {
+                    Ok(next) => this.toast("Updating Portix".into(), next, None, cx),
+                    Err(e) => this.open_error = Some(("Could not update Portix".into(), e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn toast(&mut self, title: String, detail: String, file: Option<PathBuf>, cx: &mut Context<Self>) {
         self.toast_made += 1;
         let id = self.toast_made;

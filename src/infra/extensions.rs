@@ -67,6 +67,9 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())
 }
 
+/// This Portix's version: an extension may need a newer one.
+pub const PORTIX: &str = env!("CARGO_PKG_VERSION");
+
 /// The installed version of `id`, if any.
 pub fn installed_version(root: &Path, id: &str) -> Option<String> {
     let text = fs::read_to_string(root.join(id).join(MANIFEST)).ok()?;
@@ -76,6 +79,7 @@ pub fn installed_version(root: &Path, id: &str) -> Option<String> {
 /// Writes the candidate as extension `id`, replacing an older version in one
 /// step. A new one starts switched on: the user just accepted what it asks.
 pub fn install(root: &Path, c: &Package) -> Result<(), String> {
+    c.manifest.fits(PORTIX)?;
     ensure(root)?;
     let id = &c.manifest.id;
     let staging = root.join(format!(".{id}.new"));
@@ -222,7 +226,8 @@ pub fn list(root: &Path) -> (Vec<Installed>, Vec<Broken>) {
         if folder.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        match fs::read_to_string(e.path().join(MANIFEST)).map_err(|e| e.to_string()).and_then(|t| Manifest::parse(&t)) {
+        // One that needs a newer Portix is listed as broken, with why, and never runs.
+        match fs::read_to_string(e.path().join(MANIFEST)).map_err(|e| e.to_string()).and_then(|t| Manifest::parse(&t)).and_then(|m| m.fits(PORTIX).map(|_| m)) {
             Ok(m) if m.id != folder => broken.push(Broken { folder, error: format!("its manifest says it is \"{}\"", m.id) }),
             Ok(m) => {
                 let icons = m
@@ -313,9 +318,12 @@ mod tests {
         fs::write(root.join("junk").join(MANIFEST), "not toml [").unwrap();
         fs::create_dir_all(root.join("liar")).unwrap();
         fs::write(root.join("liar").join(MANIFEST), "id = \"other\"\nname = \"o\"\nversion = \"1.0.0\"\nschema_version = 1\n").unwrap();
+        fs::create_dir_all(root.join("later")).unwrap();
+        fs::write(root.join("later").join(MANIFEST), "id = \"later\"\nname = \"Later\"\nversion = \"1.0.0\"\nschema_version = 1\nmin_portix = \"999.0.0\"\n").unwrap();
         let (ok, broken) = list(&root);
         assert!(ok.is_empty());
-        assert_eq!(broken.len(), 2);
+        assert_eq!(broken.len(), 3);
+        assert!(broken.iter().any(|b| b.folder == "later" && b.error.contains("needs Portix 999.0.0 or later")), "too new for this Portix: listed, never run");
         fs::remove_dir_all(&root).unwrap();
     }
 
