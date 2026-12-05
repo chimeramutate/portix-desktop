@@ -215,12 +215,12 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(find_bar::pane_body(s, p, cx))
-                    // Ended: what happened and the ways on; while a Reconnect runs, its progress instead.
-                    .children(match (s.ended, s.reconnecting) {
-                        (true, false) => Some(ended_bar(s, p, cx)),
-                        (true, true) => self.reconnect_progress(Place::Terminal(s.tab), p, cx).map(|row| bottom_bar(p).child(row).into_any_element()),
-                        _ => None,
+                    // Ended: the old screen goes, and the pane says what happened and the ways on;
+                    // while a Reconnect runs, its progress instead.
+                    .child(match (s.ended, s.reconnecting) {
+                        (false, _) => find_bar::pane_body(s, p, cx),
+                        (true, false) => ended_state(s, p, cx),
+                        (true, true) => centered(p).children(self.reconnect_progress(Place::Terminal(s.tab), p, cx).map(|row| div().w(px(380.)).max_w_full().child(row))).into_any_element(),
                     }),
             )
             .children(zones)
@@ -303,55 +303,53 @@ fn drop_zone(target: &str, side: Side, p: &'static Palette, cx: &mut Context<Wor
 
 /// Over the bottom of an ended session, where the terminal says "[process exited]":
 /// what happened, and the two ways on. What it printed stays readable above.
-/// The strip at the bottom of an ended session, under what it printed.
-fn bottom_bar(p: &Palette) -> gpui::Div {
-    div().absolute().left_0().right_0().bottom_0().px_3().py_2().border_t_1().border_color(rgb(p.border)).bg(rgb(p.surface)).text_color(rgb(p.text))
+/// The whole pane, its content in the middle.
+fn centered(p: &Palette) -> gpui::Div {
+    div().size_full().flex().flex_col().items_center().justify_center().px_6().bg(rgb(p.bg)).text_color(rgb(p.text))
 }
 
-fn ended_bar(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Context<Workspace>) -> AnyElement {
+/// An ended session's pane: what happened, then Close or Reconnect. A failed
+/// Reconnect says why here, where it was asked for.
+fn ended_state(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Context<Workspace>) -> AnyElement {
     let (tab, ssh_id) = (s.tab, s.ssh_id.clone());
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_3()
-        .px_3()
-        .py_2()
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .bg(rgb(p.surface))
-        .text_color(rgb(p.text))
-        // The terminal under it must not take these clicks.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(p.danger)))
+    let why = s.reconnect_error.as_deref().map(crate::domain::ssh::connect::explain);
+    let (title, lead, hint, action) = match &why {
+        Some(w) => ("Couldn't reconnect", w.reason.to_owned(), w.hint.to_owned(), "Try again"),
+        None => ("Disconnected", format!("The session to {} ended.", s.name), "Reconnect to open it again, or close the tab.".to_owned(), "Reconnect"),
+    };
+    centered(p)
         .child(
             div()
-                .flex_1()
-                .min_w(px(160.))
+                .max_w(px(360.))
                 .flex()
                 .flex_col()
-                // A failed Reconnect says why here, where it was asked for.
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(if s.reconnect_error.is_some() { "Couldn't reconnect" } else { "Disconnected" }))
-                .child(div().text_xs().text_color(rgb(p.muted)).child(match s.reconnect_error.as_deref().map(crate::domain::ssh::connect::explain) {
-                    Some(why) => format!("{} {}", why.reason, why.hint),
-                    None => format!("The session to {} ended. Its output stays above.", s.name),
-                })),
-        )
-        .child(
-            crate::ui::form_widgets::button(p, ("ended-close", tab as usize), "Close", false).on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(ix) = this.sessions.iter().position(|s| s.ssh_id == ssh_id) {
-                    this.close_session(ix, window, cx);
-                }
-            })),
-        )
-        .child(
-            crate::ui::form_widgets::button(p, ("ended-reconnect", tab as usize), if s.reconnect_error.is_some() { "Try again" } else { "Reconnect" }, true)
-                .on_click(cx.listener(move |this, _, window, cx| this.reconnect_session(tab, window, cx))),
+                .items_center()
+                .text_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(p.danger)))
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title)),
+                )
+                .child(div().mt_3().text_sm().child(lead))
+                .child(div().mt_1().text_sm().text_color(rgb(p.muted)).child(hint))
+                .child(
+                    div()
+                        .mt_5()
+                        .flex()
+                        .gap_2()
+                        .child(crate::ui::form_widgets::button(p, ("ended-close", tab as usize), "Close", false).on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(ix) = this.sessions.iter().position(|s| s.ssh_id == ssh_id) {
+                                this.close_session(ix, window, cx);
+                            }
+                        })))
+                        .child(
+                            crate::ui::form_widgets::button(p, ("ended-reconnect", tab as usize), action, true)
+                                .on_click(cx.listener(move |this, _, window, cx| this.reconnect_session(tab, window, cx))),
+                        ),
+                ),
         )
         .into_any_element()
 }
-
