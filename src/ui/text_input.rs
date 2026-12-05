@@ -11,7 +11,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent,
     ContentMask, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, rgb, size, Edges, Position,
 };
 
 actions!(
@@ -21,7 +21,9 @@ actions!(
 
 const BULLET: char = '•';
 
-/// No Debug: a masked input holds a secret.
+/// No Debug: a masked input holds a secret. Put it in a flex column (as
+/// `field` does): a plain block around it can be measured to its empty
+/// content on a page with wrapping text, and the input shrinks to a sliver.
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -482,9 +484,14 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        // Placed over the box, inside its padding, so it takes the box's final
+        // size: sized as a child, it could be measured as 0 wide on a page with
+        // wrapping text, and its text and cursor were then clipped away.
+        let style = Style {
+            position: Position::Absolute,
+            inset: Edges { top: px(5.).into(), left: px(8.).into(), right: px(8.).into(), bottom: px(5.).into() },
+            ..Style::default()
+        };
         (window.request_layout(style, [], cx), ())
     }
 
@@ -616,8 +623,9 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .px_2()
-            .py(px(6.))
+            .relative()
+            // 32 tall, like a button beside it; the text sits 5 from the top.
+            .h(px(32.))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER }))

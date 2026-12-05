@@ -141,7 +141,7 @@ fn bar(f: &FindBar, p: &Palette, cx: &mut Context<Workspace>) -> impl IntoElemen
         .child(
             // The placeholder is drawn over the empty input and has no hitbox,
             // so clicks reach the input.
-            div().relative().w(px(260.)).child(f.input.clone()).when(empty, |d| {
+            div().relative().w(px(260.)).flex().flex_col().child(f.input.clone()).when(empty, |d| {
                 d.child(
                     div()
                         .absolute()

@@ -5,7 +5,7 @@ use portix_ui::{self as ui, Palette, gpui};
 
 use crate::ui::icons::{Glyph, glyph};
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, SharedString, Stateful, Window, deferred, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, deferred, div, prelude::*, px,
     rgb, transparent_black,
 };
 
@@ -296,21 +296,31 @@ pub fn dropdown(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, on_toggle, on_pick, false)
+    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false)
 }
 
-/// The same, with the open list floating over what is below instead of
-/// pushing it down: for a row of controls side by side.
-pub fn floating_dropdown(
+/// A floating dropdown with a search box at the top of its list, for a
+/// long one: `search` is the box and the text typed in it, which keeps only
+/// the options containing it (any case).
+#[allow(clippy::too_many_arguments)]
+pub fn floating_dropdown_search(
     p: &Palette,
     id: &str,
     current: &str,
     open: bool,
     options: Vec<String>,
+    search: Option<(AnyElement, String)>,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, on_toggle, on_pick, true)
+    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true)
+}
+
+/// The options holding `query`, any case, with their index in `options`.
+/// `["default", "kube-system"]` with `"KUBE"` keeps `(1, "kube-system")`.
+pub fn matching_options(options: &[String], query: &str) -> Vec<(usize, String)> {
+    let q = query.trim().to_lowercase();
+    options.iter().enumerate().filter(|(_, o)| q.is_empty() || o.to_lowercase().contains(&q)).map(|(i, o)| (i, o.clone())).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,25 +330,41 @@ fn dropdown_in(
     current: &str,
     open: bool,
     options: Vec<String>,
+    search: Option<(AnyElement, String)>,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     floating: bool,
 ) -> Stateful<Div> {
     let on_pick = std::rc::Rc::new(on_pick);
+    let on_toggle = std::rc::Rc::new(on_toggle);
     let id = SharedString::from(id.to_owned());
-    let list = options.into_iter().enumerate().map(|(ix, label)| {
+    let (search, query) = match search {
+        Some((input, query)) => (Some(input), query),
+        None => (None, String::new()),
+    };
+    let shown = matching_options(&options, &query);
+    let none = shown.is_empty();
+    let list = shown.into_iter().map(|(ix, label)| {
         let on_pick = on_pick.clone();
+        let on = label == current;
         div()
             .id((id.clone(), ix))
             .tab_index(0)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .px_3()
-            .py(px(6.))
+            .py(px(5.))
+            .mx_1()
+            .rounded(px(4.))
             .cursor_pointer()
             .text_sm()
-            .text_color(rgb(p.text))
+            .text_color(rgb(if on { p.accent } else { p.text }))
             .hover(|h| h.bg(rgb(p.selected)))
             .focus(|f| f.bg(rgb(p.selected)))
-            .child(label)
+            .child(div().min_w_0().truncate().child(label))
+            .when(on, |d| d.child(div().flex_none().child("\u{2713}")))
             .on_click(move |_: &ClickEvent, w, cx| on_pick(ix, w, cx))
     });
     div()
@@ -350,10 +376,12 @@ fn dropdown_in(
             div()
                 .id(SharedString::from(format!("{id}-button")))
                 .tab_index(0)
+                .h(px(32.))
                 .flex()
+                .items_center()
                 .justify_between()
+                .gap_2()
                 .px_3()
-                .py(px(6.))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(INPUT_BORDER))
@@ -364,14 +392,39 @@ fn dropdown_in(
                 .focus(|f| f.border_color(rgb(p.accent)))
                 .child(current.to_owned())
                 .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
-                .on_click(move |_: &ClickEvent, w, cx| on_toggle(w, cx)),
+                .on_click({
+                    let on_toggle = on_toggle.clone();
+                    move |_: &ClickEvent, w, cx| on_toggle(w, cx)
+                }),
         )
         .when(open, |d| {
             // A long list scrolls inside the panel instead of running off the window.
-            let panel = div().id(SharedString::from(format!("{id}-list"))).flex().flex_col().max_h(px(280.)).overflow_y_scroll().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).children(list);
+            let items = div().id(SharedString::from(format!("{id}-list"))).flex().flex_col().py_1().max_h(px(280.)).overflow_y_scroll().children(list).when(none, |d| d.child(div().px_3().py(px(6.)).text_sm().text_color(rgb(p.muted)).child("No match")));
+            let panel = div()
+                .flex()
+                .flex_col()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .overflow_hidden()
+                .when_some(search, |d, input| d.child(div().p_2().flex().flex_col().border_b_1().border_color(rgb(p.border)).child(input)))
+                .child(items);
             if floating {
                 // Drawn after everything else, so it covers what is below and takes its clicks.
-                d.relative().child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(1))
+                // Under it, a cover over the whole window: a press anywhere
+                // else closes the list, the way a menu does.
+                let cover = div()
+                    .id(SharedString::from(format!("{id}-cover")))
+                    .absolute()
+                    .top(px(-10_000.))
+                    .left(px(-10_000.))
+                    .size(px(30_000.))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| on_toggle(w, cx));
+                d.relative()
+                    .child(deferred(cover).with_priority(1))
+                    .child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(2))
             } else {
                 d.child(panel)
             }

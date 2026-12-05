@@ -18,6 +18,17 @@ interface process {
     }
 
     run: func(command: string, args: list<string>) -> result<output, string>;
+
+    /// One program to run, for `run-all`.
+    record call {
+        command: string,
+        args: list<string>,
+    }
+
+    /// Several programs at once (Portix runs up to 8 together), each
+    /// allowed as `run` is; the answers come back in the order asked. For
+    /// many short reads, as one log per pod, that would wait on each other.
+    run-all: func(calls: list<call>) -> list<result<output, string>>;
 }
 
 /// Small settings kept on this computer, for an extension that asked for the
@@ -61,6 +72,16 @@ interface ssh {
     /// What the command printed (its output and errors together), or why
     /// it failed: the connection, or its last line when it exits non-zero.
     run: func(profile-id: string, command: string, args: list<string>) -> result<string, string>;
+
+    /// One command to run, for `run-all`.
+    record call {
+        command: string,
+        args: list<string>,
+    }
+
+    /// Several commands on the server at once (up to 8 together), each
+    /// allowed as `run` is; the answers come back in the order asked.
+    run-all: func(profile-id: string, calls: list<call>) -> list<result<string, string>>;
 }
 
 /// An extension: views it draws, as UI trees Portix renders.

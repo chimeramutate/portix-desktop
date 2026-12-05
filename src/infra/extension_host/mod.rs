@@ -82,6 +82,32 @@ impl process::Host for State {
         let out = process_run::run(&command, &args)?;
         Ok(process::Output { status: out.status, stdout: out.stdout, stderr: out.stderr })
     }
+
+    fn run_all(&mut self, calls: Vec<process::Call>) -> Vec<Result<process::Output, String>> {
+        let caps = &self.capabilities;
+        at_once(calls, |c| {
+            if !may_run(caps, &c.command, &c.args) {
+                return Err(format!("This extension may not run `{} {}`.", c.command, c.args.join(" ")));
+            }
+            let out = process_run::run(&c.command, &c.args)?;
+            Ok(process::Output { status: out.status, stdout: out.stdout, stderr: out.stderr })
+        })
+    }
+}
+
+/// Most calls of one `run-all` running together.
+const AT_ONCE: usize = 8;
+
+/// `run` on each item, up to [`AT_ONCE`] together, the answers in order.
+fn at_once<T: Sync, R: Send>(items: Vec<T>, run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(AT_ONCE) {
+        std::thread::scope(|s| {
+            let running: Vec<_> = chunk.iter().map(|item| { let run = &run; s.spawn(move || run(item)) }).collect();
+            out.extend(running.into_iter().map(|h| h.join().expect("a run does not panic")));
+        });
+    }
+    out
 }
 
 impl storage::Host for State {
@@ -156,9 +182,33 @@ impl ssh::Host for State {
     }
 
     fn run(&mut self, profile_id: String, command: String, args: Vec<String>) -> Result<String, String> {
-        if !may_run_ssh(&self.capabilities, &command, &args) {
-            return Err(format!("This extension may not run `{command} {}` on a server.", args.join(" ")));
+        self.run_all(profile_id, vec![ssh::Call { command, args }]).pop().unwrap_or_else(|| Err("Nothing ran.".into()))
+    }
+
+    fn run_all(&mut self, profile_id: String, calls: Vec<ssh::Call>) -> Vec<Result<String, String>> {
+        if let Some(c) = calls.iter().find(|c| !may_run_ssh(&self.capabilities, &c.command, &c.args)) {
+            let no = format!("This extension may not run `{} {}` on a server.", c.command, c.args.join(" "));
+            return calls.iter().map(|_| Err(no.clone())).collect();
         }
+        match self.server(&profile_id) {
+            Ok((profile, chain)) => {
+                let ran = at_once(calls, |c| ssh_exec::run(profile.clone(), &c.command, &c.args));
+                // A refused password may have been changed in Profiles since: read it again next time.
+                if ran.iter().any(|r| r.as_ref().is_err_and(|e| e.contains("ermission denied") || e.contains("uthentication"))) {
+                    for hop in &chain {
+                        self.passwords.remove(hop);
+                    }
+                }
+                ran
+            }
+            Err(e) => calls.iter().map(|_| Err(e.clone())).collect(),
+        }
+    }
+}
+
+impl State {
+    /// The server a profile reaches, ready to connect, and its hops' ids.
+    fn server(&mut self, profile_id: &str) -> Result<(portix_ssh::domain::profile::SshProfile, Vec<String>), String> {
         let (mine, all) = self.allowed()?;
         let target = mine.iter().find(|p| p.id == profile_id).ok_or("This server is no longer allowed for this extension: tick it again in the profile's settings.")?;
         // Every hop's saved password, as connecting from Profiles reads them.
@@ -172,14 +222,7 @@ impl ssh::Host for State {
             }
             secrets.passwords.insert(hop.id.clone(), self.passwords[&hop.id].clone());
         }
-        let ran = ssh_exec::run(connect::build(target, &all, &secrets)?, &command, &args);
-        // A refused password may have been changed in Profiles since: read it again next time.
-        if ran.as_ref().is_err_and(|e| e.contains("ermission denied") || e.contains("uthentication")) {
-            for hop in &chain {
-                self.passwords.remove(&hop.id);
-            }
-        }
-        ran
+        Ok((connect::build(target, &all, &secrets)?, chain.iter().map(|h| h.id.clone()).collect()))
     }
 }
 
@@ -298,6 +341,18 @@ mod tests {
     #[cfg_attr(windows, allow(unused_imports))]
     use super::*;
 
+    #[test]
+    fn run_all_keeps_the_order_and_runs_together() {
+        let started = std::time::Instant::now();
+        let got = at_once((0..20u64).collect(), |n| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            n * 2
+        });
+        assert_eq!(got, (0..20u64).map(|n| n * 2).collect::<Vec<_>>());
+        // 20 of 100 ms, 8 at a time: 3 rounds, far from 2 s one after another.
+        assert!(started.elapsed() < std::time::Duration::from_millis(900), "{:?}", started.elapsed());
+    }
+
     /// Runs a real extension build with a fake kubectl that records each call:
     /// PORTIX_TEST_EXTENSION=path/to/extension-folder cargo test runs_a_real_extension -- --ignored
     /// (the folder holds extension.toml and the built extension.wasm).
@@ -312,7 +367,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let calls = bin.join("calls.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get nodes -o json') echo '{{\"items\":[{{\"metadata\":{{\"name\":\"n1\"}},\"status\":{{\"conditions\":[{{\"type\":\"Ready\",\"status\":\"True\"}}]}}}}]}}' ;;\n  *'get events'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"e1\",\"namespace\":\"default\"}},\"type\":\"Warning\",\"reason\":\"BackOff\",\"message\":\"Back-off restarting\",\"involvedObject\":{{\"kind\":\"Pod\",\"name\":\"web-1\"}}}}]}}' ;;\n  *'get deployments'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"shop\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":3}},\"status\":{{\"readyReplicas\":1}}}}]}}' ;;\n  *'get secrets'*'--no-headers') echo 'default db-pass Opaque 2026-12-01T00:00:00Z' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
+            "#!/bin/sh\necho \"$*\" >> {calls}\n[ -f {expired} ] && case \"$*\" in *c-m-abc12.yaml*version*|*c-m-abc12.yaml*get\\ pods*) echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1 ;; esac\ncase \"$*\" in\n  *'rancher-login.yaml create --raw /v3-public/localProviders/local?action=login -f '*) grep -q '\"password\":\"s3cret pass\"' \"$7\" && echo '{{\"token\":\"token-abc12:SECRETsecret\"}}' || {{ echo 'Error from server (Unauthorized): the server has asked for the client to provide credentials' >&2; exit 1; }} ;;\n  *'create --raw /v3/tokens?action=logout -f '*) echo '{{}}' ;;\n  *'rancher-api.yaml get --raw /v3/clusters') echo '{{\"data\":[{{\"id\":\"c-m-abc12\",\"name\":\"prod\"}}]}}' ;;\n  *'c-m-abc12.yaml config current-context') echo prod ;;\n  *'c-m-abc12.yaml config get-contexts -o name') echo prod ;;\n  *'rancher.yaml config current-context') echo rancher-prod ;;\n  *'rancher.yaml config get-contexts -o name') echo rancher-prod ;;\n  *'broken.yaml config'*) echo 'error: invalid configuration' >&2; exit 1 ;;\n  'config current-context') echo prod ;;\n  'config get-contexts -o name') printf 'staging\\nprod\\n' ;;\n  'version --client -o json') echo '{{\"clientVersion\":{{\"gitVersion\":\"v1.31.2\"}}}}' ;;\n  *'version -o json --request-timeout=10s') echo '{{\"serverVersion\":{{\"gitVersion\":\"v1.30.4\"}}}}' ;;\n  *'get nodes -o json') echo '{{\"items\":[{{\"metadata\":{{\"name\":\"n1\"}},\"status\":{{\"conditions\":[{{\"type\":\"Ready\",\"status\":\"True\"}}]}}}}]}}' ;;\n  *'get events'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"e1\",\"namespace\":\"default\"}},\"type\":\"Warning\",\"reason\":\"BackOff\",\"message\":\"Back-off restarting\",\"involvedObject\":{{\"kind\":\"Pod\",\"name\":\"web-1\"}}}}]}}' ;;\n  *'get deployment shop -o json') echo '{{\"metadata\":{{\"name\":\"shop\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"replicas\":3,\"strategy\":{{\"type\":\"RollingUpdate\"}},\"selector\":{{\"matchLabels\":{{\"app\":\"shop\"}}}},\"template\":{{\"metadata\":{{\"labels\":{{\"app\":\"shop\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"web\",\"image\":\"shop:1.2\",\"ports\":[{{\"containerPort\":8080}}]}}]}}}}}},\"status\":{{\"readyReplicas\":1,\"updatedReplicas\":3,\"availableReplicas\":1,\"conditions\":[{{\"type\":\"Available\",\"status\":\"False\",\"reason\":\"MinimumReplicasUnavailable\",\"message\":\"not enough\"}}]}}}}' ;;\n  *'get deployment shop -o yaml') printf 'kind: Deployment\\nmetadata:\\n  name: shop\\n' ;;\n  *'rollout restart deployment shop') echo 'deployment.apps/shop restarted' ;;\n  *'scale deployment shop --replicas 5') echo 'deployment.apps/shop scaled' ;;\n  *'get services'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"shop\"}},\"spec\":{{\"type\":\"ClusterIP\",\"clusterIP\":\"10.0.0.5\",\"selector\":{{\"app\":\"shop\"}},\"ports\":[{{\"port\":80,\"targetPort\":8080,\"protocol\":\"TCP\"}}]}}}}]}}' ;;\n  *'get statefulset db -o json') echo '{{\"kind\":\"StatefulSet\",\"metadata\":{{\"name\":\"db\",\"namespace\":\"default\",\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"replicas\":3,\"serviceName\":\"db\",\"podManagementPolicy\":\"OrderedReady\",\"updateStrategy\":{{\"type\":\"RollingUpdate\"}},\"selector\":{{\"matchLabels\":{{\"app\":\"db\"}}}},\"volumeClaimTemplates\":[{{\"metadata\":{{\"name\":\"data\"}},\"spec\":{{\"accessModes\":[\"ReadWriteOnce\"],\"resources\":{{\"requests\":{{\"storage\":\"10Gi\"}}}}}}}}],\"template\":{{\"metadata\":{{\"labels\":{{\"app\":\"db\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"pg\",\"image\":\"postgres:16\"}}]}}}}}},\"status\":{{\"readyReplicas\":3,\"updatedReplicas\":3,\"availableReplicas\":3,\"updateRevision\":\"db-7b9c\"}}}}' ;;\n  *'scale statefulset db --replicas 2') echo 'statefulset.apps/db scaled' ;;\n  *'get statefulsets'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"db\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":3}},\"status\":{{\"readyReplicas\":3}}}}]}}' ;;\n  *'get deployments'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"shop\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":3}},\"status\":{{\"readyReplicas\":1}}}}]}}' ;;\n  *'get secrets'*'--no-headers') echo 'default db-pass Opaque 2026-12-01T00:00:00Z' ;;\n  *'get namespaces'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"default\"}}}}]}}' ;;\n  *'get pods'*) echo '{{\"items\":[{{\"metadata\":{{\"name\":\"web-1\",\"namespace\":\"default\",\"labels\":{{\"app\":\"shop\"}},\"creationTimestamp\":\"2026-12-01T00:00:00Z\"}},\"spec\":{{\"nodeName\":\"n1\",\"containers\":[{{\"name\":\"web\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"ready\":false,\"restartCount\":4,\"state\":{{\"waiting\":{{\"reason\":\"CrashLoopBackOff\"}}}}}}]}}}}]}}' ;;\n  *' logs --selector portix-any!=x --all-containers --prefix --ignore-errors --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says'; echo '[pod/api-1/api] 2026-12-04T10:00:00.000000001Z api says' ;;\n  *' logs web-1 --all-containers --prefix --timestamps '*) echo '[pod/web-1/web] 2026-12-04T10:00:01.000000001Z web says' ;;\n  *' logs web-1 '*'--since-time 2026-12-04T10:00:02.000000001Z'*) echo '2026-12-04T10:00:02.000000001Z line two'; echo '2026-12-04T10:00:03.000000001Z line three' ;;\n  *' logs web-1 '*) echo '2026-12-04T10:00:01.000000001Z line one'; echo '2026-12-04T10:00:02.000000001Z line two' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n",
             calls = calls.display(),
             expired = bin.join("expired").display()
         );
@@ -353,6 +408,55 @@ mod tests {
         // Each section lists its kind; secrets by name and type only.
         ev("nav", "deployments");
         assert!(view().contains(r#""cells":["shop","1/3","0","0","-","default"]"#), "{}", view());
+        // A deployment's page: counts, image, conditions and its pods; a change runs only once confirmed.
+        ev("resources", "default/shop");
+        // It opens on its pods; the other parts are tabs.
+        let tree = view();
+        assert!(tree.contains(r#""cells":["1/3","3","1","RollingUpdate","#) && tree.contains(r#""id":"detail-tabs""#) && tree.contains(r#""selected":"pods""#) && tree.contains(r#""id":"default/web-1""#), "{tree}");
+        assert!(!tree.contains("MinimumReplicasUnavailable"), "one tab at a time: {tree}");
+        ev("detail-tabs", "containers");
+        let tree = view();
+        assert!(tree.contains(r#""cells":["web","shop:1.2","—","—","—"]"#) && tree.contains(r#""cells":["web","—","8080","TCP"]"#), "{tree}");
+        ev("detail-tabs", "reached");
+        let tree = view();
+        assert!(tree.contains(r#""cells":["Service shop","ClusterIP","10.0.0.5:80","8080/TCP","—"]"#) && tree.contains(r#""copy":true"#), "where it is reached, to copy: {tree}");
+        ev("detail-tabs", "conditions");
+        assert!(view().contains("MinimumReplicasUnavailable"), "{}", view());
+        ev("detail-tabs", "yaml");
+        assert!(view().contains("kind: Deployment"), "{}", view());
+        ev("detail-tabs", "pods");
+        ev("redeploy", "");
+        assert!(view().contains("Redeploy shop?"), "{}", view());
+        assert!(!std::fs::read_to_string(&calls).unwrap().contains("rollout"), "nothing changes before it is confirmed");
+        ev("confirm", "");
+        assert!(view().contains("Redeployed shop"), "{}", view());
+        ev("scale-up", "");
+        ev("scale-up", "");
+        assert!(view().contains("Scale to 5"), "{}", view());
+        ev("scale-apply", "");
+        assert!(view().contains("Scale shop from 3 to 5 pods?"), "{}", view());
+        ev("confirm", "");
+        assert!(view().contains("Scaled shop to 5 pods."), "{}", view());
+        ev("deployment-back", "");
+        // Ticked deployments are redeployed together, once confirmed.
+        ev("resources-check", "default/shop");
+        assert!(view().contains(r#""checked":["default/shop"]"#) && view().contains("1 selected"), "{}", view());
+        ev("redeploy-checked", "");
+        assert!(view().contains("Redeploy 1 deployments?"), "{}", view());
+        ev("confirm-checked", "");
+        assert!(view().contains("Redeployed 1 deployments"), "{}", view());
+        // A statefulset has the same page, with its storage, and its changes.
+        ev("nav", "statefulsets");
+        ev("resources", "default/db");
+        let tree = view();
+        assert!(tree.contains("\u{2190} StatefulSets") && tree.contains(r#""cells":["3/3","3","3","RollingUpdate","—","OrderedReady","db","db-7b9c","#) && tree.contains(r#""id":"storage""#), "{tree}");
+        ev("detail-tabs", "storage");
+        assert!(view().contains(r#""cells":["data","10Gi","—","ReadWriteOnce"]"#), "{}", view());
+        ev("scale-down", "");
+        ev("scale-apply", "");
+        ev("confirm", "");
+        assert!(view().contains("Scaled db to 2 pods."), "{}", view());
+        ev("deployment-back", "");
         ev("nav", "secrets");
         assert!(view().contains(r#""cells":["db-pass","Opaque","#), "{}", view());
         ev("namespace", "default");
@@ -362,8 +466,8 @@ mod tests {
         // The logs of a namespace: every pod, in time order, the time and pod in their own columns.
         ev("nav", "logs");
         let tree = view();
-        assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods in default"), "{tree}");
-        assert!(tree.contains(r#"{"time":"2026-12-04 10:00:00","source":"api-1/api","text":"api says"},{"time":"2026-12-04 10:00:01","source":"web-1/web","text":"web says"}"#), "{tree}");
+        assert!(tree.contains(r#""type":"tabs""#) && tree.contains("All pods · default") && !tree.contains("All pods in default"), "{tree}");
+        assert!(tree.contains(r#"{"time":"2026-12-04T10:00:01.000000001Z","source":"web-1/web","text":"web says"}"#), "{tree}");
         // A pod in the table opens its own log tab.
         ev("nav", "pods");
         ev("resources", "default/web-1");
@@ -416,7 +520,10 @@ mod tests {
         assert!(again.render("pods").blocking_recv().unwrap().unwrap().contains(r#""id":"conn:staging-file""#));
 
         let ran = std::fs::read_to_string(&calls).unwrap();
-        assert!(ran.lines().all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ") || l.contains("version ")), "only reading commands ran:\n{ran}");
+        let changes = ["--context prod --namespace default rollout restart deployment shop", "--context prod --namespace default scale deployment shop --replicas 5", "--context prod --namespace default scale statefulset db --replicas 2"];
+        assert!(ran.lines().filter(|l| *l == changes[0]).count() == 2 && ran.lines().filter(|l| *l == changes[1]).count() == 1 && ran.lines().filter(|l| *l == changes[2]).count() == 1, "each confirmed change ran, once per confirm:\n{ran}");
+        assert!(ran.lines().filter(|l| !changes.contains(l)).all(|l| l.contains("config ") || l.contains(" get ") || l.contains(" logs ") || l.contains("version ")), "the rest only read:\n{ran}");
+        assert!(ran.contains("--namespace default logs web-1 --all-containers --prefix --timestamps --tail 2000"), "every pod's log on its own: {ran}");
         assert!(ran.contains("logs web-1 --container web --timestamps --since 1h --tail 2000") && ran.contains("--since-time 2026-12-04T10:00:02.000000001Z --tail 2000"), "{ran}");
         assert!(ran.contains("rancher.yaml --context rancher-prod get pods --all-namespaces -o json") && ran.contains("--context prod version -o json --request-timeout=10s"), "{ran}");
 
