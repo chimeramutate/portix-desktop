@@ -122,6 +122,43 @@ pub fn classify(err: &PortixError, target_id: &str) -> Outcome {
     }
 }
 
+/// A failed connect in words: what happened, and what to check.
+#[derive(Debug, PartialEq)]
+pub struct Explained {
+    pub reason: &'static str,
+    pub hint: &'static str,
+}
+
+/// Reads the error text portix-ssh and the OS give, the same on every path a connect can fail.
+pub fn explain(msg: &str) -> Explained {
+    let m = msg.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    let (reason, hint) = if has(&["connection timed out", "timed out connecting"]) {
+        ("The server didn't answer in time.", "Check that you're on the right network or VPN, and that the server is up with its SSH port open.")
+    } else if has(&["authentication timed out"]) {
+        ("The server stopped answering while signing in.", "Try again. If it keeps happening, the server may be busy or a firewall is cutting the connection.")
+    } else if has(&["authentication failed", "permission denied"]) {
+        ("The server didn't accept the sign-in.", "Check the username, and the password or key the profile uses.")
+    } else if has(&["connection refused"]) {
+        ("The server refused the connection.", "Nothing answers on its SSH port. Check the port in the profile, and that SSH is running on the server.")
+    } else if has(&["lookup address", "nodename nor servname", "name or service not known", "no such host", "temporary failure in name resolution"]) {
+        ("The server's name couldn't be found.", "Check the host name in the profile. A name that only resolves inside a network needs that network or its VPN.")
+    } else if has(&["network is unreachable", "no route to host", "host is down", "host unreachable"]) {
+        ("The server can't be reached from this network.", "Connect to the network or VPN the server is on, then try again.")
+    } else if has(&["connection reset", "broken pipe", "connection closed", "disconnected"]) {
+        ("The connection was closed before signing in finished.", "The server or a firewall ended it. Try again, and check the server allows SSH from here.")
+    } else if has(&["ssh agent"]) {
+        ("The SSH agent couldn't be used.", "Make sure the agent is running and holds the key for this server.")
+    } else if has(&["invalid profile"]) {
+        ("The profile is missing something it needs.", "Open the profile and fill in what is missing.")
+    } else if has(&["already connecting", "waiting for input"]) {
+        ("Another connect to this server is still going.", "Finish or cancel that one, then try again.")
+    } else {
+        ("Something went wrong while connecting.", "Try again. The details below say what the connection reported.")
+    };
+    Explained { reason, hint }
+}
+
 /// The chain hop whose key file a passphrase error names. portix-ssh shows
 /// the path with a leading `~/` expanded.
 pub fn passphrase_owner<'a>(err: &PortixError, chain: &[&'a Profile], home: &Path) -> Option<&'a str> {
@@ -357,6 +394,17 @@ mod tests {
         assert_eq!(build(&all[0], &all, &Secrets::default()).unwrap_err(), "invalid host");
     }
 
+
+    #[test]
+    fn explain_names_the_common_failures() {
+        assert_eq!(explain("connection timed out").reason, "The server didn't answer in time.");
+        assert_eq!(explain("Connection refused (os error 61)").reason, "The server refused the connection.");
+        assert_eq!(explain("failed to lookup address information: nodename nor servname provided").reason, "The server's name couldn't be found.");
+        assert_eq!(explain("No route to host (os error 65)").reason, "The server can't be reached from this network.");
+        assert_eq!(explain("authentication failed").reason, "The server didn't accept the sign-in.");
+        assert_eq!(explain("authentication timed out").reason, "The server stopped answering while signing in.");
+        assert_eq!(explain("something odd").reason, "Something went wrong while connecting.");
+    }
 
     #[test]
     fn classify_maps_each_variant() {

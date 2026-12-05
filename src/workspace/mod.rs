@@ -152,6 +152,8 @@ pub struct Workspace {
     toast_made: u64,
     /// (title, detail) of the last failed open.
     pub(crate) open_error: Option<(String, String)>,
+    /// The last connect that failed, shown as a card with Try again.
+    pub(crate) connect_failed: Option<crate::features::ssh::session::ConnectFailed>,
     pub(crate) attempts: Attempts,
     /// The open connect dialog, if any.
     pub(crate) asking: Option<Asking>,
@@ -230,6 +232,7 @@ impl Workspace {
             toast: None,
             toast_made: 0,
             open_error: None,
+            connect_failed: None,
             attempts: Attempts::default(),
             asking: None,
             dialog_focus: cx.focus_handle(),

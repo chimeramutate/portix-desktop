@@ -34,6 +34,15 @@ pub enum ConnectKind {
     Sftp { reconnect: Option<u64>, from: Option<u64> },
 }
 
+/// A connect that failed: the profile to try again, and what went wrong.
+pub struct ConnectFailed {
+    pub profile_id: String,
+    pub name: String,
+    pub kind: ConnectKind,
+    /// The error as reported, with the profile's host left out.
+    pub detail: String,
+}
+
 /// A connected session, before it has a tab.
 pub enum Opened {
     Terminal(SessionInfo, SessionIo),
@@ -92,6 +101,7 @@ impl Workspace {
 
     pub(crate) fn connect_profile_as(&mut self, target: Profile, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         self.open_error = None;
+        self.connect_failed = None;
         cx.notify();
         // Validates every hop before anything else, and gives every hop's (host, port).
         let (mut keys, mut hop_ids) = (Vec::new(), Vec::new());
@@ -104,14 +114,14 @@ impl Workspace {
                     hop = h.jump_host.as_deref();
                 }
             }
-            Err(e) => return self.banner(&target.name, e),
+            Err(e) => return self.failed(&target, kind, e),
         }
         keys.reverse();
         hop_ids.reverse();
         // The engine keys pending host keys and prompts per hop, so a jump
         // host shared with a running attempt is refused too.
         if let Err(e) = self.attempts.begin(&keys) {
-            return self.banner(&target.name, e);
+            return self.failed(&target, kind, e);
         }
         let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
         self.connects.begin(Connecting {
@@ -402,11 +412,17 @@ impl Workspace {
         self.advance(attempt, window, cx);
     }
 
-    /// Ends `attempt` with a banner.
+    /// Ends `attempt` with a card saying what went wrong and how to go on.
     fn give_up(&mut self, attempt: Attempt, msg: String) {
-        let name = attempt.target.name.clone();
+        let (target, kind) = (attempt.target.clone(), attempt.kind);
         self.give_up_quietly(attempt);
-        self.banner(&name, msg);
+        self.failed(&target, kind, msg);
+    }
+
+    fn failed(&mut self, t: &Profile, kind: ConnectKind, msg: String) {
+        // Host names and addresses stay out of the UI.
+        let detail = if t.host.is_empty() { msg } else { msg.replace(&t.host, "the server") };
+        self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, detail });
     }
 
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
@@ -418,10 +434,6 @@ impl Workspace {
             host_keys::forget_pending_host_key(host, *port);
             keyboard_interactive::clear_pending(host, *port);
         }
-    }
-
-    fn banner(&mut self, name: &str, msg: String) {
-        self.open_error = Some((format!("Can't open {name}"), msg));
     }
 
     fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
