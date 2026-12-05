@@ -11,7 +11,7 @@ env:
 
 jobs:
   macos:
-    name: macOS (Apple silicon + Intel)
+    name: macOS (Apple silicon, Intel)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -21,27 +21,27 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
-      - name: Build both architectures into one binary
-        run: |
-          cargo build --release --locked --target aarch64-apple-darwin
-          cargo build --release --locked --target x86_64-apple-darwin
-          lipo -create -output target/release/portix-universal \
-            target/aarch64-apple-darwin/release/portix target/x86_64-apple-darwin/release/portix
-          lipo -info target/release/portix-universal
-      - name: Portix.app in a .dmg
+      # One .dmg per architecture: each half the size of a universal one.
+      - name: Portix.app in a .dmg, for each architecture
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          PORTIX_BIN=target/release/portix-universal scripts/bundle-macos.sh
-          mkdir -p dmg dist
-          cp -R target/release/Portix.app dmg/
-          ln -s /Applications dmg/Applications
-          # Hosted runners sometimes answer "Resource busy": try again.
-          for attempt in 1 2 3 4 5; do
-            hdiutil create -volname "Portix $version" -srcfolder dmg -ov -format UDZO \
-              "dist/Portix-$version-macos-universal.dmg" && break
-            [ "$attempt" -eq 5 ] && exit 1
-            sleep $((attempt * 5))
+          mkdir -p dist
+          for pair in aarch64-apple-darwin:apple-silicon x86_64-apple-darwin:intel; do
+            target=${pair%%:*} name=${pair##*:}
+            cargo build --release --locked --target "$target"
+            PORTIX_BIN="target/$target/release/portix" scripts/bundle-macos.sh
+            rm -rf dmg && mkdir dmg
+            cp -R target/release/Portix.app dmg/
+            ln -s /Applications dmg/Applications
+            # Hosted runners sometimes answer "Resource busy": try again.
+            for attempt in 1 2 3 4 5; do
+              hdiutil create -volname "Portix $version" -srcfolder dmg -ov -format UDZO \
+                "dist/Portix-$version-macos-$name.dmg" && break
+              [ "$attempt" -eq 5 ] && exit 1
+              sleep $((attempt * 5))
+            done
           done
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -49,7 +49,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: Linux ${{ matrix.arch }} (.deb, .rpm)
+    name: Linux ${{ matrix.arch }} (.deb, .rpm, .AppImage)
     strategy:
       fail-fast: false
       matrix:
@@ -84,12 +84,33 @@ jobs:
           cargo generate-rpm --output dist/
           ls -la dist
           dpkg-deb --info dist/*.deb
+      # One file that runs on most distributions without installing: linuxdeploy
+      # puts the libraries Portix needs beside it, except those every system has.
+      - name: Package .AppImage
+        env:
+          # Hosted runners have no FUSE: the tools unpack themselves to run.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          arch=${{ matrix.arch }}
+          curl -fsSLo linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage"
+          curl -fsSLo linuxdeploy-plugin-appimage "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-$arch.AppImage"
+          chmod +x linuxdeploy linuxdeploy-plugin-appimage
+          export LDAI_OUTPUT="dist/Portix-$version-linux-$arch.AppImage"
+          PATH="$PWD:$PATH" ./linuxdeploy --appdir AppDir \
+            --executable target/release/portix \
+            --desktop-file packaging/linux/portix.desktop \
+            --icon-file assets/app-icon/portix-512.png --icon-filename portix \
+            --output appimage
+          ls -la dist
+          "$LDAI_OUTPUT" --appimage-extract >/dev/null && test -x squashfs-root/usr/bin/portix
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
           path: |
             dist/*.deb
             dist/*.rpm
+            dist/*.AppImage
           if-no-files-found: error
 
   windows:

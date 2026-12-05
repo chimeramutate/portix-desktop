@@ -37,14 +37,17 @@ Download the file for your system from [Releases](https://github.com/chimeramuta
 
 | System | File |
 |---|---|
-| macOS 12 or later (Apple silicon and Intel) | `Portix-<version>-macos-universal.dmg` |
+| macOS 12 or later, Apple silicon (M1 and later) | `Portix-<version>-macos-apple-silicon.dmg` |
+| macOS 12 or later, Intel | `Portix-<version>-macos-intel.dmg` |
 | Ubuntu 22.04+, Debian 12+ | `portix_<version>_amd64.deb` / `_arm64.deb` |
 | Fedora, RHEL, openSUSE | `portix-<version>-1.x86_64.rpm` / `.aarch64.rpm` |
+| Other Linux | `Portix-<version>-linux-x86_64.AppImage` / `-aarch64.AppImage` |
 | Windows 10 and 11 (x64) | `Portix-<version>-windows-x64-setup.exe` |
 
 ```sh
 sudo apt install ./portix_*_amd64.deb      # Debian, Ubuntu
 sudo dnf install ./portix-*.x86_64.rpm     # Fedora
+chmod +x Portix-*.AppImage && ./Portix-*.AppImage   # any other
 ```
 
 The builds are not signed with a paid certificate yet:
