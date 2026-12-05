@@ -65,6 +65,18 @@ impl Render for Workspace {
                 ui::top_bar(p, title())
                     .relative()
                     .window_control_area(WindowControlArea::Drag)
+                    // A double click fills the screen beside the dock and panels, as in other
+                    // apps, and again goes back. macOS does what its setting says (or minimizes);
+                    // Windows does it itself, the bar being its caption.
+                    .on_mouse_down(MouseButton::Left, |e, window, _| {
+                        if e.click_count == 2 {
+                            if cfg!(target_os = "macos") {
+                                window.titlebar_double_click();
+                            } else if cfg!(target_os = "linux") {
+                                window.zoom_window();
+                            }
+                        }
+                    })
                     .when(profiles_view && self.load_error.is_none(), |bar| {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
