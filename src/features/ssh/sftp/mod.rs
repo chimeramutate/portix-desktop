@@ -507,9 +507,9 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(pane_view(tab, false, p, now, cx))
+                    .child(pane_view(tab, false, None, p, now, cx))
                     .child(div().w(px(1.)).bg(rgb(p.border)))
-                    .child(pane_view(tab, true, p, now, cx)),
+                    .child(pane_view(tab, true, self.reconnect_progress(crate::features::ssh::connecting::Place::Files(tab.id), p, cx), p, now, cx)),
             )
             .child(actions_row(tab, p, cx))
             .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))

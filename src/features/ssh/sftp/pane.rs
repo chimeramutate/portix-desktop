@@ -32,7 +32,8 @@ pub(super) fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<
         .children(tab.notice.clone().map(|n| div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(p.muted)).child(n)))
 }
 
-pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// `progress`: a Reconnect under way for this tab, shown in the remote pane.
+pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div>, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
     let id = tab.id;
     let pane = if remote { &tab.remote } else { &tab.local };
     let focused = tab.focused_remote == remote;
@@ -167,7 +168,14 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
     .border_color(rgb(p.border));
 
     let body = if remote && tab.lost && tab.reconnecting {
-        div().flex_1().flex().items_center().justify_center().text_sm().text_color(rgb(p.muted)).child("Reconnecting\u{2026}").into_any_element()
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .children(progress.map(|row| div().w(px(380.)).max_w_full().child(row)))
+            .into_any_element()
     } else if remote && tab.lost {
         // The listing is gone with the session: one message, and the one way on.
         // After a failed Reconnect the same place says why it failed instead.

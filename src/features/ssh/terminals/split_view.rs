@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::find_bar;
+use crate::features::ssh::connecting::Place;
 use super::typing::lock;
 use crate::domain::ssh::split::{Axis, Side, Split};
 use crate::workspace::Workspace;
@@ -209,7 +210,19 @@ impl Workspace {
                 }
             }))
             .children(header)
-            .child(div().flex_1().min_h_0().relative().child(find_bar::pane_body(s, p, cx)).when(s.ended && !s.reconnecting, |d| d.child(ended_bar(s, p, cx))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(find_bar::pane_body(s, p, cx))
+                    // Ended: what happened and the ways on; while a Reconnect runs, its progress instead.
+                    .children(match (s.ended, s.reconnecting) {
+                        (true, false) => Some(ended_bar(s, p, cx)),
+                        (true, true) => self.reconnect_progress(Place::Terminal(s.tab), p, cx).map(|row| bottom_bar(p).child(row).into_any_element()),
+                        _ => None,
+                    }),
+            )
             .children(zones)
             .into_any_element()
     }
@@ -290,6 +303,11 @@ fn drop_zone(target: &str, side: Side, p: &'static Palette, cx: &mut Context<Wor
 
 /// Over the bottom of an ended session, where the terminal says "[process exited]":
 /// what happened, and the two ways on. What it printed stays readable above.
+/// The strip at the bottom of an ended session, under what it printed.
+fn bottom_bar(p: &Palette) -> gpui::Div {
+    div().absolute().left_0().right_0().bottom_0().px_3().py_2().border_t_1().border_color(rgb(p.border)).bg(rgb(p.surface)).text_color(rgb(p.text))
+}
+
 fn ended_bar(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Context<Workspace>) -> AnyElement {
     let (tab, ssh_id) = (s.tab, s.ssh_id.clone());
     div()

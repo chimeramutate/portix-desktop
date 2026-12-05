@@ -20,7 +20,7 @@ use crate::ui::dialogs::{self, Dialog, DialogEvent};
 use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use crate::ui::text_input::TextInput;
 use crate::infra::ssh::keychain;
-use crate::features::ssh::connecting::{Connecting, Stage};
+use crate::features::ssh::connecting::{Connecting, Place, Stage};
 use crate::features::ssh::terminals::typing::{self, lock};
 use crate::workspace::{TermSession, View, Workspace, font_size};
 
@@ -129,8 +129,14 @@ impl Workspace {
             return self.failed(&target, kind, self.view, e);
         }
         let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
+        let place = match kind {
+            ConnectKind::Terminal { replace: Some(tab) } => Place::Terminal(tab),
+            ConnectKind::Sftp { reconnect: Some(tab), .. } => Place::Files(tab),
+            _ => Place::View(self.view),
+        };
         self.connects.begin(Connecting {
             keys: keys.clone(),
+            place,
             name: target.name.clone(),
             via: via.map(|v| format!("via {v}")),
             files: matches!(kind, ConnectKind::Sftp { .. }),
@@ -141,7 +147,10 @@ impl Workspace {
             started: Instant::now(),
             cancelled: false,
         });
-        window.focus(&self.connect_focus);
+        // The full screen takes Esc; a Reconnect inside its tab leaves focus where it is.
+        if matches!(place, Place::View(_)) {
+            window.focus(&self.connect_focus);
+        }
         self.tick_connects(window, cx);
         let all = self.profiles.clone();
         // Password hops only (jump hosts too). Key passphrases are read only
