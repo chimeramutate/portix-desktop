@@ -44,7 +44,7 @@ pub fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile>
     profiles.iter().find(|p| p.id == id)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum View {
     Profiles,
     Terminals,

@@ -11,7 +11,7 @@ use crate::workspace::{Workspace, profile_for};
 
 impl Workspace {
     pub(crate) fn connect_failed_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let f = self.connect_failed.as_ref()?;
+        let f = self.connect_failed.as_ref().filter(|f| f.origin == self.view)?;
         let why = explain(&f.detail);
         let (id, kind) = (f.profile_id.clone(), f.kind);
         let edit_id = id.clone();

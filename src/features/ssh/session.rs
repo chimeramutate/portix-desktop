@@ -39,6 +39,9 @@ pub struct ConnectFailed {
     pub profile_id: String,
     pub name: String,
     pub kind: ConnectKind,
+    /// Where the connect was started: the card shows in that view only,
+    /// not over the tabs of other servers.
+    pub origin: View,
     /// The error as reported, with the profile's host left out.
     pub detail: String,
 }
@@ -58,6 +61,8 @@ pub fn sftp_error(e: anyhow::Error) -> PortixError {
 pub struct Attempt {
     target: Profile,
     kind: ConnectKind,
+    /// The view the connect was started from; a failure is shown there only.
+    origin: View,
     all: Vec<Profile>,
     /// The `Attempts` keys: every hop's host and port, outermost first.
     keys: Vec<(String, u16)>,
@@ -114,14 +119,14 @@ impl Workspace {
                     hop = h.jump_host.as_deref();
                 }
             }
-            Err(e) => return self.failed(&target, kind, e),
+            Err(e) => return self.failed(&target, kind, self.view, e),
         }
         keys.reverse();
         hop_ids.reverse();
         // The engine keys pending host keys and prompts per hop, so a jump
         // host shared with a running attempt is refused too.
         if let Err(e) = self.attempts.begin(&keys) {
-            return self.failed(&target, kind, e);
+            return self.failed(&target, kind, self.view, e);
         }
         let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
         self.connects.begin(Connecting {
@@ -150,6 +155,7 @@ impl Workspace {
             Err(_) => Vec::new(),
         };
         let mut attempt = Attempt {
+            origin: self.view,
             target,
             kind,
             all,
@@ -414,12 +420,12 @@ impl Workspace {
 
     /// Ends `attempt` with a card saying what went wrong and how to go on.
     fn give_up(&mut self, attempt: Attempt, msg: String) {
-        let (target, kind) = (attempt.target.clone(), attempt.kind);
+        let (target, kind, origin) = (attempt.target.clone(), attempt.kind, attempt.origin);
         self.give_up_quietly(attempt);
-        self.failed(&target, kind, msg);
+        self.failed(&target, kind, origin, msg);
     }
 
-    fn failed(&mut self, t: &Profile, kind: ConnectKind, msg: String) {
+    fn failed(&mut self, t: &Profile, kind: ConnectKind, origin: View, msg: String) {
         // Host names and addresses stay out of the UI.
         let detail = if t.host.is_empty() { msg } else { msg.replace(&t.host, "the server") };
         // A Reconnect from a tab already open says why inside that tab, not in a card over every view.
@@ -438,7 +444,7 @@ impl Workspace {
             }
             _ => {}
         }
-        self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, detail });
+        self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, origin, detail });
     }
 
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
