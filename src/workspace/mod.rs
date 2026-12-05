@@ -69,6 +69,8 @@ pub struct TermSession {
     pub(crate) tab: u64,
     /// The shell ended or the connection dropped: the pane offers Reconnect.
     pub(crate) ended: bool,
+    /// Why the last Reconnect failed, the error with the host left out.
+    pub(crate) reconnect_error: Option<String>,
     pub(crate) _watch: gpui::Subscription,
 }
 
@@ -84,6 +86,8 @@ pub struct FilesTab {
     pub focused_remote: bool,
     /// The remote session is gone: the remote pane offers Reconnect.
     pub lost: bool,
+    /// Why the last Reconnect failed, the error with the host left out.
+    pub reconnect_error: Option<String>,
     /// The last Open or upload result, shown by the actions.
     pub notice: Option<String>,
 }

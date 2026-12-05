@@ -422,6 +422,22 @@ impl Workspace {
     fn failed(&mut self, t: &Profile, kind: ConnectKind, msg: String) {
         // Host names and addresses stay out of the UI.
         let detail = if t.host.is_empty() { msg } else { msg.replace(&t.host, "the server") };
+        // A Reconnect from a tab already open says why inside that tab, not in a card over every view.
+        match kind {
+            ConnectKind::Terminal { replace: Some(tab) } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) {
+                    s.reconnect_error = Some(detail);
+                    return;
+                }
+            }
+            ConnectKind::Sftp { reconnect: Some(tab), .. } => {
+                if let Some(f) = self.files.iter_mut().find(|f| f.id == tab) {
+                    f.reconnect_error = Some(detail);
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, detail });
     }
 
@@ -498,7 +514,7 @@ impl Workspace {
             self.next_term_id += 1;
             self.next_term_id
         });
-        let new = TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None, profile_id: target.id.clone(), tab, ended: false, _watch };
+        let new = TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None, profile_id: target.id.clone(), tab, ended: false, reconnect_error: None, _watch };
         match replace {
             // Reconnect: the new session takes the old one's place, in its split too.
             Some(ix) => {

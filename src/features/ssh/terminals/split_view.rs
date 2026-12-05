@@ -317,7 +317,14 @@ fn ended_bar(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Co
                 .flex()
                 .flex_col()
                 .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Disconnected"))
-                .child(div().text_xs().text_color(rgb(p.muted)).child(format!("The session to {} ended. Its output stays above.", s.name))),
+                .child(match &s.reconnect_error {
+                    // A failed Reconnect says why here, where it was asked for.
+                    Some(e) => {
+                        let why = crate::domain::ssh::connect::explain(e);
+                        div().text_xs().text_color(rgb(p.muted)).child(format!("Couldn't reconnect: {} {}", why.reason, why.hint))
+                    }
+                    None => div().text_xs().text_color(rgb(p.muted)).child(format!("The session to {} ended. Its output stays above.", s.name)),
+                }),
         )
         .child(
             crate::ui::form_widgets::button(p, ("ended-close", tab as usize), "Close", false).on_click(cx.listener(move |this, _, window, cx| {

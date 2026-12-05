@@ -192,6 +192,24 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
                     .text_color(rgb(p.muted))
                     .child("The server stopped answering. Transfers to or from it were stopped; your local files are untouched."),
             )
+            .children(tab.reconnect_error.as_ref().map(|e| {
+                let why = crate::domain::ssh::connect::explain(e);
+                div()
+                    .mt_2()
+                    .max_w(px(360.))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.surface))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("Couldn't reconnect: {}", why.reason)))
+                    .child(div().text_color(rgb(p.muted)).child(why.hint))
+            }))
             .child(div().pt_2().child(button(p, ("reconnect", id as usize), "Reconnect", true).on_click(cx.listener(
                 move |this, _, window, cx| this.reconnect_files(id, window, cx),
             ))))
