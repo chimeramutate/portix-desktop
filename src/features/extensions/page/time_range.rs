@@ -126,7 +126,9 @@ impl Workspace {
                         cx.notify();
                     }));
                 let panel = self.range_panel(key, id, &eid, ranges, selected, from, to, absolute, p, cx);
-                d.child(deferred(cover).with_priority(1)).child(deferred(panel.absolute().top_full().left_0().mt_1().occlude().shadow_lg()).with_priority(2))
+                // Under the button, moved left when the window's edge is near.
+                let panel = gpui::anchored().snap_to_window_with_margin(px(8.)).child(panel.mt_1().occlude().shadow_lg());
+                d.child(deferred(cover).with_priority(1)).child(div().absolute().top_full().left_0().child(deferred(panel).with_priority(2)))
             })
             .into_any_element()
     }

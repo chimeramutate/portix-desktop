@@ -376,6 +376,8 @@ fn dropdown_in(
             div()
                 .id(SharedString::from(format!("{id}-button")))
                 .tab_index(0)
+                .min_w_0()
+                .overflow_hidden()
                 .h(px(32.))
                 .flex()
                 .items_center()
