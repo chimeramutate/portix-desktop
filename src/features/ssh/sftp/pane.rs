@@ -166,7 +166,9 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
     .border_b_1()
     .border_color(rgb(p.border));
 
-    let body = if remote && tab.lost {
+    let body = if remote && tab.lost && tab.reconnecting {
+        div().flex_1().flex().items_center().justify_center().text_sm().text_color(rgb(p.muted)).child("Reconnecting\u{2026}").into_any_element()
+    } else if remote && tab.lost {
         // The listing is gone with the session: say so plainly, and the one way on.
         div()
             .flex_1()

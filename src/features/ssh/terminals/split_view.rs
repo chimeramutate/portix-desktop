@@ -209,7 +209,7 @@ impl Workspace {
                 }
             }))
             .children(header)
-            .child(div().flex_1().min_h_0().relative().child(find_bar::pane_body(s, p, cx)).when(s.ended, |d| d.child(ended_bar(s, p, cx))))
+            .child(div().flex_1().min_h_0().relative().child(find_bar::pane_body(s, p, cx)).when(s.ended && !s.reconnecting, |d| d.child(ended_bar(s, p, cx))))
             .children(zones)
             .into_any_element()
     }

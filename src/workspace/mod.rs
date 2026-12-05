@@ -71,6 +71,8 @@ pub struct TermSession {
     pub(crate) ended: bool,
     /// Why the last Reconnect failed, the error with the host left out.
     pub(crate) reconnect_error: Option<String>,
+    /// A Reconnect is under way: the Disconnected bar steps aside until it ends.
+    pub(crate) reconnecting: bool,
     pub(crate) _watch: gpui::Subscription,
 }
 
@@ -88,6 +90,8 @@ pub struct FilesTab {
     pub lost: bool,
     /// Why the last Reconnect failed, the error with the host left out.
     pub reconnect_error: Option<String>,
+    /// A Reconnect is under way: the Connection lost screen steps aside until it ends.
+    pub reconnecting: bool,
     /// The last Open or upload result, shown by the actions.
     pub notice: Option<String>,
 }

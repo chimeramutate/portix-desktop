@@ -273,6 +273,7 @@ impl Workspace {
             let old = std::mem::replace(&mut tab.sftp_id, sftp_id);
             tab.lost = false;
             tab.reconnect_error = None;
+            tab.reconnecting = false;
             let dir = if tab.remote.dir.is_empty() { start } else { tab.remote.dir.clone() };
             self.queue.fail_session(&old, "Connection lost");
             disconnect_sftp(old);
@@ -300,6 +301,7 @@ impl Workspace {
             focused_remote: false,
             lost: false,
             reconnect_error: None,
+            reconnecting: false,
             notice: None,
         });
         self.active_files = self.files.len() - 1;
@@ -467,6 +469,7 @@ impl Workspace {
     fn reconnect_files(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.files.iter_mut().find(|t| t.id == tab) else { return };
         t.reconnect_error = None;
+        t.reconnecting = true;
         let t = &*t;
         match profile_for(&t.profile_id, &self.profiles).cloned() {
             Some(profile) => self.connect_profile_as(profile, ConnectKind::Sftp { reconnect: Some(tab), from: None }, window, cx),

@@ -433,12 +433,14 @@ impl Workspace {
             ConnectKind::Terminal { replace: Some(tab) } => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) {
                     s.reconnect_error = Some(detail);
+                    s.reconnecting = false;
                     return;
                 }
             }
             ConnectKind::Sftp { reconnect: Some(tab), .. } => {
                 if let Some(f) = self.files.iter_mut().find(|f| f.id == tab) {
                     f.reconnect_error = Some(detail);
+                    f.reconnecting = false;
                     return;
                 }
             }
@@ -450,6 +452,12 @@ impl Workspace {
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
     /// or prompt answers for every hop, so nothing leaks into the next connect.
     fn give_up_quietly(&mut self, attempt: Attempt) {
+        // Failed or cancelled: the tab it was for shows its Disconnected state again.
+        match attempt.kind {
+            ConnectKind::Terminal { replace: Some(tab) } => self.sessions.iter_mut().filter(|s| s.tab == tab).for_each(|s| s.reconnecting = false),
+            ConnectKind::Sftp { reconnect: Some(tab), .. } => self.files.iter_mut().filter(|f| f.id == tab).for_each(|f| f.reconnecting = false),
+            _ => {}
+        }
         self.connects.end(&attempt.keys);
         self.attempts.finish(&attempt.keys);
         for (host, port) in &attempt.keys {
@@ -520,7 +528,7 @@ impl Workspace {
             self.next_term_id += 1;
             self.next_term_id
         });
-        let new = TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None, profile_id: target.id.clone(), tab, ended: false, reconnect_error: None, _watch };
+        let new = TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None, profile_id: target.id.clone(), tab, ended: false, reconnect_error: None, reconnecting: false, _watch };
         match replace {
             // Reconnect: the new session takes the old one's place, in its split too.
             Some(ix) => {

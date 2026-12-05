@@ -40,6 +40,7 @@ impl Workspace {
     pub(crate) fn reconnect_session(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) else { return };
         s.reconnect_error = None;
+        s.reconnecting = true;
         let s = &*s;
         match profile_for(&s.profile_id, &self.profiles).cloned() {
             Some(profile) => self.connect_profile_as(profile, session::ConnectKind::Terminal { replace: Some(tab) }, window, cx),
