@@ -24,7 +24,7 @@ use crate::workspace::{View, Workspace};
 /// (extension id, view id).
 pub type Key = (String, String);
 
-mod time_pick;
+mod time_range;
 
 #[derive(Default)]
 pub struct Page {
@@ -91,7 +91,12 @@ pub struct Pages {
     picked: HashMap<Key, (LogAt, LogAt)>,
     dragging: Option<Key>,
     /// The time field whose picker is open.
-    time_pick: Option<time_pick::TimePick>,
+    /// The time range whose quick ranges are open: (view, id).
+    range_panel: Option<(Key, String)>,
+    /// The absolute range being picked.
+    range_dialog: Option<time_range::RangeDialog>,
+    /// A log line to copy once the extension sends it whole: (view, its event).
+    pending_copy: Option<(Key, String)>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
     /// A server's key an extension stopped at, for the user to trust or not.
@@ -145,12 +150,70 @@ fn text_rows(text: &str) -> Vec<&str> {
     out
 }
 
-/// A date and time typed in local time, `2026-12-05 15:04` (seconds and a
-/// `T` optional), as RFC 3339 with this computer's offset; else as typed.
-fn local_to_rfc3339(typed: &str) -> String {
-    time_pick::parse_local(typed)
-        .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
-        .map_or_else(|| typed.to_owned(), |d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+/// Characters of a line sent whole that are drawn: more is slow to lay out.
+const SHOWN: usize = 50_000;
+
+/// `950`, `3.5k`, `12k`, `1.2M`: a count of characters, short.
+fn size(chars: usize) -> String {
+    match chars {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n if n >= 1000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
+    }
+}
+
+/// Under a line the extension cut short: how much more there is, Show more
+/// or less, and Copy line, which copies all of it. Presses here are not
+/// the row's: they neither pick nor copy the row.
+fn long_line_bar(p: &'static Palette, line: &LogLine, this: gpui::WeakEntity<Workspace>, key: Key) -> Div {
+    let shown = line.text.chars().count();
+    let said = if line.expanded { format!("{} chars", size(line.total)) } else { format!("+{} more of {} chars", size(line.total.saturating_sub(shown)), size(line.total)) };
+    type Act = Rc<dyn Fn(&mut Workspace, &mut Context<Workspace>)>;
+    let link = |label: &'static str, act: Act| {
+        let this = this.clone();
+        div()
+            .px_1()
+            .rounded(px(4.))
+            .text_color(rgb(p.accent))
+            .cursor_pointer()
+            .hover(|h| h.bg(rgb(p.selected_soft)))
+            .child(label)
+            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx: &mut gpui::App| {
+                cx.stop_propagation();
+                let act = act.clone();
+                let _ = this.update(cx, |this, cx| act(this, cx));
+            })
+    };
+    let (open, expanded, text) = (line.open.clone(), line.expanded, line.text.clone());
+    let (k1, o1, k2, o2) = (key.clone(), open.clone(), key, open);
+    div()
+        .mt_1()
+        .flex()
+        .items_center()
+        .gap_2()
+        .font_family(".SystemUIFont")
+        .text_xs()
+        .child(div().text_color(rgb(p.muted)).child(said))
+        .child(link(
+            if expanded { "Show less" } else { "Show more" },
+            Rc::new(move |this, cx| this.extension_call(k1.clone(), Some((o1.clone(), if expanded { "less" } else { "more" }.into())), cx)),
+        ))
+        .child(link(
+            "Copy line",
+            Rc::new(move |this, cx| {
+                if expanded {
+                    let said = format!("Copied the line, {} characters", text.chars().count());
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                    this.extensions.pages.copied.insert(k2.clone(), said);
+                    cx.notify();
+                } else {
+                    // The extension sends it whole; it is copied when it arrives.
+                    this.extension_call(k2.clone(), Some((o2.clone(), "copy".into())), cx);
+                    this.extensions.pages.pending_copy = Some((k2.clone(), o2.clone()));
+                }
+            }),
+        ))
 }
 
 /// A log line's time: an RFC 3339 one in local time with its day,
@@ -185,8 +248,8 @@ fn picked_text(lines: &[LogLine], a: LogAt, b: LogAt) -> (String, String) {
     // The list holds only the start of a cut line: say so, and where the rest is.
     match rows.iter().filter(|l| !l.open.is_empty() && !l.expanded).count() {
         0 => {}
-        1 if picked.len() == 1 => said.push_str(", cut short: Show all copies it whole"),
-        n => said.push_str(&format!(", {n} cut short: Show all copies one whole")),
+        1 if picked.len() == 1 => said.push_str(", cut short: Copy line under it copies all of it"),
+        n => said.push_str(&format!(", {n} cut short: Copy line under one copies all of it")),
     }
     (picked.join("\n"), said)
 }
@@ -326,6 +389,23 @@ impl Workspace {
                         _ => {}
                     });
                 }
+                // Copy line on a cut line: the extension has sent it whole now.
+                if let (Ok(t), Some((at, open))) = (&tree, this.extensions.pages.pending_copy.clone())
+                    && at == key
+                {
+                    let mut whole = None;
+                    each(t, &mut |n| {
+                        if let Node::Log { lines, .. } = n {
+                            whole = whole.take().or_else(|| lines.iter().find(|l| l.open == open && l.expanded).map(|l| l.text.clone()));
+                        }
+                    });
+                    if let Some(text) = whole {
+                        let said = format!("Copied the line, {} characters", text.chars().count());
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        this.extensions.pages.copied.insert(key.clone(), said);
+                        this.extensions.pages.pending_copy = None;
+                    }
+                }
                 for (form, name, secret) in wanted {
                     let k = (key.clone(), form, name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
@@ -398,7 +478,7 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
-        self.header(&label, busy, p, cx).size_full().flex().flex_col().child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
+        self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
     }
 
     /// The page with the view's name on top; the body goes after it.
@@ -611,16 +691,15 @@ impl Workspace {
             }
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
             Node::Form { id, fields, submit } => {
-                let inputs: Vec<(String, bool, bool, Entity<TextInput>)> = fields
+                let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
                     .iter()
-                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, f.time, i.clone())))
+                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
                     .collect();
                 let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
                 let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let mut values = serde_json::Map::new();
-                    for (name, secret, time, input) in &send {
-                        let text = input.read(cx).text();
-                        values.insert(name.clone(), if *time { local_to_rfc3339(&text) } else { text }.into());
+                    for (name, secret, input) in &send {
+                        values.insert(name.clone(), input.read(cx).text().into());
                         if *secret {
                             input.update(cx, |i, _| i.clear());
                         }
@@ -633,10 +712,9 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(fields.iter().zip(inputs).map(|(f, (_, _, _, input))| {
+                    .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
-                        let el = if f.time { self.time_field(key, id, &f.name, input, p, cx) } else { input.into_any_element() };
-                        field(p, &shown, el)
+                        field(p, &shown, input.into_any_element())
                     }))
                     .child(div().flex().child(send_button))
                     .into_any_element()
@@ -650,6 +728,7 @@ impl Workspace {
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
+            Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, selected.as_deref(), from, to, p, cx),
             Node::Empty { title, text } => div()
                 .py_6()
                 .flex()
@@ -1165,7 +1244,12 @@ impl Workspace {
                 _ => p.text,
             };
             // An empty line still takes a line's height.
-            let message = if line.text.is_empty() { " ".to_owned() } else { line.text.clone() };
+            // A line sent whole shows its first SHOWN characters; Copy line copies all.
+            let message = match line.text.char_indices().nth(SHOWN) {
+                _ if line.text.is_empty() => " ".to_owned(),
+                Some((end, _)) => format!("{} \u{2026}", &line.text[..end]),
+                None => line.text.clone(),
+            };
             let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
             let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
             // Several lines picked: whole rows; text in one line: just that text.
@@ -1230,8 +1314,8 @@ impl Workspace {
                     }))
                 })
                 .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().min_w_0().text_color(rgb(p.muted)).child(line.source.clone())))
-                // The message wraps in the room left.
-                .child(div().flex_1().min_w_0().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
+                // The message wraps in the room left; a cut line says what is left under it.
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
                     d.on_children_prepainted(move |bounds, window, _| {
                         let (Some(text), Some((_, at))) = (bounds.first(), aim.take()) else { return };
                         let Some(pos) = layout.position_for_index(at) else { return };
@@ -1241,25 +1325,7 @@ impl Workspace {
                             window.refresh();
                         }
                     })
-                }))
-                // A line the extension cut short: it shows the whole line when asked.
-                .when(!line.open.is_empty(), |d| {
-                    let (this_open, k_open, open) = (this.clone(), list_key.clone(), line.open.clone());
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px_1()
-                            .rounded(px(3.))
-                            .font_family(".SystemUIFont")
-                            .text_color(rgb(p.accent))
-                            .hover(|h| h.bg(rgb(p.selected)))
-                            .child(if line.expanded { "Show less" } else { "Show all" })
-                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx: &mut gpui::App| {
-                                cx.stop_propagation();
-                                let _ = this_open.update(cx, |this, cx| this.extension_call(k_open.clone(), Some((open.clone(), String::new())), cx));
-                            }),
-                    )
-                })
+                })).when(line.total > 0, |d| d.child(long_line_bar(p, line, this.clone(), list_key.clone()))))
                 // Press and drag within a line's text to pick some of it, or across
                 // lines (or Shift+click) to pick them; letting go copies what is
                 // picked, the whole line for a plain click.
@@ -1396,7 +1462,7 @@ mod tests {
         assert_eq!(copy_line(&LogLine { time: "x".into(), text: "t".into(), ..LogLine::default() }), "x\t\t\tt", "an empty column keeps its place");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
         let cut = LogLine { text: "long…".into(), open: "line:3".into(), ..LogLine::default() };
-        assert_eq!(picked_text(&[cut], (0, 0), (0, 0)).1, "Copied the line, cut short: Show all copies it whole");
+        assert_eq!(picked_text(&[cut], (0, 0), (0, 0)).1, "Copied the line, cut short: Copy line under it copies all of it");
         assert_eq!(stamp_lines("Fri 04 Dec 2026 03:14:00.001").collect::<Vec<_>>(), ["03:14:00.001", "Fri 04 Dec 2026"]);
         assert_eq!(stamp_lines("12-04 later").collect::<Vec<_>>(), ["12-04 later"], "no clock: one line");
     }
@@ -1438,14 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_local_time_goes_with_its_offset() {
-        for typed in ["2026-12-05 15:04", "2026-12-05T15:04:09", " 2026-12-05 15:04:00 "] {
-            let sent = local_to_rfc3339(typed);
-            let back = chrono::DateTime::parse_from_rfc3339(&sent).unwrap().with_timezone(&chrono::Local);
-            assert_eq!(back.format("%Y-%m-%d %H:%M").to_string(), "2026-12-05 15:04", "{typed} -> {sent}");
-        }
-        for typed in ["2026-12-05T08:04:00Z", "", "yesterday"] {
-            assert_eq!(local_to_rfc3339(typed), typed);
-        }
+    fn character_counts_read_short() {
+        assert_eq!([950, 3506, 12_400, 1_234_567].map(size), ["950", "3.5k", "12k", "1.2M"]);
     }
 }
