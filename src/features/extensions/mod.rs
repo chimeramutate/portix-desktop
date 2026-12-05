@@ -98,6 +98,8 @@ pub struct Extensions {
     /// Uninstall asked; waiting for a yes.
     pub confirm_remove: Option<String>,
     pub busy: bool,
+    /// The Store extension being downloaded; only its card says so.
+    pub downloading: Option<String>,
     /// Terminal themes the switched-on extensions add.
     pub themes: Vec<Theme>,
     /// Running extensions and their views.
@@ -172,6 +174,7 @@ impl Workspace {
             return;
         }
         self.extensions.busy = true;
+        self.extensions.downloading = Some(id);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let read = runtime()
@@ -184,6 +187,7 @@ impl Workspace {
                 .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update_in(cx, |this, window, cx| {
                 this.extensions.busy = false;
+                this.extensions.downloading = None;
                 match read {
                     Ok(p) => {
                         this.extensions.pending = Some(p);

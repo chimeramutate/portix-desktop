@@ -349,11 +349,12 @@ impl Workspace {
             _ => (None, None),
         };
         let id = c.id.clone();
+        let downloading = self.extensions.downloading.as_ref() == Some(&c.id);
         let actions = div().flex().items_center().gap_2().map(|d| match c.installed {
             None => {
                 let id = id.clone();
                 d.child(
-                    icon_button(p, ("ext-install", ix), Glyph::Download, if self.extensions.busy { "Downloading\u{2026}" } else { "Install" }, false)
+                    icon_button(p, ("ext-install", ix), Glyph::Download, if downloading { "Downloading\u{2026}" } else { "Install" }, false)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             this.install_from_store(id.clone(), window, cx)
@@ -364,7 +365,7 @@ impl Workspace {
                 let (up_id, rm_id, toggle_id, on) = (id.clone(), id.clone(), id.clone(), i.enabled);
                 d.children(needs.map(|n| div().text_xs().text_color(rgb(p.muted)).child(n)))
                 .children(update.clone().map(|v| {
-                    button(p, ("ext-update", ix), &format!("Update to {v}"), true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    button(p, ("ext-update", ix), &if downloading { "Downloading\u{2026}".to_owned() } else { format!("Update to {v}") }, true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.install_from_store(up_id.clone(), window, cx)
                     }))
