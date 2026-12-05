@@ -5015,7 +5015,7 @@ dependencies = [
 [[package]]
 name = "portix-ssh"
 version = "0.1.0"
-source = "git+https://github.com/chimeramutate/portix-ssh?rev=8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49#8bd87e181ec76f0d8f4e370e3678bbdaa89a2e49"
+source = "git+https://github.com/chimeramutate/portix-ssh?rev=4802ebcc1ad05b5c878a0ee16747f8901db13fee#4802ebcc1ad05b5c878a0ee16747f8901db13fee"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
