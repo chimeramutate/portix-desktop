@@ -105,6 +105,10 @@ impl Workspace {
             .on_click(toggle);
         div()
             .relative()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child("Time range"))
             .child(button)
             .when(open, |d| {
                 let (k, i) = (key.clone(), id.to_owned());

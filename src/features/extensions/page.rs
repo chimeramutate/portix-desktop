@@ -3,7 +3,7 @@
 //! runs on the extension's own thread (`infra::extension_host`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -83,6 +83,8 @@ pub struct Pages {
     /// The match a view's log find bar is on.
     found: HashMap<Key, usize>,
     scrolls: HashMap<Key, LogScroll>,
+    /// Logs that show every line while a search is typed, not only the lines it keeps.
+    all_lines: HashSet<Key>,
     /// What a view's log copied last, said beside its find bar.
     copied: HashMap<Key, String>,
     /// What is picked in a log, from where the mouse was pressed to where it
@@ -466,7 +468,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p, cx).size_full().flex().flex_col().child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
+            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
@@ -625,13 +627,13 @@ impl Workspace {
             .into_arg(),
         );
         if inline {
-            // In a row of controls: the label beside it, one line for the row.
+            // In a row of controls: the label over it.
             return div()
                 .flex()
-                .items_center()
-                .gap_2()
-                .child(div().text_sm().text_color(rgb(p.muted)).child(label.to_owned()))
-                .child(div().min_w(px(160.)).max_w(px(360.)).child(list))
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.to_owned()))
+                .child(div().min_w(px(180.)).max_w(px(360.)).child(list))
                 .into_any_element();
         }
         // A column, like a split's side, stretches it.
@@ -651,9 +653,11 @@ impl Workspace {
             Node::Row { children } => div()
                 .flex()
                 .flex_wrap()
-                .items_center()
+                // Labelled controls have their label on top: the row lines up at the bottom.
+                .when(children.iter().any(|c| matches!(c, Node::Select { .. } | Node::TimeRange { .. })), |d| d.items_end())
+                .when(!children.iter().any(|c| matches!(c, Node::Select { .. } | Node::TimeRange { .. })), |d| d.items_center())
                 .gap_x_4()
-                .gap_y_2()
+                .gap_y_3()
                 .children(children.iter().map(|c| match c {
                     Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), true, p, cx),
                     c => self.ext_node(key, c, p, cx),
@@ -1117,14 +1121,22 @@ impl Workspace {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
-        let matches = find::find_in(&log_text(text, lines), &query);
-        let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
+        let q = find::Query::parse(&query);
+        // As the log search did: a search shows only the lines it keeps, unless turned off.
+        let only = !pages.all_lines.contains(key) && !q.is_empty();
         // Plain text has only messages.
-        let rows: Rc<Vec<LogLine>> = Rc::new(if lines.is_empty() {
+        let mut all: Vec<LogLine> = if lines.is_empty() {
             text_rows(text).into_iter().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
         } else {
             lines.iter().map(|l| LogLine { time: local_time(&l.time), ..l.clone() }).collect()
-        });
+        };
+        let total_rows = all.len();
+        if only {
+            all.retain(|l| q.keeps(&l.text));
+        }
+        let rows: Rc<Vec<LogLine>> = Rc::new(all);
+        let matches = find::find_in(&rows.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"), &query);
+        let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
         let count_lines = rows.len();
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
@@ -1172,12 +1184,14 @@ impl Workspace {
         }
         let count = match matches.len() {
             _ if query.is_empty() => String::new(),
+            _ if only => format!("{} of {total_rows} lines", rows.len()),
             0 => "No match".into(),
             n => format!("{} of {n}{}", current + 1, if n == find::MAX_MATCHES { "+" } else { "" }),
         };
         let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
         let (copy_key, copy_lines) = (key.clone(), rows.clone());
-        let whole = lines.is_empty().then(|| text.to_owned());
+        // Copy all copies a text as it is, unless a search shows only some of it.
+        let whole = (lines.is_empty() && !only).then(|| text.to_owned());
         let copied = pages.copied.get(key).cloned().unwrap_or_default();
         let bar = div()
             .key_context("FindBar")
@@ -1213,6 +1227,34 @@ impl Workspace {
                             .child(step(p, format!("x-{}-find-prev", key.1), "\u{2191}", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
                             .child(step(p, format!("x-{}-find-next", key.1), "\u{2193}", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx)))),
                     )
+                    .child({
+                        // Only matching: the lines the search keeps, or every line with the matches marked.
+                        let on = !self.extensions.pages.all_lines.contains(key);
+                        let k = key.clone();
+                        div()
+                            .id(gpui::SharedString::from(format!("x-{}-only", key.1)))
+                            .h(px(32.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.border }))
+                            .when(on, |d| d.bg(gpui::rgba((p.accent << 8) | 0x1f)))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(if on { p.accent } else { p.muted }))
+                            .child(if on { "\u{2713} Only matching" } else { "Only matching" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let all = &mut this.extensions.pages.all_lines;
+                                if !all.remove(&k) {
+                                    all.insert(k.clone());
+                                }
+                                this.extensions.pages.found.remove(&k);
+                                cx.notify();
+                            }))
+                    })
                     .child(div().min_w(px(72.)).text_sm().text_color(rgb(p.muted)).child(count)),
             )
             .child(div().flex_1().min_w_0().text_right().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
