@@ -1,7 +1,8 @@
 //! Where remote files opened in a local app live: one private folder per
-//! user, a folder per copy. When the connection ends a copy is locked: the
+//! user, a folder per copy. When its Files tab closes a copy is locked: the
 //! file is deleted and its folder made read-only, so the app that had it can
-//! neither reopen it nor save it back. Folders are removed on quit, and
+//! neither reopen it nor save it back. A lost connection keeps it, so saves
+//! made meanwhile can be uploaded after Reconnect. Folders are removed on quit, and
 //! leftovers of a crashed Portix at the next start.
 //!
 //! On Windows the temp folder is already this user's alone, and a locked

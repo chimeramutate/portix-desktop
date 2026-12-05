@@ -131,10 +131,11 @@ impl Workspace {
                 ],
                 Some("Open anyway"),
             ),
-            FileDialog::Upload { name, remote_path, diff, error: e, .. } => {
+            FileDialog::Upload { name, remote_path, diff, error: e, overwrite, .. } => {
                 cancel = "Not now";
                 let text = format!("{name} was saved in the editor. Write it over {remote_path} on the server?");
-                ("Upload changes?".into(), [Some(muted(text)), Some(diff_view(diff, p)), error(e)].into_iter().flatten().collect(), Some("Upload"))
+                let action = if *overwrite { "Overwrite" } else { "Upload" };
+                ("Upload changes?".into(), [Some(muted(text)), Some(diff_view(diff, p)), error(e)].into_iter().flatten().collect(), Some(action))
             }
         };
         let buttons = [Some((cancel, false)), primary.map(|p| (p, true))].into_iter().flatten().enumerate().map(|(ix, (label, confirm))| {
