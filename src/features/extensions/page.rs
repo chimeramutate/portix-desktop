@@ -49,7 +49,9 @@ struct LogScroll {
     handle: ListState,
     /// Lines it had when last drawn, and its first line: more lines after
     /// the same first are added; anything else is a new log.
-    lines: Cell<usize>,
+    /// Each line's text length when last drawn: a line whose text changed
+    /// (shown whole, or folded again) is measured again.
+    lens: RefCell<Vec<usize>>,
     first: RefCell<String>,
     /// The match last scrolled to, as "index:query".
     target: RefCell<String>,
@@ -180,7 +182,7 @@ fn picked_text(lines: &[LogLine], a: LogAt, b: LogAt) -> (String, String) {
     let picked: Vec<String> = rows.iter().map(copy_line).collect();
     let mut said = if picked.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", picked.len()) };
     // The list holds only the start of a cut line: say so, and where the rest is.
-    match rows.iter().filter(|l| !l.open.is_empty()).count() {
+    match rows.iter().filter(|l| !l.open.is_empty() && !l.expanded).count() {
         0 => {}
         1 if picked.len() == 1 => said.push_str(", cut short: Show all copies it whole"),
         n => said.push_str(&format!(", {n} cut short: Show all copies one whole")),
@@ -342,7 +344,7 @@ impl Workspace {
                         })
                         .detach();
                         if k.1 == LOG {
-                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lines: Cell::new(0), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lens: RefCell::default(), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
                     }
@@ -1040,10 +1042,16 @@ impl Workspace {
         let count_lines = rows.len();
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
-            let first = rows.first().map(|l| format!("{}{}", l.time, l.text)).unwrap_or_default();
-            let (old, same_start) = (s.lines.get(), *s.first.borrow() == first);
-            if old != count_lines || !same_start {
-                if same_start && count_lines > old {
+            // A line that can be shown whole is known by its event, which stays as it opens.
+            let first = rows.first().map(|l| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() }).unwrap_or_default();
+            let lens: Vec<usize> = rows.iter().map(|l| l.text.len()).collect();
+            let (old, same_start) = (s.lens.borrow().len(), *s.first.borrow() == first);
+            if old != count_lines || !same_start || *s.lens.borrow() != lens {
+                if same_start && count_lines >= old {
+                    let changed: Vec<usize> = s.lens.borrow().iter().zip(&lens).enumerate().filter(|(_, (a, b))| a != b).map(|(ix, _)| ix).collect();
+                    for ix in changed {
+                        s.handle.splice(ix..ix + 1, 1);
+                    }
                     s.handle.splice(old..old, count_lines - old);
                 } else {
                     s.handle.reset(count_lines);
@@ -1053,7 +1061,7 @@ impl Workspace {
                     }
                 }
                 *s.first.borrow_mut() = first;
-                s.lines.set(count_lines);
+                *s.lens.borrow_mut() = lens;
             }
             if query.is_empty() {
                 s.target.borrow_mut().clear();
@@ -1243,7 +1251,7 @@ impl Workspace {
                             .font_family(".SystemUIFont")
                             .text_color(rgb(p.accent))
                             .hover(|h| h.bg(rgb(p.selected)))
-                            .child("Show all")
+                            .child(if line.expanded { "Show less" } else { "Show all" })
                             .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx: &mut gpui::App| {
                                 cx.stop_propagation();
                                 let _ = this_open.update(cx, |this, cx| this.extension_call(k_open.clone(), Some((open.clone(), String::new())), cx));
