@@ -113,11 +113,13 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
 
     // Remote: the search results, with their folders. Local: the listing, filtered as you type.
     let filtering = !remote && !typed.trim().is_empty();
-    let (rows, located): (Vec<&Entry>, bool) = match &pane.find {
+    let (mut rows, located): (Vec<&Entry>, bool) = match &pane.find {
         Some(f) if remote => (f.rows.iter().flatten().collect(), true),
         _ if filtering => (pane.entries.iter().filter(|e| search::local_match(e, &typed)).collect(), false),
         _ => (pane.entries.iter().collect(), false),
     };
+    let (sort_by, descending) = pane.sort;
+    files::sort_view(&mut rows, sort_by, descending);
     let status: Option<(String, bool)> = match &pane.find {
         Some(f) if remote && f.rows.is_none() => Some(("Searching\u{2026}".into(), false)),
         Some(f) if remote => f.note.clone().or_else(|| rows.is_empty().then(|| ("No matches.".into(), false))),
@@ -125,22 +127,38 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
         _ => None,
     };
 
-    let cols = |name: gpui::AnyElement, size: String, modified: String, perm: Option<String>| {
+    let cols = |name: gpui::AnyElement, size: gpui::AnyElement, modified: gpui::AnyElement, perm: Option<gpui::AnyElement>| {
         div()
             .flex()
             .items_center()
             .gap_2()
             .px_2()
             .child(div().flex_1().min_w_0().child(name))
-            .child(div().w(px(72.)).flex_none().text_right().child(size))
+            .child(div().w(px(72.)).flex_none().flex().justify_end().child(size))
             .child(div().w(px(110.)).flex_none().child(modified))
             .when_some(perm, |d, perm| d.child(div().w(px(84.)).flex_none().child(perm)))
     };
+    // A click on a head sorts by it; again turns it around. The sorted one shows its direction.
+    let head = |by: files::SortBy, label: &'static str| {
+        let on = sort_by == by;
+        div()
+            .id((if remote { "remote-sort" } else { "local-sort" }, by as usize))
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .when(on, |d| d.text_color(rgb(p.text)))
+            .hover(|h| h.text_color(rgb(p.text)))
+            .child(label)
+            .when(on, |d| d.child(if descending { "\u{2193}" } else { "\u{2191}" }))
+            .on_click(cx.listener(move |this, _, _, cx| this.sort_pane(id, remote, by, cx)))
+            .into_any_element()
+    };
     let column_heads = cols(
-        div().child("Name").into_any_element(),
-        "Size".into(),
-        "Modified".into(),
-        remote.then(|| "Permissions".to_string()),
+        head(files::SortBy::Name, "Name"),
+        head(files::SortBy::Size, "Size"),
+        head(files::SortBy::Modified, "Modified"),
+        remote.then(|| head(files::SortBy::Permissions, "Permissions")),
     )
     .py_1()
     .text_xs()
@@ -197,9 +215,9 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
                 let dragged = DraggedEntries { tab: id, remote, paths };
                 cols(
                     name.into_any_element(),
-                    files::size_label(e),
-                    files::date_label(e.modified, now),
-                    remote.then(|| e.mode.map(files::perm_text).unwrap_or_default()),
+                    files::size_label(e).into_any_element(),
+                    files::date_label(e.modified, now).into_any_element(),
+                    remote.then(|| e.mode.map(files::perm_text).unwrap_or_default().into_any_element()),
                 )
                 .id((if remote { "remote-row" } else { "local-row" }, ix))
                 .py(px(3.))

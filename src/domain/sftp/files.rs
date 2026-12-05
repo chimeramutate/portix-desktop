@@ -17,6 +17,38 @@ pub fn sort_entries(v: &mut Vec<Entry>) {
     v.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));
 }
 
+/// A column the panes sort by, from a click on its head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortBy {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Permissions,
+}
+
+impl SortBy {
+    /// Sizes and dates start biggest and newest first; names and permissions A to Z.
+    pub fn starts_descending(self) -> bool {
+        matches!(self, SortBy::Size | SortBy::Modified)
+    }
+}
+
+/// `..` stays on top and folders before files in either direction; ties go by name.
+pub fn sort_view(v: &mut [&Entry], by: SortBy, descending: bool) {
+    v.sort_by(|a, b| {
+        let group = |e: &Entry| (e.name != "..", !e.is_dir);
+        let key = match by {
+            SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortBy::Size => a.size.cmp(&b.size),
+            SortBy::Modified => a.modified.cmp(&b.modified),
+            SortBy::Permissions => a.mode.cmp(&b.mode),
+        };
+        let key = if descending { key.reverse() } else { key };
+        group(a).cmp(&group(b)).then(key).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 pub fn with_parent(mut v: Vec<Entry>, dir: &str, remote: bool) -> Vec<Entry> {
     let parent = if remote {
         (dir != "/").then(|| parent_remote(dir))
@@ -105,6 +137,22 @@ pub fn bytes_label(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorting_keeps_parent_and_folders_on_top() {
+        let e = |name: &str, is_dir: bool, size: u64, modified: i64| Entry { name: name.into(), path: name.into(), is_dir, size, modified, mode: None };
+        let all = [e("..", true, 0, 0), e("b.txt", false, 10, 3), e("src", true, 0, 1), e("a.log", false, 30, 2), e("docs", true, 0, 5)];
+        let names = |by, desc| {
+            let mut v: Vec<&Entry> = all.iter().collect();
+            sort_view(&mut v, by, desc);
+            v.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(SortBy::Name, false), ["..", "docs", "src", "a.log", "b.txt"]);
+        assert_eq!(names(SortBy::Name, true), ["..", "src", "docs", "b.txt", "a.log"]);
+        assert_eq!(names(SortBy::Size, true), ["..", "docs", "src", "a.log", "b.txt"]);
+        assert_eq!(names(SortBy::Modified, true), ["..", "docs", "src", "b.txt", "a.log"]);
+        assert!(SortBy::Modified.starts_descending() && !SortBy::Name.starts_descending());
+    }
 
     fn e(name: &str, dir: bool) -> Entry {
         Entry { name: name.into(), path: format!("/{name}"), is_dir: dir, size: 0, modified: 0, mode: None }

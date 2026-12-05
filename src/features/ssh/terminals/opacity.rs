@@ -72,7 +72,8 @@ impl Workspace {
             .id("opacity-slider")
             .tab_index(0)
             .relative()
-            .w(px(260.))
+            .flex_1()
+            .min_w_0()
             .h(px(20.))
             .cursor_pointer()
             .rounded(px(4.))
@@ -112,7 +113,7 @@ impl Workspace {
             .text_sm()
             .child(div().text_color(rgb(p.muted)).child("Opacity"))
             .child(slider)
-            .child(div().w(px(40.)).child(format!("{}%", (self.opacity * 100.).round())))
+            .child(div().w(px(36.)).flex().justify_end().child(format!("{}%", (self.opacity * 100.).round())))
     }
 }
 
