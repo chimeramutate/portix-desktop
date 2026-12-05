@@ -24,6 +24,8 @@ use crate::workspace::{View, Workspace};
 /// (extension id, view id).
 pub type Key = (String, String);
 
+mod time_pick;
+
 #[derive(Default)]
 pub struct Page {
     /// The last tree drawn, or why there is none.
@@ -88,6 +90,8 @@ pub struct Pages {
     /// being dragged across.
     picked: HashMap<Key, (LogAt, LogAt)>,
     dragging: Option<Key>,
+    /// The time field whose picker is open.
+    time_pick: Option<time_pick::TimePick>,
     /// Whether the tick that keeps live logs fresh runs.
     ticking: bool,
     /// A server's key an extension stopped at, for the user to trust or not.
@@ -144,10 +148,7 @@ fn text_rows(text: &str) -> Vec<&str> {
 /// A date and time typed in local time, `2026-12-05 15:04` (seconds and a
 /// `T` optional), as RFC 3339 with this computer's offset; else as typed.
 fn local_to_rfc3339(typed: &str) -> String {
-    let t = typed.trim().replacen('T', " ", 1);
-    ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
-        .iter()
-        .find_map(|f| chrono::NaiveDateTime::parse_from_str(&t, f).ok())
+    time_pick::parse_local(typed)
         .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
         .map_or_else(|| typed.to_owned(), |d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
@@ -634,7 +635,8 @@ impl Workspace {
                     .gap_3()
                     .children(fields.iter().zip(inputs).map(|(f, (_, _, _, input))| {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
-                        field(p, &shown, input.into_any_element())
+                        let el = if f.time { self.time_field(key, id, &f.name, input, p, cx) } else { input.into_any_element() };
+                        field(p, &shown, el)
                     }))
                     .child(div().flex().child(send_button))
                     .into_any_element()
