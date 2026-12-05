@@ -1286,9 +1286,14 @@ impl Workspace {
                                 cx.notify();
                             }))
                     })
-                    .child(div().min_w(px(72.)).text_sm().text_color(rgb(p.muted)).child(count)),
+                    .child(div().flex_none().min_w(px(72.)).whitespace_nowrap().text_sm().text_color(rgb(p.muted)).child(count)),
             )
-            .child(div().flex_1().min_w_0().text_right().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
+            // Kept to the right; too narrow, it ends in "…" rather than losing its start.
+            .child(
+                div().flex_1().min_w_0().flex().justify_end().child(
+                    div().min_w_0().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }),
+                ),
+            )
             .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let (all, n) = match &whole {
                     Some(t) => (t.clone(), t.lines().count()),
@@ -1450,7 +1455,11 @@ impl Workspace {
                 })
                 .into_any_element()
         })
-        .flex_1()
+        // As tall as its lines, up to the room there is: a few lines (a search's)
+        // sit at the top, not at the bottom under an empty space.
+        .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+        .flex_shrink()
+        .min_h_0()
         .py_1();
         // Column headings, as wide as the columns below; only for a log in columns.
         let header = (time_w.is_some() || level_w.is_some() || source_w.is_some()).then(|| {
