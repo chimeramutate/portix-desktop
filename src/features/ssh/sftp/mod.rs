@@ -258,6 +258,9 @@ fn remote_target(typed: &str, pane_dir: &str) -> String {
     if typed.starts_with(['/', '~']) { typed.into() } else { files::join_remote(pane_dir, typed) }
 }
 
+/// How often an open Files tab checks its session.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// (absolute dir, entries) or (message, connection lost).
 type Listing = Result<(String, Vec<Entry>), (String, bool)>;
 
@@ -269,6 +272,8 @@ impl Workspace {
             let Some(tab) = self.files.iter_mut().find(|t| t.id == tab_id) else { return disconnect_sftp(sftp_id) };
             let old = std::mem::replace(&mut tab.sftp_id, sftp_id);
             tab.lost = false;
+            tab.reconnect_error = None;
+            tab.reconnecting = false;
             let dir = if tab.remote.dir.is_empty() { start } else { tab.remote.dir.clone() };
             self.queue.fail_session(&old, "Connection lost");
             disconnect_sftp(old);
@@ -295,12 +300,49 @@ impl Workspace {
             remote,
             focused_remote: false,
             lost: false,
+            reconnect_error: None,
+            reconnecting: false,
             notice: None,
         });
         self.active_files = self.files.len() - 1;
         self.view = View::Files;
         self.load_pane(id, false, local_start, window, cx);
         self.load_pane(id, true, start, window, cx);
+        self.watch_files(id, window, cx);
+    }
+
+    /// Asks every few seconds whether the tab's session still lives, so a drop
+    /// shows while the tab sits idle, not only when the next action fails.
+    /// portix-ssh closes a session whose server stops answering keepalives
+    /// (about 30 s on a dead network), and this sees it then.
+    fn watch_files(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(WATCH_EVERY).await;
+            // The tab closed: stop. Lost already: wait for Reconnect to swap the session.
+            let Ok(Some((sftp_id, lost))) = this.update(cx, |this, _| this.files.iter().find(|t| t.id == tab).map(|t| (t.sftp_id.clone(), t.lost))) else {
+                return;
+            };
+            if lost {
+                continue;
+            }
+            if !runtime().spawn(sftp::sftp_is_alive(sftp_id.clone())).await.unwrap_or(true) {
+                let _ = this.update_in(cx, |this, window, cx| this.files_lost(tab, &sftp_id, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The tab's session `sftp_id` is gone: the remote pane offers Reconnect and
+    /// queued transfers to or from it stop instead of waiting for nothing.
+    pub(super) fn files_lost(&mut self, tab: u64, sftp_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.files.iter_mut().find(|t| t.id == tab && t.sftp_id == sftp_id) else { return };
+        if t.lost {
+            return;
+        }
+        t.lost = true;
+        self.queue.fail_session(sftp_id, "Connection lost");
+        self.pump_queue(window, cx);
+        cx.notify();
     }
 
     /// Lists `dir` off the gpui thread. Remote paths go through `sftp_resolve`, so `~` works.
@@ -425,7 +467,10 @@ impl Workspace {
     }
 
     fn reconnect_files(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.files.iter().find(|t| t.id == tab) else { return };
+        let Some(t) = self.files.iter_mut().find(|t| t.id == tab) else { return };
+        t.reconnect_error = None;
+        t.reconnecting = true;
+        let t = &*t;
         match profile_for(&t.profile_id, &self.profiles).cloned() {
             Some(profile) => self.connect_profile_as(profile, ConnectKind::Sftp { reconnect: Some(tab), from: None }, window, cx),
             None => {
@@ -462,9 +507,9 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(pane_view(tab, false, p, now, cx))
+                    .child(pane_view(tab, false, None, p, now, cx))
                     .child(div().w(px(1.)).bg(rgb(p.border)))
-                    .child(pane_view(tab, true, p, now, cx)),
+                    .child(pane_view(tab, true, self.reconnect_progress(crate::features::ssh::connecting::Place::Files(tab.id), p, cx), p, now, cx)),
             )
             .child(actions_row(tab, p, cx))
             .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))
@@ -491,6 +536,7 @@ impl Workspace {
                     .text_color(rgb(if active { p.text } else { p.muted }))
                     .when(active, |d| d.bg(rgb(p.selected)))
                     .hover(|h| h.bg(rgb(p.selected_soft)))
+                    .when(t.lost, |d| d.child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(p.danger))).tooltip(ui::tooltip("Connection lost".into())))
                     .child(t.name.clone())
                     .child(
                         div()

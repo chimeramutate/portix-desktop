@@ -20,17 +20,42 @@ use crate::ui::dialogs::{self, Dialog, DialogEvent};
 use crate::domain::ssh::profiles::{AuthMethod, Profile};
 use crate::ui::text_input::TextInput;
 use crate::infra::ssh::keychain;
-use crate::features::ssh::connecting::{Connecting, Stage};
+use crate::features::ssh::connecting::{Connecting, Place, Stage};
 use crate::features::ssh::terminals::typing::{self, lock};
 use crate::workspace::{TermSession, View, Workspace, font_size};
 
 /// What a connect opens once it succeeds.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ConnectKind {
-    Terminal,
+    /// `replace` is the `TermSession.tab` an ended session Reconnect swaps.
+    Terminal { replace: Option<u64> },
     /// `reconnect` is the `FilesTab.id` whose session this one replaces;
     /// `from` is a tab whose folders a duplicate opens at.
     Sftp { reconnect: Option<u64>, from: Option<u64> },
+}
+
+/// A Reconnect waiting its turn: the profile, its kind, every hop's host and port.
+pub(crate) type Queued = (Profile, ConnectKind, Vec<(String, u16)>);
+
+/// Where a connect of `kind`, started from `view`, shows its progress.
+pub(crate) fn place_of(kind: ConnectKind, view: View) -> Place {
+    match kind {
+        ConnectKind::Terminal { replace: Some(tab) } => Place::Terminal(tab),
+        ConnectKind::Sftp { reconnect: Some(tab), .. } => Place::Files(tab),
+        _ => Place::View(view),
+    }
+}
+
+/// A connect that failed: the profile to try again, and what went wrong.
+pub struct ConnectFailed {
+    pub profile_id: String,
+    pub name: String,
+    pub kind: ConnectKind,
+    /// Where the connect was started: the card shows in that view only,
+    /// not over the tabs of other servers.
+    pub origin: View,
+    /// The error as reported, with the profile's host left out.
+    pub detail: String,
 }
 
 /// A connected session, before it has a tab.
@@ -48,6 +73,8 @@ pub fn sftp_error(e: anyhow::Error) -> PortixError {
 pub struct Attempt {
     target: Profile,
     kind: ConnectKind,
+    /// The view the connect was started from; a failure is shown there only.
+    origin: View,
     all: Vec<Profile>,
     /// The `Attempts` keys: every hop's host and port, outermost first.
     keys: Vec<(String, u16)>,
@@ -86,11 +113,12 @@ type ConnectResult = Result<Result<Opened, PortixError>, tokio::task::JoinError>
 
 impl Workspace {
     pub(crate) fn connect_profile(&mut self, target: Profile, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect_profile_as(target, ConnectKind::Terminal, window, cx)
+        self.connect_profile_as(target, ConnectKind::Terminal { replace: None }, window, cx)
     }
 
     pub(crate) fn connect_profile_as(&mut self, target: Profile, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         self.open_error = None;
+        self.connect_failed = None;
         cx.notify();
         // Validates every hop before anything else, and gives every hop's (host, port).
         let (mut keys, mut hop_ids) = (Vec::new(), Vec::new());
@@ -103,18 +131,28 @@ impl Workspace {
                     hop = h.jump_host.as_deref();
                 }
             }
-            Err(e) => return self.banner(&target.name, e),
+            Err(e) => return self.failed(&target, kind, self.view, e),
         }
         keys.reverse();
         hop_ids.reverse();
         // The engine keys pending host keys and prompts per hop, so a jump
         // host shared with a running attempt is refused too.
         if let Err(e) = self.attempts.begin(&keys) {
-            return self.banner(&target.name, e);
+            // A Reconnect waits its turn behind the other connect to this server,
+            // in its own tab, and starts when that one ends.
+            if !matches!(place_of(kind, self.view), Place::View(_)) {
+                self.queued_connects.retain(|(_, k, _)| *k != kind);
+                self.queued_connects.push((target, kind, keys));
+                self.tick_connects(window, cx);
+                return;
+            }
+            return self.failed(&target, kind, self.view, e);
         }
         let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
+        let place = place_of(kind, self.view);
         self.connects.begin(Connecting {
             keys: keys.clone(),
+            place,
             name: target.name.clone(),
             via: via.map(|v| format!("via {v}")),
             files: matches!(kind, ConnectKind::Sftp { .. }),
@@ -125,7 +163,10 @@ impl Workspace {
             started: Instant::now(),
             cancelled: false,
         });
-        window.focus(&self.connect_focus);
+        // The full screen takes Esc; a Reconnect inside its tab leaves focus where it is.
+        if matches!(place, Place::View(_)) {
+            window.focus(&self.connect_focus);
+        }
         self.tick_connects(window, cx);
         let all = self.profiles.clone();
         // Password hops only (jump hosts too). Key passphrases are read only
@@ -139,6 +180,7 @@ impl Workspace {
             Err(_) => Vec::new(),
         };
         let mut attempt = Attempt {
+            origin: self.view,
             target,
             kind,
             all,
@@ -198,7 +240,7 @@ impl Workspace {
                 ssh::trust_host_key(host, port, fingerprint)?;
             }
             match kind {
-                ConnectKind::Terminal => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
+                ConnectKind::Terminal { .. } => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
                 ConnectKind::Sftp { .. } => sftp::sftp_connect(profile).await.map(Opened::Sftp).map_err(sftp_error),
             }
         });
@@ -256,7 +298,7 @@ impl Workspace {
                     .detach();
                 }
                 return match opened {
-                    Opened::Terminal(info, io) => self.open_terminal(&attempt.target, info, io, window, cx),
+                    Opened::Terminal(info, io) => self.open_terminal(&attempt.target, info, io, attempt.kind, window, cx),
                     Opened::Sftp(id) => self.open_files(&attempt.target, id, attempt.kind, window, cx),
                 };
             }
@@ -401,16 +443,46 @@ impl Workspace {
         self.advance(attempt, window, cx);
     }
 
-    /// Ends `attempt` with a banner.
+    /// Ends `attempt` with a card saying what went wrong and how to go on.
     fn give_up(&mut self, attempt: Attempt, msg: String) {
-        let name = attempt.target.name.clone();
+        let (target, kind, origin) = (attempt.target.clone(), attempt.kind, attempt.origin);
         self.give_up_quietly(attempt);
-        self.banner(&name, msg);
+        self.failed(&target, kind, origin, msg);
+    }
+
+    fn failed(&mut self, t: &Profile, kind: ConnectKind, origin: View, msg: String) {
+        // Host names and addresses stay out of the UI.
+        let detail = if t.host.is_empty() { msg } else { msg.replace(&t.host, "the server") };
+        // A Reconnect from a tab already open says why inside that tab, not in a card over every view.
+        match kind {
+            ConnectKind::Terminal { replace: Some(tab) } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) {
+                    s.reconnect_error = Some(detail);
+                    s.reconnecting = false;
+                    return;
+                }
+            }
+            ConnectKind::Sftp { reconnect: Some(tab), .. } => {
+                if let Some(f) = self.files.iter_mut().find(|f| f.id == tab) {
+                    f.reconnect_error = Some(detail);
+                    f.reconnecting = false;
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, origin, detail });
     }
 
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
     /// or prompt answers for every hop, so nothing leaks into the next connect.
     fn give_up_quietly(&mut self, attempt: Attempt) {
+        // Failed or cancelled: the tab it was for shows its Disconnected state again.
+        match attempt.kind {
+            ConnectKind::Terminal { replace: Some(tab) } => self.sessions.iter_mut().filter(|s| s.tab == tab).for_each(|s| s.reconnecting = false),
+            ConnectKind::Sftp { reconnect: Some(tab), .. } => self.files.iter_mut().filter(|f| f.id == tab).for_each(|f| f.reconnecting = false),
+            _ => {}
+        }
         self.connects.end(&attempt.keys);
         self.attempts.finish(&attempt.keys);
         for (host, port) in &attempt.keys {
@@ -419,11 +491,7 @@ impl Workspace {
         }
     }
 
-    fn banner(&mut self, name: &str, msg: String) {
-        self.open_error = Some((format!("Can't open {name}"), msg));
-    }
-
-    fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         // tokio output -> bounded std mpsc, so a slow parser blocks this thread
         // and backpressure reaches the engine. Dropping `tx` when the remote
         // closes ends the parser thread, and the view shows "[process exited]".
@@ -466,15 +534,41 @@ impl Workspace {
             v
         });
         window.focus(&view.focus_handle(cx));
-        self.sessions.push(TermSession {
-            name: target.name.clone(),
-            view,
-            ssh_id: info.id,
-            profile_font: size,
-            find: None,
-            profile_id: target.id.clone(),
+        // The view only says it ended by drawing; this turns that into a state the
+        // workspace shows. Cheap: one flag read per redraw, a notify only on the change.
+        let id = info.id.clone();
+        let _watch = cx.observe(&view, move |this, view, cx| {
+            if view.read(cx).exited()
+                && let Some(s) = this.sessions.iter_mut().find(|s| s.ssh_id == id && !s.ended)
+            {
+                s.ended = true;
+                cx.notify();
+            }
         });
-        self.active_session = self.sessions.len() - 1;
+        let replace = match kind {
+            ConnectKind::Terminal { replace: Some(tab) } => self.sessions.iter().position(|s| s.tab == tab),
+            _ => None,
+        };
+        let tab = replace.map(|ix| self.sessions[ix].tab).unwrap_or_else(|| {
+            self.next_term_id += 1;
+            self.next_term_id
+        });
+        let new = TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None, profile_id: target.id.clone(), tab, ended: false, reconnect_error: None, reconnecting: false, _watch };
+        match replace {
+            // Reconnect: the new session takes the old one's place, in its split too.
+            Some(ix) => {
+                let old = std::mem::replace(&mut self.sessions[ix], new);
+                self.groups.rename(&old.ssh_id, &self.sessions[ix].ssh_id);
+                lock(&self.typing).remove(&old.ssh_id);
+                self.sync_typing();
+                disconnect(old.ssh_id);
+                self.active_session = ix;
+            }
+            None => {
+                self.sessions.push(new);
+                self.active_session = self.sessions.len() - 1;
+            }
+        }
         self.view = View::Terminals;
         cx.notify();
     }

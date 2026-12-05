@@ -36,6 +36,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// An ended session connects again in its own tab and pane.
+    pub(crate) fn reconnect_session(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.tab == tab) else { return };
+        s.reconnect_error = None;
+        s.reconnecting = true;
+        let s = &*s;
+        match profile_for(&s.profile_id, &self.profiles).cloned() {
+            Some(profile) => self.connect_profile_as(profile, session::ConnectKind::Terminal { replace: Some(tab) }, window, cx),
+            None => {
+                self.open_error = Some(("Cannot reconnect".into(), "The profile no longer exists.".into()));
+                cx.notify();
+            }
+        }
+    }
+
     /// Closes every session of workspace `group`.
     fn close_group(&mut self, group: u64, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<String> = self.groups.get(group).map(|g| g.root.ids().into_iter().map(String::from).collect()).unwrap_or_default();
@@ -105,6 +120,9 @@ impl Workspace {
 
     fn session_row(&self, ix: usize, s: &super::TermSession, p: &'static Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tile = ui::side_panel_tile(p, ("session", ix), Icon::Terminal, s.name.clone(), None, ix == self.active_session)
+            .when(s.ended, |t| {
+                t.child(div().flex_1()).child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(p.danger))).tooltip(ui::tooltip("Disconnected".into()))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.active_session = ix;
                 window.focus(&this.sessions[ix].view.focus_handle(cx));

@@ -44,7 +44,7 @@ pub fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile>
     profiles.iter().find(|p| p.id == id)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
     Profiles,
     Terminals,
@@ -65,6 +65,15 @@ pub struct TermSession {
     pub(crate) find: Option<find_bar::FindBar>,
     /// Profile this tab was opened from; Duplicate reconnects to it.
     pub(crate) profile_id: String,
+    /// Stays the same when Reconnect swaps the session under it.
+    pub(crate) tab: u64,
+    /// The shell ended or the connection dropped: the pane offers Reconnect.
+    pub(crate) ended: bool,
+    /// Why the last Reconnect failed, the error with the host left out.
+    pub(crate) reconnect_error: Option<String>,
+    /// A Reconnect is under way: the Disconnected bar steps aside until it ends.
+    pub(crate) reconnecting: bool,
+    pub(crate) _watch: gpui::Subscription,
 }
 
 /// One SFTP connection's tab.
@@ -79,6 +88,10 @@ pub struct FilesTab {
     pub focused_remote: bool,
     /// The remote session is gone: the remote pane offers Reconnect.
     pub lost: bool,
+    /// Why the last Reconnect failed, the error with the host left out.
+    pub reconnect_error: Option<String>,
+    /// A Reconnect is under way: the Connection lost screen steps aside until it ends.
+    pub reconnecting: bool,
     /// The last Open or upload result, shown by the actions.
     pub notice: Option<String>,
 }
@@ -117,10 +130,14 @@ pub struct Workspace {
     pub(crate) slider: opacity::Slider,
     /// Connects in progress, for the loading screen.
     pub(crate) connects: Connects,
+    /// Reconnects waiting for another connect to the same server to end;
+    /// they start by themselves then. (profile, kind, every hop's host and port)
+    pub(crate) queued_connects: Vec<crate::features::ssh::session::Queued>,
     pub(crate) connect_focus: FocusHandle,
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
     pub(crate) next_files_id: u64,
+    pub(crate) next_term_id: u64,
     pub(crate) queue: transfers::Queue,
     /// Files view dialogs, first one shown; the rest wait their turn.
     pub(crate) file_dialogs: Vec<sftp::FileDialog>,
@@ -146,6 +163,8 @@ pub struct Workspace {
     toast_made: u64,
     /// (title, detail) of the last failed open.
     pub(crate) open_error: Option<(String, String)>,
+    /// The last connect that failed, shown as a card with Try again.
+    pub(crate) connect_failed: Option<crate::features::ssh::session::ConnectFailed>,
     pub(crate) attempts: Attempts,
     /// The open connect dialog, if any.
     pub(crate) asking: Option<Asking>,
@@ -204,10 +223,12 @@ impl Workspace {
             opacity,
             slider: Default::default(),
             connects: Connects::default(),
+            queued_connects: Vec::new(),
             connect_focus: cx.focus_handle(),
             files: Vec::new(),
             active_files: 0,
             next_files_id: 0,
+            next_term_id: 0,
             queue: transfers::Queue::default(),
             file_dialogs: Vec::new(),
             file_menu: None,
@@ -223,6 +244,7 @@ impl Workspace {
             toast: None,
             toast_made: 0,
             open_error: None,
+            connect_failed: None,
             attempts: Attempts::default(),
             asking: None,
             dialog_focus: cx.focus_handle(),

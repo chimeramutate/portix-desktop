@@ -32,7 +32,8 @@ pub(super) fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<
         .children(tab.notice.clone().map(|n| div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(p.muted)).child(n)))
 }
 
-pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// `progress`: a Reconnect under way for this tab, shown in the remote pane.
+pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div>, p: &'static Palette, now: i64, cx: &mut Context<Workspace>) -> impl IntoElement {
     let id = tab.id;
     let pane = if remote { &tab.remote } else { &tab.local };
     let focused = tab.focused_remote == remote;
@@ -166,17 +167,56 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
     .border_b_1()
     .border_color(rgb(p.border));
 
-    let body = if remote && tab.lost {
+    let body = if remote && tab.lost && tab.reconnecting {
         div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .children(progress.map(|row| div().w(px(380.)).max_w_full().child(row)))
+            .into_any_element()
+    } else if remote && tab.lost {
+        // The listing is gone with the session: one message, and the one way on.
+        // After a failed Reconnect the same place says why it failed instead.
+        let why = tab.reconnect_error.as_deref().map(crate::domain::ssh::connect::explain);
+        let (title, lead, hint, action) = match &why {
+            Some(w) => ("Couldn't reconnect", w.reason, w.hint, "Try again"),
+            None => (
+                "Connection lost",
+                "The server stopped answering.",
+                "Transfers to or from it were stopped. Your local files are untouched.",
+                "Reconnect",
+            ),
+        };
+        div()
+            .flex_1()
             .flex()
             .flex_col()
             .items_center()
-            .gap_3()
-            .pt_8()
-            .child(div().text_sm().child("Connection lost"))
-            .child(button(p, ("reconnect", id as usize), "Reconnect", true).on_click(cx.listener(
-                move |this, _, window, cx| this.reconnect_files(id, window, cx),
-            )))
+            .justify_center()
+            .px_6()
+            .child(
+                div()
+                    .max_w(px(340.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(8.)).rounded_full().bg(rgb(p.danger)))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
+                    )
+                    .child(div().mt_3().text_sm().child(lead))
+                    .child(div().mt_1().text_sm().text_color(rgb(p.muted)).child(hint))
+                    .child(div().mt_5().child(button(p, ("reconnect", id as usize), action, true).on_click(cx.listener(
+                        move |this, _, window, cx| this.reconnect_files(id, window, cx),
+                    )))),
+            )
             .into_any_element()
     } else {
         // ponytail: every row is an element; switch to uniform_list if huge folders get slow.
@@ -280,6 +320,6 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
         })
         .child(header)
         .child(find_box)
-        .child(column_heads)
+        .when(!(remote && tab.lost), |d| d.child(column_heads))
         .child(body)
 }

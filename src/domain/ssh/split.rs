@@ -46,6 +46,15 @@ impl Split {
         }
     }
 
+    /// Puts `new` in the pane of `old`.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        match self {
+            Split::Leaf(id) if id == old => *id = new.to_owned(),
+            Split::Leaf(_) => {}
+            Split::Branch { children, .. } => children.iter_mut().for_each(|c| c.rename(old, new)),
+        }
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.ids().contains(&id)
     }
@@ -148,6 +157,11 @@ impl Groups {
         self.list.iter().find(|g| g.id == group)
     }
 
+    /// A reconnected session keeps its pane.
+    pub fn rename(&mut self, old: &str, new: &str) {
+        self.list.iter_mut().for_each(|g| g.root.rename(old, new));
+    }
+
     /// Takes session `id` out of every group; a group of one dissolves.
     pub fn remove(&mut self, id: &str) {
         for g in &mut self.list {
@@ -192,6 +206,15 @@ mod tests {
 
     fn leaf(id: &str) -> Split {
         Split::Leaf(id.into())
+    }
+
+    #[test]
+    fn a_reconnected_session_keeps_its_pane() {
+        let mut g = Groups::default();
+        g.split("a", "b", Side::Right);
+        g.rename("b", "c");
+        assert_eq!(g.list[0].root.ids(), ["a", "c"]);
+        assert!(g.of("b").is_none());
     }
 
     #[test]
