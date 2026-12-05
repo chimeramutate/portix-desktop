@@ -209,7 +209,7 @@ impl Workspace {
                 }
             }))
             .children(header)
-            .child(div().flex_1().min_h_0().child(find_bar::pane_body(s, p, cx)))
+            .child(div().flex_1().min_h_0().relative().child(find_bar::pane_body(s, p, cx)).when(s.ended, |d| d.child(ended_bar(s, p, cx))))
             .children(zones)
             .into_any_element()
     }
@@ -287,3 +287,49 @@ fn drop_zone(target: &str, side: Side, p: &'static Palette, cx: &mut Context<Wor
     zone.drag_over::<DraggedSession>(move |s, _, _, _| s.bg(ui::alpha(p.accent, 0.34)).border_2().border_color(rgb(p.accent)))
         .on_drop(cx.listener(move |this, d: &DraggedSession, window, cx| this.split_sessions(&target, &d.id, side, window, cx)))
 }
+
+/// Over the bottom of an ended session, where the terminal says "[process exited]":
+/// what happened, and the two ways on. What it printed stays readable above.
+fn ended_bar(s: &crate::workspace::TermSession, p: &'static Palette, cx: &mut Context<Workspace>) -> AnyElement {
+    let (tab, ssh_id) = (s.tab, s.ssh_id.clone());
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.surface))
+        .text_color(rgb(p.text))
+        // The terminal under it must not take these clicks.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(p.danger)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(160.))
+                .flex()
+                .flex_col()
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Disconnected"))
+                .child(div().text_xs().text_color(rgb(p.muted)).child(format!("The session to {} ended. Its output stays above.", s.name))),
+        )
+        .child(
+            crate::ui::form_widgets::button(p, ("ended-close", tab as usize), "Close", false).on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(ix) = this.sessions.iter().position(|s| s.ssh_id == ssh_id) {
+                    this.close_session(ix, window, cx);
+                }
+            })),
+        )
+        .child(
+            crate::ui::form_widgets::button(p, ("ended-reconnect", tab as usize), "Reconnect", true)
+                .on_click(cx.listener(move |this, _, window, cx| this.reconnect_session(tab, window, cx))),
+        )
+        .into_any_element()
+}
+

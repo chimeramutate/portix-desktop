@@ -167,16 +167,34 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
     .border_color(rgb(p.border));
 
     let body = if remote && tab.lost {
+        // The listing is gone with the session: say so plainly, and the one way on.
         div()
+            .flex_1()
             .flex()
             .flex_col()
             .items_center()
-            .gap_3()
-            .pt_8()
-            .child(div().text_sm().child("Connection lost"))
-            .child(button(p, ("reconnect", id as usize), "Reconnect", true).on_click(cx.listener(
+            .justify_center()
+            .gap_2()
+            .px_6()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(p.danger)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Connection lost")),
+            )
+            .child(
+                div()
+                    .max_w(px(320.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child("The server stopped answering. Transfers to or from it were stopped; your local files are untouched."),
+            )
+            .child(div().pt_2().child(button(p, ("reconnect", id as usize), "Reconnect", true).on_click(cx.listener(
                 move |this, _, window, cx| this.reconnect_files(id, window, cx),
-            )))
+            ))))
             .into_any_element()
     } else {
         // ponytail: every row is an element; switch to uniform_list if huge folders get slow.
@@ -280,6 +298,6 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, p: &'static Palette, now: 
         })
         .child(header)
         .child(find_box)
-        .child(column_heads)
+        .when(!(remote && tab.lost), |d| d.child(column_heads))
         .child(body)
 }

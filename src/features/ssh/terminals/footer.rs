@@ -117,7 +117,7 @@ impl Workspace {
     /// Called every render; only acts when the wanted session changed.
     pub(crate) fn sync_footer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want = match self.sessions.get(self.active_session) {
-            Some(s) if self.view == View::Terminals => Some(s.ssh_id.clone()),
+            Some(s) if self.view == View::Terminals && !s.ended => Some(s.ssh_id.clone()),
             _ => None,
         };
         if want == self.polled {
@@ -199,8 +199,12 @@ pub fn footer(f: &Footer, p: &Palette, trailing: impl IntoElement) -> impl IntoE
         .bg(rgb(p.bg))
         .text_color(rgb(p.text));
     let bar = match f {
-        Footer::Unavailable => bar.child(div().text_color(rgb(p.amber)).child("System info unavailable")),
-        Footer::Loading => bar.child(div().text_color(rgb(p.muted)).child("--")),
+        // Nothing to show (loading, no answer, or disconnected): the same labels, no values,
+        // so the bar keeps its shape instead of turning into a warning.
+        Footer::Unavailable | Footer::Loading => {
+            let blank = |label: &'static str| div().flex().items_center().gap_2().child(label).child("\u{2014}");
+            bar.text_color(rgb(p.muted)).child("\u{2014}").child(blank("Up")).child(blank("Memory")).child(blank("Disk"))
+        }
         Footer::Ready(s) => {
             let os = s.os.split_whitespace().next().unwrap_or("--").to_string();
             bar.child(os)

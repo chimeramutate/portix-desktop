@@ -130,12 +130,7 @@ impl Workspace {
             if task.await.unwrap_or(true) {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
-                if let Some(t) = this.files.iter_mut().find(|t| t.id == tab && t.sftp_id == sftp_id) {
-                    t.lost = true;
-                    cx.notify();
-                }
-            });
+            let _ = this.update_in(cx, |this, window, cx| this.files_lost(tab, &sftp_id, window, cx));
         })
         .detach();
     }

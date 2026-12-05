@@ -27,7 +27,8 @@ use crate::workspace::{TermSession, View, Workspace, font_size};
 /// What a connect opens once it succeeds.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ConnectKind {
-    Terminal,
+    /// `replace` is the `TermSession.tab` an ended session Reconnect swaps.
+    Terminal { replace: Option<u64> },
     /// `reconnect` is the `FilesTab.id` whose session this one replaces;
     /// `from` is a tab whose folders a duplicate opens at.
     Sftp { reconnect: Option<u64>, from: Option<u64> },
@@ -86,7 +87,7 @@ type ConnectResult = Result<Result<Opened, PortixError>, tokio::task::JoinError>
 
 impl Workspace {
     pub(crate) fn connect_profile(&mut self, target: Profile, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect_profile_as(target, ConnectKind::Terminal, window, cx)
+        self.connect_profile_as(target, ConnectKind::Terminal { replace: None }, window, cx)
     }
 
     pub(crate) fn connect_profile_as(&mut self, target: Profile, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,7 +199,7 @@ impl Workspace {
                 ssh::trust_host_key(host, port, fingerprint)?;
             }
             match kind {
-                ConnectKind::Terminal => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
+                ConnectKind::Terminal { .. } => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
                 ConnectKind::Sftp { .. } => sftp::sftp_connect(profile).await.map(Opened::Sftp).map_err(sftp_error),
             }
         });
@@ -256,7 +257,7 @@ impl Workspace {
                     .detach();
                 }
                 return match opened {
-                    Opened::Terminal(info, io) => self.open_terminal(&attempt.target, info, io, window, cx),
+                    Opened::Terminal(info, io) => self.open_terminal(&attempt.target, info, io, attempt.kind, window, cx),
                     Opened::Sftp(id) => self.open_files(&attempt.target, id, attempt.kind, window, cx),
                 };
             }
@@ -423,7 +424,7 @@ impl Workspace {
         self.open_error = Some((format!("Can't open {name}"), msg));
     }
 
-    fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_terminal(&mut self, target: &Profile, info: SessionInfo, io: SessionIo, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         // tokio output -> bounded std mpsc, so a slow parser blocks this thread
         // and backpressure reaches the engine. Dropping `tx` when the remote
         // closes ends the parser thread, and the view shows "[process exited]".
@@ -466,15 +467,41 @@ impl Workspace {
             v
         });
         window.focus(&view.focus_handle(cx));
-        self.sessions.push(TermSession {
-            name: target.name.clone(),
-            view,
-            ssh_id: info.id,
-            profile_font: size,
-            find: None,
-            profile_id: target.id.clone(),
+        // The view only says it ended by drawing; this turns that into a state the
+        // workspace shows. Cheap: one flag read per redraw, a notify only on the change.
+        let id = info.id.clone();
+        let _watch = cx.observe(&view, move |this, view, cx| {
+            if view.read(cx).exited()
+                && let Some(s) = this.sessions.iter_mut().find(|s| s.ssh_id == id && !s.ended)
+            {
+                s.ended = true;
+                cx.notify();
+            }
         });
-        self.active_session = self.sessions.len() - 1;
+        let replace = match kind {
+            ConnectKind::Terminal { replace: Some(tab) } => self.sessions.iter().position(|s| s.tab == tab),
+            _ => None,
+        };
+        let tab = replace.map(|ix| self.sessions[ix].tab).unwrap_or_else(|| {
+            self.next_term_id += 1;
+            self.next_term_id
+        });
+        let new = TermSession { name: target.name.clone(), view, ssh_id: info.id, profile_font: size, find: None, profile_id: target.id.clone(), tab, ended: false, _watch };
+        match replace {
+            // Reconnect: the new session takes the old one's place, in its split too.
+            Some(ix) => {
+                let old = std::mem::replace(&mut self.sessions[ix], new);
+                self.groups.rename(&old.ssh_id, &self.sessions[ix].ssh_id);
+                lock(&self.typing).remove(&old.ssh_id);
+                self.sync_typing();
+                disconnect(old.ssh_id);
+                self.active_session = ix;
+            }
+            None => {
+                self.sessions.push(new);
+                self.active_session = self.sessions.len() - 1;
+            }
+        }
         self.view = View::Terminals;
         cx.notify();
     }

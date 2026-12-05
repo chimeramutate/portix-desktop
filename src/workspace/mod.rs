@@ -65,6 +65,11 @@ pub struct TermSession {
     pub(crate) find: Option<find_bar::FindBar>,
     /// Profile this tab was opened from; Duplicate reconnects to it.
     pub(crate) profile_id: String,
+    /// Stays the same when Reconnect swaps the session under it.
+    pub(crate) tab: u64,
+    /// The shell ended or the connection dropped: the pane offers Reconnect.
+    pub(crate) ended: bool,
+    pub(crate) _watch: gpui::Subscription,
 }
 
 /// One SFTP connection's tab.
@@ -121,6 +126,7 @@ pub struct Workspace {
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
     pub(crate) next_files_id: u64,
+    pub(crate) next_term_id: u64,
     pub(crate) queue: transfers::Queue,
     /// Files view dialogs, first one shown; the rest wait their turn.
     pub(crate) file_dialogs: Vec<sftp::FileDialog>,
@@ -208,6 +214,7 @@ impl Workspace {
             files: Vec::new(),
             active_files: 0,
             next_files_id: 0,
+            next_term_id: 0,
             queue: transfers::Queue::default(),
             file_dialogs: Vec::new(),
             file_menu: None,
