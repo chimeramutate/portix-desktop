@@ -116,7 +116,38 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
 
 /// What find searches in a log: the text, or each line's message.
 fn log_text(text: &str, lines: &[LogLine]) -> String {
-    if lines.is_empty() { text.to_owned() } else { lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") }
+    if lines.is_empty() { text_rows(text).join("\n") } else { lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n") }
+}
+
+/// Plain log text as shown: a row per line, a very long line cut into rows
+/// of `CHUNK` bytes so each stays quick to lay out. Copy all copies the text.
+const CHUNK: usize = 2000;
+fn text_rows(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for mut line in text.lines() {
+        while line.len() > CHUNK {
+            let mut at = CHUNK;
+            while !line.is_char_boundary(at) {
+                at -= 1;
+            }
+            let (row, rest) = line.split_at(at);
+            out.push(row);
+            line = rest;
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// A date and time typed in local time, `2026-12-05 15:04` (seconds and a
+/// `T` optional), as RFC 3339 with this computer's offset; else as typed.
+fn local_to_rfc3339(typed: &str) -> String {
+    let t = typed.trim().replacen('T', " ", 1);
+    ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
+        .iter()
+        .find_map(|f| chrono::NaiveDateTime::parse_from_str(&t, f).ok())
+        .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
+        .map_or_else(|| typed.to_owned(), |d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
 
 /// A log line's time: an RFC 3339 one in local time with its day,
@@ -570,15 +601,16 @@ impl Workspace {
             }
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
             Node::Form { id, fields, submit } => {
-                let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
+                let inputs: Vec<(String, bool, bool, Entity<TextInput>)> = fields
                     .iter()
-                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
+                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, f.time, i.clone())))
                     .collect();
                 let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
                 let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let mut values = serde_json::Map::new();
-                    for (name, secret, input) in &send {
-                        values.insert(name.clone(), input.read(cx).text().into());
+                    for (name, secret, time, input) in &send {
+                        let text = input.read(cx).text();
+                        values.insert(name.clone(), if *time { local_to_rfc3339(&text) } else { text }.into());
                         if *secret {
                             input.update(cx, |i, _| i.clear());
                         }
@@ -591,7 +623,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
+                    .children(fields.iter().zip(inputs).map(|(f, (_, _, _, input))| {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
                         field(p, &shown, input.into_any_element())
                     }))
@@ -601,7 +633,7 @@ impl Workspace {
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, columns, .. } => self.log(key, text, lines, columns, p, cx),
+            Node::Log { text, lines, columns, follow } => self.log(key, text, lines, columns, follow.is_some(), p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
@@ -985,7 +1017,8 @@ impl Workspace {
 
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
@@ -993,7 +1026,7 @@ impl Workspace {
         let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
         // Plain text has only messages.
         let rows: Rc<Vec<LogLine>> = Rc::new(if lines.is_empty() {
-            text.lines().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
+            text_rows(text).into_iter().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
         } else {
             lines.iter().map(|l| LogLine { time: local_time(&l.time), ..l.clone() }).collect()
         });
@@ -1007,6 +1040,10 @@ impl Workspace {
                     s.handle.splice(old..old, count_lines - old);
                 } else {
                     s.handle.reset(count_lines);
+                    // A text that does not grow reads from its start.
+                    if !live && lines.is_empty() {
+                        s.handle.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                    }
                 }
                 *s.first.borrow_mut() = first;
                 s.lines.set(count_lines);
@@ -1039,6 +1076,7 @@ impl Workspace {
         };
         let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
         let (copy_key, copy_lines) = (key.clone(), rows.clone());
+        let whole = lines.is_empty().then(|| text.to_owned());
         let copied = pages.copied.get(key).cloned().unwrap_or_default();
         let bar = div()
             .key_context("FindBar")
@@ -1078,9 +1116,12 @@ impl Workspace {
             )
             .child(div().flex_1().min_w_0().text_right().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }))
             .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let all: Vec<String> = copy_lines.iter().map(copy_line).collect();
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.join("\n")));
-                this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {} lines", all.len()));
+                let (all, n) = match &whole {
+                    Some(t) => (t.clone(), t.lines().count()),
+                    None => (copy_lines.iter().map(copy_line).collect::<Vec<_>>().join("\n"), copy_lines.len()),
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all));
+                this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {n} lines"));
                 cx.notify();
             })));
         // Columns: time, level, source, message. Only the lines in view are drawn.
@@ -1184,6 +1225,24 @@ impl Workspace {
                         }
                     })
                 }))
+                // A line the extension cut short: it shows the whole line when asked.
+                .when(!line.open.is_empty(), |d| {
+                    let (this_open, k_open, open) = (this.clone(), list_key.clone(), line.open.clone());
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(3.))
+                            .font_family(".SystemUIFont")
+                            .text_color(rgb(p.accent))
+                            .hover(|h| h.bg(rgb(p.selected)))
+                            .child("Show all")
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx: &mut gpui::App| {
+                                cx.stop_propagation();
+                                let _ = this_open.update(cx, |this, cx| this.extension_call(k_open.clone(), Some((open.clone(), String::new())), cx));
+                            }),
+                    )
+                })
                 // Press and drag within a line's text to pick some of it, or across
                 // lines (or Shift+click) to pick them; letting go copies what is
                 // picked, the whole line for a plain click.
@@ -1315,7 +1374,7 @@ mod tests {
         assert_eq!(t, want);
         assert_eq!(t.len(), "Tue 01 Dec 2026 10:23:48.813".len());
         assert_eq!(local_time("12-04 10:00"), "12-04 10:00", "other text stays as it is");
-        let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error) };
+        let l = LogLine { time: "x".into(), level: "ERROR".into(), source: "web-1/web".into(), text: "db down".into(), status: Some(Status::Error), ..LogLine::default() };
         assert_eq!(copy_line(&l), "x\tERROR\tweb-1/web\tdb down");
         assert_eq!(copy_line(&LogLine { time: "x".into(), text: "t".into(), ..LogLine::default() }), "x\t\t\tt", "an empty column keeps its place");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
@@ -1333,7 +1392,7 @@ mod tests {
 
     #[test]
     fn a_log_pick_copies_text_a_line_or_lines() {
-        let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None };
+        let l = |t: &str| LogLine { time: String::new(), level: "INFO".into(), source: String::new(), text: t.into(), status: None, ..LogLine::default() };
         let lines = [l("connected to db"), l("ready")];
         assert_eq!(picked_text(&lines, (0, 12), (0, 3)), ("nected to".to_owned(), "Copied 9 characters".to_owned()), "backwards drags work");
         assert_eq!(picked_text(&lines, (0, 4), (0, 4)).0, "\tINFO\t\tconnected to db", "a click copies the line");
@@ -1346,5 +1405,28 @@ mod tests {
         let p = &ui::DARK;
         assert_eq!(status_color(p, Status::Error), p.danger);
         assert_ne!(status_color(p, Status::Ok), status_color(p, Status::Warning));
+    }
+
+    #[test]
+    fn long_text_lines_show_in_rows_and_find_sees_the_same_rows() {
+        let long = "é".repeat(1500);
+        let text = format!("a\n{long}\nb");
+        let rows = text_rows(&text);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.len() <= CHUNK));
+        assert_eq!(rows[1..3].concat(), long, "cut at a character's edge, nothing lost");
+        assert_eq!(find::find_in(&log_text(&text, &[]), "b")[0].0, 3);
+    }
+
+    #[test]
+    fn a_typed_local_time_goes_with_its_offset() {
+        for typed in ["2026-12-05 15:04", "2026-12-05T15:04:09", " 2026-12-05 15:04:00 "] {
+            let sent = local_to_rfc3339(typed);
+            let back = chrono::DateTime::parse_from_rfc3339(&sent).unwrap().with_timezone(&chrono::Local);
+            assert_eq!(back.format("%Y-%m-%d %H:%M").to_string(), "2026-12-05 15:04", "{typed} -> {sent}");
+        }
+        for typed in ["2026-12-05T08:04:00Z", "", "yesterday"] {
+            assert_eq!(local_to_rfc3339(typed), typed);
+        }
     }
 }
