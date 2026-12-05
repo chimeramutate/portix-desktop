@@ -424,7 +424,8 @@ fn dropdown_in(
                     .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| on_toggle(w, cx));
                 d.relative()
                     .child(deferred(cover).with_priority(1))
-                    .child(deferred(panel.absolute().top_full().left_0().right_0().mt_1().occlude().shadow_lg()).with_priority(2))
+                    // As wide as the button at least, wider for long options, so a long name reads whole.
+                    .child(deferred(panel.absolute().top_full().left_0().min_w_full().max_w(px(560.)).mt_1().occlude().shadow_lg()).with_priority(2))
             } else {
                 d.child(panel)
             }
