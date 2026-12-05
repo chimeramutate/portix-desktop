@@ -8,6 +8,7 @@ use gpui::{AnyElement, Context, FontWeight, Focusable, MouseButton, MouseMoveEve
 
 use crate::app::actions::DialogCancel;
 use crate::infra::settings;
+use crate::ui::form_widgets::checkbox;
 use crate::ui::icons::{Glyph, glyph};
 use crate::workspace::Workspace;
 
@@ -44,6 +45,28 @@ impl Workspace {
             self.open_error = Some(("Theme not saved".into(), e));
         }
         cx.notify();
+    }
+
+    fn set_option_as_meta(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.option_as_meta = on;
+        for s in &self.sessions {
+            s.view.update(cx, |v, _| v.set_option_as_meta(on));
+        }
+        if let Err(e) = settings::set(&settings::path(&self.store), settings::OPTION_AS_META, if on { "true" } else { "false" }) {
+            self.open_error = Some(("Setting not saved".into(), e));
+        }
+        cx.notify();
+    }
+
+    /// macOS: whether Option is Meta for the shell (Alt+B, Alt+F, Meta in
+    /// Emacs and Vim) or types the characters it composes.
+    fn option_meta_row(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = cx.entity();
+        let on = self.option_as_meta;
+        checkbox(p, "option-as-meta", "Use Option as Meta key", on, move |_, cx| {
+            ws.update(cx, |this, cx| this.set_option_as_meta(!on, cx))
+        })
+        .tooltip(ui::tooltip("Option+B sends Esc B to the shell instead of typing \u{222b}".into()))
     }
 
     /// The footer button that opens the picker.
@@ -131,6 +154,7 @@ impl Workspace {
                     .child(close),
             )
             .child(div().px_3().py_2().child(self.opacity_row(p, cx)))
+            .when(cfg!(target_os = "macos"), |d| d.child(div().px_3().pb_2().child(self.option_meta_row(p, cx))))
             .child(div().h(px(1.)).flex_none().bg(rgb(p.border)))
             .child(div().id("theme-list").flex_1().min_h_0().overflow_y_scroll().p_1().flex().flex_col().children(dark).children(light).children(from_extensions));
         Some(

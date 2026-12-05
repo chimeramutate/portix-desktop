@@ -128,6 +128,8 @@ pub struct Workspace {
     /// Terminal background opacity; below 1 the window blurs what is behind it.
     pub(crate) opacity: f32,
     pub(crate) slider: opacity::Slider,
+    /// macOS: Option+key reaches the shell as Meta (ESC + key).
+    pub(crate) option_as_meta: bool,
     /// Connects in progress, for the loading screen.
     pub(crate) connects: Connects,
     /// Reconnects waiting for another connect to the same server to end;
@@ -195,6 +197,7 @@ impl Workspace {
             settings::get(&settings::path(&store), settings::TERMINAL_OPACITY).and_then(|s| s.parse().ok()).unwrap_or(1.),
         );
         window.set_background_appearance(opacity::appearance(opacity));
+        let option_as_meta = settings::get(&settings::path(&store), settings::OPTION_AS_META).as_deref() != Some("false");
         let layout = Layout::from_setting(settings::get(&settings::path(&store), settings::PROFILE_VIEW).as_deref());
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
@@ -221,6 +224,7 @@ impl Workspace {
             theme,
             theme_picker: false,
             opacity,
+            option_as_meta,
             slider: Default::default(),
             connects: Connects::default(),
             queued_connects: Vec::new(),

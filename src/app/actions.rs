@@ -13,8 +13,36 @@ actions!(
     ]
 );
 
+#[cfg(target_os = "macos")]
+const TERM_FIND: &str = "cmd-f";
+#[cfg(not(target_os = "macos"))]
+const TERM_FIND: &str = "ctrl-shift-f";
+#[cfg(target_os = "macos")]
+const TERM_BROADCAST: &str = "cmd-b";
+#[cfg(not(target_os = "macos"))]
+const TERM_BROADCAST: &str = "ctrl-shift-b";
+
+/// Window keys. Off macOS there is no Hide, and Ctrl+Q, Ctrl+H and Ctrl+M are
+/// keys the shell needs (XON, backspace, enter).
+#[cfg(target_os = "macos")]
+fn window_keys() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_keys() -> Vec<KeyBinding> {
+    vec![KeyBinding::new("ctrl-shift-q", Quit, None), KeyBinding::new("f11", ToggleFullScreen, None)]
+}
+
 /// Key bindings, by the key context they apply in.
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(window_keys());
     cx.bind_keys([
         KeyBinding::new("left", Left, Some("ProfileGrid")),
         KeyBinding::new("right", Right, Some("ProfileGrid")),
@@ -23,9 +51,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Open, Some("ProfileGrid")),
         KeyBinding::new("tab", Tab, Some("!Terminal")),
         KeyBinding::new("shift-tab", TabPrev, Some("!Terminal")),
-        KeyBinding::new("secondary-f", Find, Some("Terminal")),
-        KeyBinding::new("secondary-f", Find, Some("Workspace")),
-        KeyBinding::new("secondary-b", Broadcast, Some("Terminal")),
+        // Off macOS, Ctrl+F and Ctrl+B belong to the shell (less, vim, tmux,
+        // readline), so the terminal's own find and broadcast take Shift too.
+        KeyBinding::new(TERM_FIND, Find, Some("Terminal")),
+        KeyBinding::new("secondary-f", Find, Some("Workspace && !Terminal")),
+        KeyBinding::new(TERM_BROADCAST, Broadcast, Some("Terminal")),
         KeyBinding::new("secondary-=", ZoomIn, Some("Terminal")),
         KeyBinding::new("secondary--", ZoomOut, Some("Terminal")),
         KeyBinding::new("secondary-0", ZoomReset, Some("Terminal")),
@@ -35,11 +65,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", PathGo, Some("PathBar")),
         KeyBinding::new("enter", PathGo, Some("FindBox")),
         KeyBinding::new("escape", FindClose, Some("FindBox")),
-        KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("secondary-h", Hide, None),
-        KeyBinding::new("alt-secondary-h", HideOthers, None),
-        KeyBinding::new("secondary-m", Minimize, None),
-        KeyBinding::new("ctrl-secondary-f", ToggleFullScreen, None),
         KeyBinding::new("enter", DialogConfirm, Some("Dialog")),
         KeyBinding::new("escape", DialogCancel, Some("Dialog")),
         KeyBinding::new("enter", DialogConfirm, Some("FileDialog")),
