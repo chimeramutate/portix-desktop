@@ -130,6 +130,9 @@ pub struct Workspace {
     pub(crate) slider: opacity::Slider,
     /// Connects in progress, for the loading screen.
     pub(crate) connects: Connects,
+    /// Reconnects waiting for another connect to the same server to end;
+    /// they start by themselves then. (profile, kind, every hop's host and port)
+    pub(crate) queued_connects: Vec<crate::features::ssh::session::Queued>,
     pub(crate) connect_focus: FocusHandle,
     pub(crate) files: Vec<FilesTab>,
     pub(crate) active_files: usize,
@@ -220,6 +223,7 @@ impl Workspace {
             opacity,
             slider: Default::default(),
             connects: Connects::default(),
+            queued_connects: Vec::new(),
             connect_focus: cx.focus_handle(),
             files: Vec::new(),
             active_files: 0,

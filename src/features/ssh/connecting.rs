@@ -168,8 +168,9 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let more = this
-                    .update(cx, |this, cx| {
-                        let more = !this.connects.list.is_empty();
+                    .update_in(cx, |this, window, cx| {
+                        this.start_queued(window, cx);
+                        let more = !this.connects.list.is_empty() || !this.queued_connects.is_empty();
                         this.connects.ticking = more;
                         cx.notify();
                         more
@@ -183,13 +184,44 @@ impl Workspace {
         .detach();
     }
 
+    /// Starts the queued Reconnects whose server is free again.
+    fn start_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab closed while it waited takes its Reconnect with it.
+        let view = self.view;
+        let open = |ws: &Self, kind| match crate::features::ssh::session::place_of(kind, view) {
+            Place::Terminal(tab) => ws.sessions.iter().any(|s| s.tab == tab),
+            Place::Files(tab) => ws.files.iter().any(|f| f.id == tab),
+            Place::View(_) => true,
+        };
+        let queued: Vec<_> = std::mem::take(&mut self.queued_connects).into_iter().filter(|(_, k, _)| open(self, *k)).collect();
+        let (ready, wait): (Vec<_>, Vec<_>) = queued.into_iter().partition(|(_, _, keys)| !self.attempts.busy(keys));
+        self.queued_connects = wait;
+        for (profile, kind, _) in ready {
+            self.connect_profile_as(profile, kind, window, cx);
+        }
+    }
+
+    /// Drops a queued Reconnect: its tab shows its Disconnected state again.
+    fn cancel_queued(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.queued_connects.retain(|(_, k, _)| crate::features::ssh::session::place_of(*k, self.view) != place);
+        self.unmark_reconnecting(place);
+        cx.notify();
+    }
+
+    fn unmark_reconnecting(&mut self, place: Place) {
+        match place {
+            Place::Terminal(tab) => self.sessions.iter_mut().filter(|s| s.tab == tab).for_each(|s| s.reconnecting = false),
+            Place::Files(tab) => self.files.iter_mut().filter(|f| f.id == tab).for_each(|f| f.reconnecting = false),
+            Place::View(_) => {}
+        }
+    }
+
     fn cancel_connect(&mut self, keys: Keys, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.connects.list.iter().find(|c| c.keys == keys).map(|c| c.place);
         self.connects.cancel(&keys);
         // A cancelled Reconnect hands its tab back at once, not when the result comes.
         match place {
-            Some(Place::Terminal(tab)) => self.sessions.iter_mut().filter(|s| s.tab == tab).for_each(|s| s.reconnecting = false),
-            Some(Place::Files(tab)) => self.files.iter_mut().filter(|f| f.id == tab).for_each(|f| f.reconnecting = false),
+            Some(place @ (Place::Terminal(_) | Place::Files(_))) => self.unmark_reconnecting(place),
             _ => window.focus(&self.grid_focus),
         }
         cx.notify();
@@ -198,6 +230,26 @@ impl Workspace {
     /// A Reconnect's progress inside its own tab: a turning ring, what it is
     /// doing and for how long, and Cancel. None once it ended.
     pub(crate) fn reconnect_progress(&self, place: Place, p: &'static Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let queued = self.queued_connects.iter().any(|(_, k, _)| crate::features::ssh::session::place_of(*k, self.view) == place);
+        if queued {
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_none().child(spinner("reconnect-wait", 18., p.muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Waiting to reconnect\u{2026}"))
+                            .child(div().text_xs().text_color(rgb(p.muted)).child("Another connect to this server is going. This one starts when it ends.")),
+                    )
+                    .child(button(p, "reconnect-wait-cancel", "Cancel", false).on_click(cx.listener(move |this, _, _, cx| this.cancel_queued(place, cx)))),
+            );
+        }
         let c = self.connects.at(place)?;
         let elapsed = c.started.elapsed();
         let slow = elapsed >= SLOW;

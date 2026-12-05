@@ -192,6 +192,11 @@ impl Attempts {
         Ok(())
     }
 
+    /// Some hop of `keys` is in a connect still going.
+    pub fn busy(&self, keys: &[(String, u16)]) -> bool {
+        keys.iter().any(|k| self.live.contains(k))
+    }
+
     /// True when the app is quitting: disconnect the new session at once.
     pub fn finish(&mut self, keys: &[(String, u16)]) -> bool {
         for k in keys {

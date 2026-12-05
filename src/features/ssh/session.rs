@@ -34,6 +34,18 @@ pub enum ConnectKind {
     Sftp { reconnect: Option<u64>, from: Option<u64> },
 }
 
+/// A Reconnect waiting its turn: the profile, its kind, every hop's host and port.
+pub(crate) type Queued = (Profile, ConnectKind, Vec<(String, u16)>);
+
+/// Where a connect of `kind`, started from `view`, shows its progress.
+pub(crate) fn place_of(kind: ConnectKind, view: View) -> Place {
+    match kind {
+        ConnectKind::Terminal { replace: Some(tab) } => Place::Terminal(tab),
+        ConnectKind::Sftp { reconnect: Some(tab), .. } => Place::Files(tab),
+        _ => Place::View(view),
+    }
+}
+
 /// A connect that failed: the profile to try again, and what went wrong.
 pub struct ConnectFailed {
     pub profile_id: String,
@@ -126,14 +138,18 @@ impl Workspace {
         // The engine keys pending host keys and prompts per hop, so a jump
         // host shared with a running attempt is refused too.
         if let Err(e) = self.attempts.begin(&keys) {
+            // A Reconnect waits its turn behind the other connect to this server,
+            // in its own tab, and starts when that one ends.
+            if !matches!(place_of(kind, self.view), Place::View(_)) {
+                self.queued_connects.retain(|(_, k, _)| *k != kind);
+                self.queued_connects.push((target, kind, keys));
+                self.tick_connects(window, cx);
+                return;
+            }
             return self.failed(&target, kind, self.view, e);
         }
         let via = target.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
-        let place = match kind {
-            ConnectKind::Terminal { replace: Some(tab) } => Place::Terminal(tab),
-            ConnectKind::Sftp { reconnect: Some(tab), .. } => Place::Files(tab),
-            _ => Place::View(self.view),
-        };
+        let place = place_of(kind, self.view);
         self.connects.begin(Connecting {
             keys: keys.clone(),
             place,
