@@ -51,6 +51,8 @@ pub struct Pane {
     pub find: Option<search::RemoteFind>,
     /// Bumped per remote search; only the newest result is kept.
     pub find_seq: u64,
+    /// The column the rows are sorted by, and whether it runs high to low.
+    pub sort: (files::SortBy, bool),
     _find_typed: gpui::Subscription,
 }
 
@@ -71,6 +73,7 @@ impl Pane {
             find_input,
             find: None,
             find_seq: 0,
+            sort: (files::SortBy::Name, false),
             _find_typed,
         }
     }
@@ -432,6 +435,14 @@ impl Workspace {
         }
     }
 
+
+    /// A click on a column head: that column, or the other way round if it already is.
+    fn sort_pane(&mut self, tab: u64, remote: bool, by: files::SortBy, cx: &mut Context<Self>) {
+        if let Some(pane) = self.pane_mut(tab, remote) {
+            pane.sort = if pane.sort.0 == by { (by, !pane.sort.1) } else { (by, by.starts_descending()) };
+            cx.notify();
+        }
+    }
 
     fn pane_mut(&mut self, tab: u64, remote: bool) -> Option<&mut Pane> {
         let t = self.files.iter_mut().find(|t| t.id == tab)?;

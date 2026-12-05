@@ -8,7 +8,6 @@ use gpui::{AnyElement, Context, FontWeight, Focusable, MouseButton, MouseMoveEve
 
 use crate::app::actions::DialogCancel;
 use crate::infra::settings;
-use crate::ui::form_widgets::INPUT_BORDER;
 use crate::ui::icons::{Glyph, glyph};
 use crate::workspace::Workspace;
 
@@ -63,28 +62,28 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Over the whole window while open; a click outside or Escape closes it.
+    /// A popover rising from the footer button at the bottom right; a click
+    /// outside or Escape closes it.
     pub(crate) fn theme_picker(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.theme_picker {
             return None;
         }
-        // Dark and light apart: a light theme is a different decision, not one more card.
-        // Built-in themes first, then those switched-on extensions add; ids keep cards apart.
+        // Dark and light apart: a light theme is a different decision, not one more row.
+        // Built-in themes first, then those switched-on extensions add; ids keep rows apart.
         let all: Vec<(usize, Theme)> = PRESETS.iter().copied().chain(self.extensions.themes.iter().copied()).enumerate().collect();
         let builtin = PRESETS.len();
         let group = |title: &'static str, keep: &dyn Fn(usize, &Theme) -> bool, cx: &mut Context<Self>| {
-            let cards = all
+            let rows = all
                 .iter()
                 .filter(|(i, t)| keep(*i, t))
-                .map(|&(i, t)| card(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx))))
+                .map(|&(i, t)| row(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx))))
                 .collect::<Vec<_>>();
-            (!cards.is_empty()).then(|| {
+            (!rows.is_empty()).then(|| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(title))
-                    .child(div().flex().flex_wrap().gap_3().children(cards))
+                    .child(div().px_2().pt_2().pb_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(title))
+                    .children(rows)
             })
         };
         let dark = group("Dark", &|i, t| i < builtin && !t.is_light(), cx);
@@ -92,22 +91,27 @@ impl Workspace {
         let from_extensions = group("From extensions", &|i, _| i >= builtin, cx);
         let close = div()
             .id("theme-close")
-            .px_2()
+            .size(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded(px(4.))
             .cursor_pointer()
             .text_color(rgb(p.muted))
-            .hover(|h| h.bg(rgb(p.surface_dark)))
+            .hover(|h| h.bg(rgb(p.surface_dark)).text_color(rgb(p.text)))
             .tooltip(ui::tooltip("Close (Esc)".into()))
             .child("\u{d7}")
             .on_click(cx.listener(|this, _, window, cx| this.close_theme_picker(window, cx)));
-        let sheet = div()
-            .id("theme-sheet")
-            .w(px(760.))
-            .max_h(relative(0.88))
-            .p_4()
+        let popover = div()
+            .id("theme-popover")
+            .absolute()
+            // Just above the footer, its right edge over the palette button.
+            .right(px(8.))
+            .bottom(px(36.))
+            .w(px(300.))
+            .max_h(relative(0.7))
             .flex()
             .flex_col()
-            .gap_3()
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(p.border))
@@ -120,13 +124,15 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Terminal theme"))
-                    .child(div().flex_1().text_sm().text_color(rgb(p.muted)).child(self.theme.name))
+                    .pl_3()
+                    .pr_2()
+                    .pt_2()
+                    .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Terminal theme"))
                     .child(close),
             )
-            .child(self.opacity_row(p, cx))
+            .child(div().px_3().py_2().child(self.opacity_row(p, cx)))
             .child(div().h(px(1.)).flex_none().bg(rgb(p.border)))
-            .child(div().id("theme-grid").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_4().children(dark).children(light).children(from_extensions));
+            .child(div().id("theme-list").flex_1().min_h_0().overflow_y_scroll().p_1().flex().flex_col().children(dark).children(light).children(from_extensions));
         Some(
             div()
                 .id("theme-overlay")
@@ -136,10 +142,6 @@ impl Workspace {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(ui::alpha(0x000000, 0.5))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_theme_picker(window, cx)))
                 // An opacity drag follows the mouse anywhere and is saved when it ends.
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
@@ -152,51 +154,44 @@ impl Workspace {
                         this.set_terminal_opacity(this.opacity, true, window, cx);
                     }
                 }))
-                .child(sheet)
+                .child(popover)
                 .into_any_element(),
         )
     }
 }
 
-/// A preset drawn in its own colors: a prompt, a listing, and its eight base colors.
-fn card(i: usize, t: &Theme, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
-    let c = |ix: usize| rgb(t.ansi[ix]);
-    let line = || div().flex().gap_1();
+/// One theme as a row: a chip in its own background with its colors, its name, and a check when chosen.
+fn row(i: usize, t: &Theme, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
+    let chip = div()
+        .flex_none()
+        .w(px(58.))
+        .h(px(20.))
+        .px(px(5.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(t.background))
+        // Red, green, yellow, blue, magenta, cyan: what a listing and a log show most.
+        .children((1..7).map(|ix| div().size(px(6.)).rounded_full().bg(rgb(t.ansi[ix]))));
     div()
         .id(("theme", i))
         .tab_index(0)
-        .w(px(228.))
-        .p(px(9.))
+        .h(px(32.))
+        .px_2()
         .flex()
-        .flex_col()
-        .gap(px(6.))
-        .rounded(px(8.))
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .rounded(px(6.))
         .cursor_pointer()
-        .bg(rgb(t.background))
-        .text_color(rgb(t.foreground))
-        // Always 2 px, so choosing a theme never shifts the grid.
-        .border_2()
-        .border_color(rgb(if selected { p.accent } else { p.border }))
-        .when(!selected, |d| d.hover(|h| h.border_color(rgb(INPUT_BORDER))))
-        .focus(|f| f.border_color(rgb(p.accent)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(div().flex_1().truncate().child(t.name))
-                .when(selected, |d| d.child(div().text_color(c(2)).child("\u{2713}"))),
-        )
-        .child(
-            div()
-                .font_family("Menlo")
-                .text_xs()
-                .flex()
-                .flex_col()
-                .child(div().flex().child(div().text_color(c(2)).child("deploy@web-1")).child(":~$ ls"))
-                .child(line().child(div().text_color(c(4)).child("logs/")).child(div().text_color(c(2)).child("run.sh")).child("app.py"))
-                .child(line().child(div().text_color(c(1)).child("error")).child(div().text_color(c(3)).child("warn")).child(div().text_color(c(5)).child("note")).child(div().text_color(c(6)).child("info"))),
-        )
-        .child(div().flex().gap_1().children((0..8).map(|ix| div().size(px(12.)).rounded(px(3.)).bg(c(ix)))))
+        .text_sm()
+        .when(selected, |d| d.bg(rgb(p.selected)))
+        .when(!selected, |d| d.hover(|h| h.bg(rgb(p.selected_soft))))
+        .focus(|f| f.bg(rgb(p.selected)))
+        .child(chip)
+        .child(div().flex_1().min_w_0().truncate().child(t.name))
+        .when(selected, |d| d.child(div().text_color(rgb(p.accent)).font_weight(FontWeight::SEMIBOLD).child("\u{2713}")))
 }
