@@ -11,6 +11,9 @@ use crate::infra::ssh::store::write_atomic;
 pub const TERMINAL_THEME: &str = "general.terminal_theme";
 /// Desktop only: the terminal background's opacity, "0.3" to "1".
 pub const TERMINAL_OPACITY: &str = "general.terminal_opacity";
+/// Desktop only, macOS: Option+key sends Meta ("true", the default) or the
+/// character Option composes ("false").
+pub const OPTION_AS_META: &str = "general.option_as_meta";
 /// Desktop only: profiles as "gallery" cards or a "list".
 pub const PROFILE_VIEW: &str = "general.profile_view";
 
