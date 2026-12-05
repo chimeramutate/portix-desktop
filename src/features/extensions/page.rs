@@ -1186,6 +1186,7 @@ impl Workspace {
             let style = HighlightStyle { background_color: Some(background.into()), color: on.then(|| rgb(p.bg).into()), ..Default::default() };
             by_line.entry(*line).or_default().push((range.clone(), style));
         }
+        let no_match = only && rows.is_empty() && total_rows > 0;
         let count = match matches.len() {
             _ if query.is_empty() => String::new(),
             _ if only => format!("{} of {total_rows} lines", rows.len()),
@@ -1484,7 +1485,16 @@ impl Workspace {
                 .when_some(source_w, |d, w| d.child(head(w, 2)))
                 .child(div().flex_1().child(name(3)))
         });
-        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().children(header).child(list);
+        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
+            d.child(
+                div()
+                    .p_4()
+                    .font_family(".SystemUIFont")
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(format!("No line matches. Find looks through the {total_rows} lines loaded; pick another time range to look through others.")),
+            )
+        });
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }
