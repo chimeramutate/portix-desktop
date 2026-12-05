@@ -176,8 +176,15 @@ fn picked_text(lines: &[LogLine], a: LogAt, b: LogAt) -> (String, String) {
         return (text, said);
     }
     let range = a.0.min(b.0).min(last)..=a.0.max(b.0).min(last);
-    let picked: Vec<String> = lines.get(range).unwrap_or_default().iter().map(copy_line).collect();
-    let said = if picked.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", picked.len()) };
+    let rows = lines.get(range).unwrap_or_default();
+    let picked: Vec<String> = rows.iter().map(copy_line).collect();
+    let mut said = if picked.len() == 1 { "Copied the line".to_owned() } else { format!("Copied {} lines", picked.len()) };
+    // The list holds only the start of a cut line: say so, and where the rest is.
+    match rows.iter().filter(|l| !l.open.is_empty()).count() {
+        0 => {}
+        1 if picked.len() == 1 => said.push_str(", cut short: Show all copies it whole"),
+        n => said.push_str(&format!(", {n} cut short: Show all copies one whole")),
+    }
     (picked.join("\n"), said)
 }
 
@@ -1378,6 +1385,8 @@ mod tests {
         assert_eq!(copy_line(&l), "x\tERROR\tweb-1/web\tdb down");
         assert_eq!(copy_line(&LogLine { time: "x".into(), text: "t".into(), ..LogLine::default() }), "x\t\t\tt", "an empty column keeps its place");
         assert_eq!(copy_line(&LogLine { text: "only".into(), ..LogLine::default() }), "only");
+        let cut = LogLine { text: "long…".into(), open: "line:3".into(), ..LogLine::default() };
+        assert_eq!(picked_text(&[cut], (0, 0), (0, 0)).1, "Copied the line, cut short: Show all copies it whole");
         assert_eq!(stamp_lines("Fri 04 Dec 2026 03:14:00.001").collect::<Vec<_>>(), ["03:14:00.001", "Fri 04 Dec 2026"]);
         assert_eq!(stamp_lines("12-04 later").collect::<Vec<_>>(), ["12-04 later"], "no clock: one line");
     }
