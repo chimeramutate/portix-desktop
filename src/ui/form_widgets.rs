@@ -390,8 +390,9 @@ fn dropdown_in(
                 .text_sm()
                 .text_color(rgb(p.text))
                 .focus(|f| f.border_color(rgb(p.accent)))
-                .child(current.to_owned())
-                .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
+                // A long choice is cut with an ellipsis inside the box; the arrow stays.
+                .child(div().flex_1().min_w_0().truncate().child(current.to_owned()))
+                .child(div().flex_none().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
                 .on_click({
                     let on_toggle = on_toggle.clone();
                     move |_: &ClickEvent, w, cx| on_toggle(w, cx)
