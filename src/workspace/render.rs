@@ -6,7 +6,7 @@ use gpui::{ClickEvent, Context, MouseButton, Render, Window, WindowControlArea, 
 use super::{View, Workspace, title};
 use crate::app::actions::{DialogCancel, DialogConfirm, Find, Minimize, Quit, Tab, TabPrev, ToggleFullScreen, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
-use crate::ui::form_widgets::{icon_button, icon_only_button};
+use crate::ui::form_widgets::{button, icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
 use crate::features::ssh::profiles::card_menu::MenuFor;
 use crate::features::ssh::profiles::item::Layout;
@@ -34,6 +34,16 @@ impl Render for Workspace {
             Layout::Gallery => ((content_width / 320.) as usize).clamp(1, 6),
             Layout::List => 1,
         };
+        // A newer Portix: its button leads the top bar's right side, in every view.
+        let mut update = self.update.as_ref().map(|r| {
+            button(p, "portix-update", if self.updating { "Downloading\u{2026}" } else { "Update" }, true)
+                .occlude()
+                .h(px(26.))
+                .text_xs()
+                .tooltip(ui::tooltip(format!("Portix {} is out; this is {}", r.version(), crate::infra::extensions::PORTIX).into()))
+                .when(self.updating, |b| b.opacity(0.6).cursor_default())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.update_portix(cx)))
+        });
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -80,7 +90,7 @@ impl Render for Workspace {
                     .when(profiles_view && self.load_error.is_none(), |bar| {
                         // Occludes the drag area under it, so the click is not a window drag.
                         bar.child(
-                            div().absolute().right_3().top_0().h_full().flex().items_center().gap_2().child(self.layout_switch(p, cx).occlude()).child(
+                            div().absolute().right_3().top_0().h_full().flex().items_center().gap_2().children(update.take()).child(self.layout_switch(p, cx).occlude()).child(
                                 // Narrow windows get icons only, so the buttons stay clear of the title.
                                 if compact {
                                     icon_only_button(p, "profile-files", Glyph::Download, false).w(px(26.))
@@ -120,7 +130,9 @@ impl Render for Workspace {
                                     })),
                             ),
                         )
-                    }),
+                    })
+                    // Other views: the button alone at the right.
+                    .when_some(update.take(), |bar, b| bar.child(div().absolute().right_3().top_0().h_full().flex().items_center().child(b))),
             )
             .child(
                 div()

@@ -165,6 +165,10 @@ pub struct Workspace {
     toast_made: u64,
     /// (title, detail) of the last failed open.
     pub(crate) open_error: Option<(String, String)>,
+    /// A newer Portix on GitHub, found at start; its Update button sits in the top bar.
+    pub(crate) update: Option<crate::infra::app_update::Release>,
+    /// Its installer is downloading.
+    pub(crate) updating: bool,
     /// The last connect that failed, shown as a card with Try again.
     pub(crate) connect_failed: Option<crate::features::ssh::session::ConnectFailed>,
     pub(crate) attempts: Attempts,
@@ -203,6 +207,17 @@ impl Workspace {
         window.focus(&grid_focus);
         // Extensions load in the background; their terminal themes join the picker.
         cx.spawn(async move |this, cx| drop(this.update(cx, |this, cx| this.reload_extensions(cx)))).detach();
+        // A newer Portix, looked for once at start; offline or failing, nothing shows.
+        cx.spawn(async move |this, cx| {
+            let found = crate::infra::runtime::runtime().spawn_blocking(crate::infra::app_update::check).await;
+            if let Ok(Ok(Some(release))) = found {
+                let _ = this.update(cx, |this, cx| {
+                    this.update = Some(release);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Self {
             grid_focus,
             files_focus: cx.focus_handle().tab_stop(true),
@@ -248,6 +263,8 @@ impl Workspace {
             toast: None,
             toast_made: 0,
             open_error: None,
+            update: None,
+            updating: false,
             connect_failed: None,
             attempts: Attempts::default(),
             asking: None,
