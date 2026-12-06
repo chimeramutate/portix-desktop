@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
+use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
@@ -74,6 +74,8 @@ pub struct Pages {
     nav_pending: HashMap<Key, String>,
     /// Nav groups folded by a click on their label: (view, label).
     nav_closed: HashSet<(Key, String)>,
+    /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
+    hotbar_menu: Option<(Key, String, String, gpui::Point<gpui::Pixels>)>,
     /// The cell of a copy table copied last: (view, table, row, column).
     copied_cell: Option<(Key, String, usize, usize)>,
     /// The search box of the open select's list, when it is long.
@@ -113,6 +115,7 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     match node {
         Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| each(c, f)),
         Node::Split { side, main } => side.iter().chain(main).for_each(|c| each(c, f)),
+        Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
 }
@@ -127,6 +130,29 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
         }
     });
     found
+}
+
+/// A hotbar tile being dragged to another place.
+#[derive(Clone)]
+struct DraggedTile {
+    key: Key,
+    bar: String,
+    tile: String,
+}
+
+impl DraggedTile {
+    fn preview() -> NoDragPreview {
+        NoDragPreview
+    }
+}
+
+/// The drag draws nothing under the pointer; the target tile lights up.
+struct NoDragPreview;
+
+impl Render for NoDragPreview {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// What find searches in a log: the text, or each line's message.
@@ -477,7 +503,18 @@ impl Workspace {
         if let Some(Ok(Node::Split { side, main })) = tree {
             return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
         }
+        // A hotbar runs down the page's left; beside it, its view laid out as above.
+        if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
+            let beside = match main.as_ref() {
+                Node::Split { side, main } => self.split(&key, side, main, p, cx).flex_1().min_w_0().h_full().into_any_element(),
+                other if connecting(other) => self.centred(&key, other, p, cx).flex_1().min_w_0().h_full().into_any_element(),
+                other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
+            };
+            let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
+            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).into_any_element();
+        }
         let body = match tree {
+            Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
             Some(Err(e)) => {
                 let retry = key.clone();
@@ -496,6 +533,12 @@ impl Workspace {
     }
 
     /// The page with the view's name on top; the body goes after it.
+    /// A connection screen: a card in the middle of the space it is given.
+    fn centred(&self, key: &Key, n: &Node, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let card = div().w_full().max_w(px(780.)).p_6().rounded(px(8.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).child(self.ext_node(key, n, p, cx));
+        div().id("ext-connect").overflow_y_scroll().flex().items_center().justify_center().p_4().child(card)
+    }
+
     fn header(&self, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         div().children(self.host_key_bar(p, cx)).child(
             div()
@@ -568,6 +611,166 @@ impl Workspace {
                 let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
                 column.children(main.iter().map(|c| self.ext_node(key, c, p, cx)))
             })
+    }
+
+    /// The hotbar's column of tiles: each a colored square with its letters,
+    /// the one open ringed in the accent, and a + tile at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn hotbar(&self, key: &Key, id: &str, items: &[HotbarItem], selected: Option<&str>, add: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let send = |value: String| {
+            let (k, id) = (key.clone(), id.to_owned());
+            cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| {
+                this.extensions.pages.hotbar_menu = None;
+                this.extension_call(k.clone(), Some((id.clone(), value.clone())), cx)
+            })
+        };
+        // Ids by tile, so focus and tooltips follow a tile that moved.
+        let ring = |on: bool, tile: &str| {
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-tile-{tile}", key.1)))
+                .flex_none()
+                .size(px(48.))
+                .p(px(2.))
+                .rounded(px(10.))
+                .border_2()
+                .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
+        };
+        let (accent, muted, danger, page_bg, text) = (p.accent, p.muted, p.danger, p.bg, p.text);
+        let tiles: Vec<_> = items.iter().enumerate().map(|(i, t)| {
+            let (k, bar, tile) = (key.clone(), id.to_owned(), t.id.clone());
+            let menu = (key.clone(), id.to_owned(), t.id.clone());
+            let drop = (key.clone(), id.to_owned());
+            let on = selected == Some(t.id.as_str());
+            let group = gpui::SharedString::from(format!("x-{}-{id}-hover-{}", key.1, t.id));
+            let (ck, cbar, cvalue) = (key.clone(), id.to_owned(), format!("remove:{}", t.id));
+            // A tile closes as a tab does: an × at its corner while the pointer is on it.
+            let close = div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-close-{}", key.1, t.id)))
+                .absolute()
+                .top(px(-4.))
+                .left(px(-4.))
+                .size(px(18.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(muted))
+                .cursor_pointer()
+                .invisible()
+                .group_hover(group.clone(), |s| s.visible())
+                .hover(move |s| s.text_color(rgb(text)))
+                .tooltip(portix_ui::tooltip("Close".into()))
+                .child("\u{d7}")
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.extensions.pages.hotbar_menu = None;
+                    this.extension_call(ck.clone(), Some((cbar.clone(), cvalue.clone())), cx)
+                }));
+            let tip = if t.alert.is_empty() { t.title.clone() } else { format!("{}\n{}", t.title, t.alert) };
+            ring(on, &t.id)
+                .group(group)
+                .relative()
+                .tab_index(0)
+                .tooltip(portix_ui::tooltip(tip.into()))
+                .cursor_pointer()
+                .when(!on, |d| d.focus(move |f| f.border_color(rgb(muted))))
+                .on_click(send(format!("open:{}", t.id)))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.extensions.pages.hotbar_menu = Some((menu.0.clone(), menu.1.clone(), menu.2.clone(), e.position));
+                    cx.notify();
+                }))
+                // Dragged onto another tile, it takes that tile's place.
+                .on_drag(DraggedTile { key: k, bar, tile }, |_, _, _, cx| cx.new(|_| DraggedTile::preview()))
+                .drag_over::<DraggedTile>(move |s, _, _, _| s.border_color(rgb(accent)))
+                .on_drop(cx.listener(move |this, d: &DraggedTile, _, cx| {
+                    if (&d.key, d.bar.as_str()) == (&drop.0, drop.1.as_str()) {
+                        this.extension_call(d.key.clone(), Some((d.bar.clone(), format!("move:{}:{i}", d.tile))), cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(8.))
+                        .bg(rgb(t.color & 0xffffff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(t.short.clone()),
+                )
+                // Something failed there last: a dot at the corner, ringed in the page's color.
+                .when(!t.alert.is_empty(), |d| {
+                    d.child(div().absolute().top(px(-1.)).right(px(-1.)).size(px(12.)).rounded_full().border_2().border_color(rgb(page_bg)).bg(rgb(danger)))
+                })
+                .child(close)
+        }).collect();
+        let plus = add.then(|| {
+            ring(false, "+")
+                .tab_index(0)
+                .tooltip(portix_ui::tooltip("Add".into()))
+                .cursor_pointer()
+                .focus(move |f| f.border_color(rgb(muted)))
+                .on_click(send("add".into()))
+                .child(div().size_full().rounded(px(8.)).border_1().border_color(rgb(p.border)).flex().items_center().justify_center().child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::Add, p.muted)).size(px(20.))))
+        });
+        div()
+            .id(gpui::SharedString::from(format!("x-{}-{id}", key.1)))
+            .w(px(56.))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .border_r_1()
+            .border_color(rgb(p.border))
+            .children(tiles)
+            .children(plus)
+            .children(self.hotbar_menu_view(key, id, p, cx))
+    }
+
+    /// The menu a right click on a tile opens.
+    fn hotbar_menu_view(&self, key: &Key, id: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (k, bar, tile, at) = self.extensions.pages.hotbar_menu.clone().filter(|(k, b, ..)| k == key && b == id)?;
+        let row = div()
+            .id("hotbar-remove")
+            .px_2()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_sm()
+            .text_color(rgb(p.text))
+            .hover(|h| h.bg(rgb(p.selected_soft)))
+            .child("Close")
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.extensions.pages.hotbar_menu = None;
+                this.extension_call(k.clone(), Some((bar.clone(), format!("remove:{tile}"))), cx)
+            }));
+        let menu = div()
+            .occlude()
+            .min_w(px(180.))
+            .p_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.extensions.pages.hotbar_menu = None;
+                cx.notify();
+            }))
+            .child(row);
+        Some(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1).into_any_element())
     }
 
     /// A dropdown with its label: above it, or beside it in a row of controls.
@@ -748,6 +951,9 @@ impl Workspace {
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
+            Node::Hotbar { id, items, selected, add, main } => {
+                div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
+            }
             Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, selected.as_deref(), from, to, p, cx),
             Node::Empty { title, text } => div()
                 .py_6()
@@ -1548,6 +1754,12 @@ impl Workspace {
 
 /// Steps in a row: a mark that says done, failed or waiting (in words as
 /// well as color), the label, and what it found.
+/// A column with steps in it is a connection being made: Portix shows it
+/// in a card at the middle of the page, as its own connect screen.
+fn connecting(n: &Node) -> bool {
+    matches!(n, Node::Column { children } if children.iter().any(|c| matches!(c, Node::Steps { .. })))
+}
+
 fn steps_row(p: &'static Palette, steps: &[Step]) -> Div {
     div().flex().flex_wrap().gap_6().children(steps.iter().map(|s| {
         let (mark, color) = match s.state {
@@ -1597,6 +1809,21 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 mod tests {
     use super::*;
     use portix_ui as ui;
+
+    #[test]
+    fn a_log_inside_a_hotbar_is_found() {
+        let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()) };
+        let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
+        assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
+    }
+
+    #[test]
+    fn a_column_with_steps_is_a_connection_screen() {
+        let steps = Node::Steps { steps: vec![] };
+        assert!(connecting(&Node::Column { children: vec![Node::text("Connecting", portix_extension::ui::TextStyle::Title), steps.clone()] }));
+        assert!(!connecting(&Node::Column { children: vec![Node::text("x", portix_extension::ui::TextStyle::Body)] }));
+        assert!(!connecting(&steps), "steps alone sit where they are put");
+    }
 
     #[test]
     fn log_times_read_local_with_their_day_and_lines_copy_as_columns() {
