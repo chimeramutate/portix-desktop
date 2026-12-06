@@ -507,12 +507,14 @@ impl Workspace {
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
             let beside = match main.as_ref() {
                 Node::Split { side, main } => self.split(&key, side, main, p, cx).flex_1().min_w_0().h_full().into_any_element(),
+                other if connecting(other) => self.centred(&key, other, p, cx).flex_1().min_w_0().h_full().into_any_element(),
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
             return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).into_any_element();
         }
         let body = match tree {
+            Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
             Some(Err(e)) => {
                 let retry = key.clone();
@@ -531,6 +533,12 @@ impl Workspace {
     }
 
     /// The page with the view's name on top; the body goes after it.
+    /// A connection screen: a card in the middle of the space it is given.
+    fn centred(&self, key: &Key, n: &Node, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let card = div().w_full().max_w(px(780.)).p_6().rounded(px(8.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).child(self.ext_node(key, n, p, cx));
+        div().id("ext-connect").overflow_y_scroll().flex().items_center().justify_center().p_4().child(card)
+    }
+
     fn header(&self, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         div().children(self.host_key_bar(p, cx)).child(
             div()
@@ -1714,6 +1722,12 @@ impl Workspace {
 
 /// Steps in a row: a mark that says done, failed or waiting (in words as
 /// well as color), the label, and what it found.
+/// A column with steps in it is a connection being made: Portix shows it
+/// in a card at the middle of the page, as its own connect screen.
+fn connecting(n: &Node) -> bool {
+    matches!(n, Node::Column { children } if children.iter().any(|c| matches!(c, Node::Steps { .. })))
+}
+
 fn steps_row(p: &'static Palette, steps: &[Step]) -> Div {
     div().flex().flex_wrap().gap_6().children(steps.iter().map(|s| {
         let (mark, color) = match s.state {
@@ -1769,6 +1783,14 @@ mod tests {
         let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()) };
         let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
         assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
+    }
+
+    #[test]
+    fn a_column_with_steps_is_a_connection_screen() {
+        let steps = Node::Steps { steps: vec![] };
+        assert!(connecting(&Node::Column { children: vec![Node::text("Connecting", portix_extension::ui::TextStyle::Title), steps.clone()] }));
+        assert!(!connecting(&Node::Column { children: vec![Node::text("x", portix_extension::ui::TextStyle::Body)] }));
+        assert!(!connecting(&steps), "steps alone sit where they are put");
     }
 
     #[test]
