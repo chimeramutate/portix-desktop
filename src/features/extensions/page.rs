@@ -74,6 +74,8 @@ pub struct Pages {
     nav_pending: HashMap<Key, String>,
     /// Nav groups folded by a click on their label: (view, label).
     nav_closed: HashSet<(Key, String)>,
+    /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
+    hotbar_menu: Option<(Key, String, String, gpui::Point<gpui::Pixels>)>,
     /// The cell of a copy table copied last: (view, table, row, column).
     copied_cell: Option<(Key, String, usize, usize)>,
     /// The search box of the open select's list, when it is long.
@@ -128,6 +130,29 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
         }
     });
     found
+}
+
+/// A hotbar tile being dragged to another place.
+#[derive(Clone)]
+struct DraggedTile {
+    key: Key,
+    bar: String,
+    tile: String,
+}
+
+impl DraggedTile {
+    fn preview() -> NoDragPreview {
+        NoDragPreview
+    }
+}
+
+/// The drag draws nothing under the pointer; the target tile lights up.
+struct NoDragPreview;
+
+impl Render for NoDragPreview {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// What find searches in a log: the text, or each line's message.
@@ -584,7 +609,13 @@ impl Workspace {
     /// the one open ringed in the accent, and a + tile at the end.
     #[allow(clippy::too_many_arguments)]
     fn hotbar(&self, key: &Key, id: &str, items: &[HotbarItem], selected: Option<&str>, add: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let _ = cx;
+        let send = |value: String| {
+            let (k, id) = (key.clone(), id.to_owned());
+            cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| {
+                this.extensions.pages.hotbar_menu = None;
+                this.extension_call(k.clone(), Some((id.clone(), value.clone())), cx)
+            })
+        };
         let ring = |on: bool, i: usize| {
             div()
                 .id(gpui::SharedString::from(format!("x-{}-{id}-tile-{i}", key.1)))
@@ -595,15 +626,34 @@ impl Workspace {
                 .border_2()
                 .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
         };
-        let tiles = items.iter().enumerate().map(|(i, t)| {
+        let accent = p.accent;
+        let tiles: Vec<_> = items.iter().enumerate().map(|(i, t)| {
+            let (k, bar, tile) = (key.clone(), id.to_owned(), t.id.clone());
+            let menu = (key.clone(), id.to_owned(), t.id.clone());
+            let drop = (key.clone(), id.to_owned());
             ring(selected == Some(t.id.as_str()), i)
+                .tab_index(0)
                 .tooltip(portix_ui::tooltip(t.title.clone().into()))
                 .cursor_pointer()
+                .focus(move |f| f.border_color(rgb(accent)))
+                .on_click(send(format!("open:{}", t.id)))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.extensions.pages.hotbar_menu = Some((menu.0.clone(), menu.1.clone(), menu.2.clone(), e.position));
+                    cx.notify();
+                }))
+                // Dragged onto another tile, it takes that tile's place.
+                .on_drag(DraggedTile { key: k, bar, tile }, |_, _, _, cx| cx.new(|_| DraggedTile::preview()))
+                .drag_over::<DraggedTile>(move |s, _, _, _| s.border_color(rgb(accent)))
+                .on_drop(cx.listener(move |this, d: &DraggedTile, _, cx| {
+                    if (&d.key, d.bar.as_str()) == (&drop.0, drop.1.as_str()) {
+                        this.extension_call(d.key.clone(), Some((d.bar.clone(), format!("move:{}:{i}", d.tile))), cx);
+                    }
+                }))
                 .child(
                     div()
                         .size_full()
                         .rounded(px(8.))
-                        .bg(rgb(t.color))
+                        .bg(rgb(t.color & 0xffffff))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -612,11 +662,14 @@ impl Workspace {
                         .text_color(rgb(0xffffff))
                         .child(t.short.clone()),
                 )
-        });
+        }).collect();
         let plus = add.then(|| {
             ring(false, items.len())
-                .tooltip(portix_ui::tooltip("Add a cluster".into()))
+                .tab_index(0)
+                .tooltip(portix_ui::tooltip("Add".into()))
                 .cursor_pointer()
+                .focus(move |f| f.border_color(rgb(accent)))
+                .on_click(send("add".into()))
                 .child(div().size_full().rounded(px(8.)).border_1().border_color(rgb(p.border)).flex().items_center().justify_center().child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::Add, p.muted)).size(px(20.))))
         });
         div()
@@ -633,6 +686,43 @@ impl Workspace {
             .border_color(rgb(p.border))
             .children(tiles)
             .children(plus)
+            .children(self.hotbar_menu_view(key, id, p, cx))
+    }
+
+    /// The menu a right click on a tile opens.
+    fn hotbar_menu_view(&self, key: &Key, id: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (k, bar, tile, at) = self.extensions.pages.hotbar_menu.clone().filter(|(k, b, ..)| k == key && b == id)?;
+        let row = div()
+            .id("hotbar-remove")
+            .px_2()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_sm()
+            .text_color(rgb(p.text))
+            .hover(|h| h.bg(rgb(p.selected_soft)))
+            .child("Remove from hotbar")
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.extensions.pages.hotbar_menu = None;
+                this.extension_call(k.clone(), Some((bar.clone(), format!("remove:{tile}"))), cx)
+            }));
+        let menu = div()
+            .occlude()
+            .min_w(px(180.))
+            .p_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.extensions.pages.hotbar_menu = None;
+                cx.notify();
+            }))
+            .child(row);
+        Some(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1).into_any_element())
     }
 
     /// A dropdown with its label: above it, or beside it in a row of controls.
