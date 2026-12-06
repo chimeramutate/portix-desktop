@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
+use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
@@ -113,6 +113,7 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     match node {
         Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| each(c, f)),
         Node::Split { side, main } => side.iter().chain(main).for_each(|c| each(c, f)),
+        Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
 }
@@ -477,6 +478,15 @@ impl Workspace {
         if let Some(Ok(Node::Split { side, main })) = tree {
             return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
         }
+        // A hotbar runs down the page's left; beside it, its view laid out as above.
+        if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
+            let beside = match main.as_ref() {
+                Node::Split { side, main } => self.split(&key, side, main, p, cx).flex_1().min_w_0().h_full().into_any_element(),
+                other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
+            };
+            let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
+            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).into_any_element();
+        }
         let body = match tree {
             Some(Ok(tree)) => self.ext_node(&key, tree, p, cx),
             Some(Err(e)) => {
@@ -568,6 +578,61 @@ impl Workspace {
                 let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
                 column.children(main.iter().map(|c| self.ext_node(key, c, p, cx)))
             })
+    }
+
+    /// The hotbar's column of tiles: each a colored square with its letters,
+    /// the one open ringed in the accent, and a + tile at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn hotbar(&self, key: &Key, id: &str, items: &[HotbarItem], selected: Option<&str>, add: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let _ = cx;
+        let ring = |on: bool, i: usize| {
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-tile-{i}", key.1)))
+                .flex_none()
+                .size(px(48.))
+                .p(px(2.))
+                .rounded(px(10.))
+                .border_2()
+                .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
+        };
+        let tiles = items.iter().enumerate().map(|(i, t)| {
+            ring(selected == Some(t.id.as_str()), i)
+                .tooltip(portix_ui::tooltip(t.title.clone().into()))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(8.))
+                        .bg(rgb(t.color))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(t.short.clone()),
+                )
+        });
+        let plus = add.then(|| {
+            ring(false, items.len())
+                .tooltip(portix_ui::tooltip("Add a cluster".into()))
+                .cursor_pointer()
+                .child(div().size_full().rounded(px(8.)).border_1().border_color(rgb(p.border)).flex().items_center().justify_center().child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::Add, p.muted)).size(px(20.))))
+        });
+        div()
+            .id(gpui::SharedString::from(format!("x-{}-{id}", key.1)))
+            .w(px(56.))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .border_r_1()
+            .border_color(rgb(p.border))
+            .children(tiles)
+            .children(plus)
     }
 
     /// A dropdown with its label: above it, or beside it in a row of controls.
@@ -748,6 +813,9 @@ impl Workspace {
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
+            Node::Hotbar { id, items, selected, add, main } => {
+                div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
+            }
             Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, selected.as_deref(), from, to, p, cx),
             Node::Empty { title, text } => div()
                 .py_6()
@@ -1597,6 +1665,13 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 mod tests {
     use super::*;
     use portix_ui as ui;
+
+    #[test]
+    fn a_log_inside_a_hotbar_is_found() {
+        let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()) };
+        let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
+        assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
+    }
 
     #[test]
     fn log_times_read_local_with_their_day_and_lines_copy_as_columns() {

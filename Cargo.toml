@@ -76,3 +76,6 @@ assets = [
 [package.metadata.generate-rpm.recommends]
 libsecret = "*"
 xdg-utils = "*"
+
+[patch."https://github.com/chimeramutate/portix-extension"]
+portix-extension = { path = "../portix-extension" }
