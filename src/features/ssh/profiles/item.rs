@@ -242,7 +242,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .child(div().truncate().text_sm().child(title))
-                .child(div().truncate().text_xs().text_color(rgb(p.muted)).when(mono, |d| d.font_family("Menlo")).child(detail))
+                .child(div().truncate().text_xs().text_color(rgb(p.muted)).when(mono, |d| d.font_family(crate::ui::MONO)).child(detail))
         };
         let (show_group, show_auth) = row_columns(self.content_width);
         let tags = if it.tags.is_empty() { "No tags".to_owned() } else { it.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ") };

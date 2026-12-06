@@ -72,6 +72,8 @@ pub struct Pages {
     open_select: Option<(Key, String)>,
     /// The nav item clicked, shown chosen while the extension loads it.
     nav_pending: HashMap<Key, String>,
+    /// Nav groups folded by a click on their label: (view, label).
+    nav_closed: HashSet<(Key, String)>,
     /// The cell of a copy table copied last: (view, table, row, column).
     copied_cell: Option<(Key, String, usize, usize)>,
     /// The search box of the open select's list, when it is long.
@@ -526,7 +528,7 @@ impl Workspace {
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Trust this server?"))
                 .child(div().text_sm().text_color(rgb(p.muted)).child("Portix has not connected to it before. Trust it only if its key matches the one the server's admin gives you."))
-                .child(div().text_xs().font_family("Menlo").child(key.fingerprint.clone()))
+                .child(div().text_xs().font_family(crate::ui::MONO).child(key.fingerprint.clone()))
                 .child(
                     div()
                         .flex()
@@ -678,7 +680,7 @@ impl Workspace {
                     TextStyle::Body => t.text_sm(),
                     TextStyle::Title => t.text_sm().font_weight(FontWeight::SEMIBOLD),
                     TextStyle::Muted => t.text_xs().text_color(rgb(p.muted)),
-                    TextStyle::Mono => t.text_xs().font_family("Menlo"),
+                    TextStyle::Mono => t.text_xs().font_family(crate::ui::MONO),
                     TextStyle::Error => t.text_sm().text_color(rgb(p.danger)),
                 }
                 .into_any_element()
@@ -962,14 +964,44 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         let selected = self.extensions.pages.nav_pending.get(key).map(String::as_str).or(selected);
+        let shut = &self.extensions.pages.nav_closed;
+        let closed = |g: usize| !groups[g].label.is_empty() && shut.contains(&(key.clone(), groups[g].label.clone()));
         div().flex().flex_col().gap_3().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(1.))
                 .when(g > 0, |d| d.pt_3().border_t_1().border_color(rgb(p.border)))
-                .when(!group.label.is_empty(), |d| d.child(div().px_3().pb(px(6.)).text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(rgb(p.text)).child(group.label.to_uppercase())))
-                .children(group.items.iter().enumerate().map(|(i, item)| {
+                .when(!group.label.is_empty(), |d| {
+                    let fold = (key.clone(), group.label.clone());
+                    d.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("x-{}-{id}-{g}-fold", key.1)))
+                            .tab_index(0)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pl_3()
+                            .pr_2()
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(p.text))
+                            .focus(|f| f.bg(rgb(p.selected_soft)))
+                            .child(group.label.to_uppercase())
+                            .child(crate::ui::icons::caret(!closed(g), p.muted))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let shut = &mut this.extensions.pages.nav_closed;
+                                if !shut.remove(&fold) {
+                                    shut.insert(fold.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(!closed(g), |d| d.children(group.items.iter().enumerate().map(|(i, item)| {
                     let on = selected == Some(item.id.as_str());
                     let (k, nid, value) = (key.clone(), id.to_owned(), item.id.clone());
                     let (text, soft) = (p.text, p.selected_soft);
@@ -997,7 +1029,7 @@ impl Workspace {
                             this.extensions.pages.nav_pending.insert(k.clone(), value.clone());
                             this.extension_call(k.clone(), Some((nid.clone(), value.clone())), cx)
                         }))
-                }))
+                })))
         }))
     }
 
@@ -1500,7 +1532,7 @@ impl Workspace {
                 .when_some(source_w, |d, w| d.child(head(w, 2)))
                 .child(div().flex_1().child(name(3)))
         });
-        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family("Menlo").text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
+        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
             d.child(
                 div()
                     .p_4()

@@ -89,7 +89,7 @@ fn capabilities(p: &'static Palette, list: &[Capability]) -> Div {
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(p.surface_dark))
-                        .font_family("Menlo")
+                        .font_family(crate::ui::MONO)
                         .text_xs()
                         .text_color(rgb(p.muted))
                         .children(cmds.into_iter().map(|c| div().child(c))),
@@ -384,7 +384,7 @@ impl Workspace {
             }
         });
         let tags = c.tags.iter().map(|t| {
-            div().px(px(6.)).py(px(1.)).rounded(px(4.)).border_1().border_color(rgb(p.border)).font_family("Menlo").text_xs().text_color(rgb(p.muted)).child(t.clone())
+            div().px(px(6.)).py(px(1.)).rounded(px(4.)).border_1().border_color(rgb(p.border)).font_family(crate::ui::MONO).text_xs().text_color(rgb(p.muted)).child(t.clone())
         });
         let status = c.installed.map(|i| if i.enabled { "Installed" } else { "Installed \u{b7} off" });
         let repo = c.repository.clone();
