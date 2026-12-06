@@ -627,15 +627,17 @@ impl Workspace {
                 .border_2()
                 .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
         };
-        let (accent, muted) = (p.accent, p.muted);
+        let (accent, muted, danger, page_bg) = (p.accent, p.muted, p.danger, p.bg);
         let tiles: Vec<_> = items.iter().enumerate().map(|(i, t)| {
             let (k, bar, tile) = (key.clone(), id.to_owned(), t.id.clone());
             let menu = (key.clone(), id.to_owned(), t.id.clone());
             let drop = (key.clone(), id.to_owned());
             let on = selected == Some(t.id.as_str());
+            let tip = if t.alert.is_empty() { t.title.clone() } else { format!("{}\n{}", t.title, t.alert) };
             ring(on, &t.id)
+                .relative()
                 .tab_index(0)
-                .tooltip(portix_ui::tooltip(t.title.clone().into()))
+                .tooltip(portix_ui::tooltip(tip.into()))
                 .cursor_pointer()
                 .when(!on, |d| d.focus(move |f| f.border_color(rgb(muted))))
                 .on_click(send(format!("open:{}", t.id)))
@@ -664,6 +666,10 @@ impl Workspace {
                         .text_color(rgb(0xffffff))
                         .child(t.short.clone()),
                 )
+                // Something failed there last: a dot at the corner, ringed in the page's color.
+                .when(!t.alert.is_empty(), |d| {
+                    d.child(div().absolute().top(px(-1.)).right(px(-1.)).size(px(12.)).rounded_full().border_2().border_color(rgb(page_bg)).bg(rgb(danger)))
+                })
         }).collect();
         let plus = add.then(|| {
             ring(false, "+")
