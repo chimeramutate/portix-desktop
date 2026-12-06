@@ -425,9 +425,14 @@ impl Workspace {
                     if !this.extensions.pages.searches.contains_key(&k) {
                         let input = cx.new(|cx| TextInput::new(false, cx));
                         // Typing redraws the rows or matches here, and starts at the first match.
-                        let view = key.clone();
-                        cx.observe(&input, move |this, _, cx| {
-                            this.extensions.pages.found.remove(&view);
+                        // Only a change of text: focus and the cursor notify as well.
+                        let (view, mut last) = (key.clone(), String::new());
+                        cx.observe(&input, move |this, input, cx| {
+                            let text = input.read(cx).text();
+                            if text != last {
+                                last = text;
+                                this.extensions.pages.found.remove(&view);
+                            }
                             cx.notify();
                         })
                         .detach();
@@ -1141,12 +1146,15 @@ impl Workspace {
         let rows: Rc<Vec<LogLine>> = Rc::new(all);
         let matches = find::find_in(&rows.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"), &query);
         let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
-        let count_lines = rows.len();
+        // Finding, an empty row after the last line lets any match scroll to the
+        // top, as in an editor; without it the last screenful of matches cannot move up.
+        let (room, room_h) = (matches.len() > 1, self.window_height);
+        let count_lines = rows.len() + usize::from(room);
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
             // A line that can be shown whole is known by its event, which stays as it opens.
             let first = rows.first().map(|l| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() }).unwrap_or_default();
-            let lens: Vec<usize> = rows.iter().map(|l| l.text.len()).collect();
+            let lens: Vec<usize> = rows.iter().map(|l| l.text.len()).chain(room.then_some(usize::MAX)).collect();
             let (old, same_start) = (s.lens.borrow().len(), *s.first.borrow() == first);
             if old != count_lines || !same_start || *s.lens.borrow() != lens {
                 if same_start && count_lines >= old {
@@ -1157,6 +1165,9 @@ impl Workspace {
                     s.handle.splice(old..old, count_lines - old);
                 } else {
                     s.handle.reset(count_lines);
+                    // A reset forgets the scroll: the current match is brought back
+                    // below, or the list would sit at its end, in the room past it.
+                    s.target.borrow_mut().clear();
                     // A text that does not grow reads from its start.
                     if !live && lines.is_empty() {
                         s.handle.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
@@ -1318,7 +1329,9 @@ impl Workspace {
         let state = scroll.map_or_else(|| ListState::new(count_lines, ListAlignment::Bottom, px(600.)), |s| s.handle.clone());
         let (aim, aim_list) = (scroll.map(|s| s.aim.clone()), state.clone());
         let list = list(state, move |ix, _, _| {
-            let line = &list_rows[ix];
+            let Some(line) = list_rows.get(ix) else {
+                return div().h(px(room_h)).into_any_element();
+            };
             let tone = line.status.map(|s| status_color(p, s));
             // The badge, the bar and the tint say the level; the message stays
             // readable. Without a badge, the colour is the only sign.
@@ -1457,8 +1470,10 @@ impl Workspace {
                 .into_any_element()
         })
         // As tall as its lines, up to the room there is: a few lines (a search's)
-        // sit at the top, not at the bottom under an empty space.
-        .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+        // sit at the top, not at the bottom under an empty space. With the empty row
+        // past the end, it fills the box instead: inferred, it would grow by that row.
+        .with_sizing_behavior(if room { gpui::ListSizingBehavior::Auto } else { gpui::ListSizingBehavior::Infer })
+        .when(room, |l| l.flex_1())
         .flex_shrink()
         .min_h_0()
         .py_1();

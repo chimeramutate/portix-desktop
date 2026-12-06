@@ -24,6 +24,7 @@ impl Render for Workspace {
         }
         let p = ui::palette(window);
         let width = f32::from(window.viewport_size().width);
+        self.window_height = f32::from(window.viewport_size().height);
         let terminals = self.view == View::Terminals;
         let profiles_view = self.view == View::Profiles;
         // Below this the full top-bar buttons would run into the centred title.

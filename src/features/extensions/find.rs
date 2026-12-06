@@ -76,8 +76,9 @@ pub fn row_shown(cells: &[String], query: &str) -> bool {
 pub fn step(current: usize, count: usize, forward: bool) -> usize {
     match (count, forward) {
         (0, _) => 0,
-        (n, true) => (current + 1) % n,
-        (n, false) => (current + n - 1) % n,
+        // A position past the end (the log got shorter) counts as the last match.
+        (n, true) => (current.min(n - 1) + 1) % n,
+        (n, false) => (current.min(n - 1) + n - 1) % n,
     }
 }
 
@@ -120,5 +121,7 @@ mod tests {
         assert_eq!(step(2, 3, true), 0);
         assert_eq!(step(0, 3, false), 2);
         assert_eq!(step(0, 0, true), 0);
+        assert_eq!(step(19, 9, false), 7, "fewer matches: back from the last");
+        assert_eq!(step(19, 9, true), 0);
     }
 }

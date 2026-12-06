@@ -164,6 +164,8 @@ pub struct Workspace {
     pub(crate) wanted_theme: String,
     /// The content area's width at the last render, for what fits in a row.
     pub(crate) content_width: f32,
+    /// The window's height, for views that need room past their end.
+    pub(crate) window_height: f32,
     /// The note in the corner after something worked, and how many were made.
     pub(crate) toast: Option<toast::Toast>,
     toast_made: u64,
@@ -293,6 +295,7 @@ impl Workspace {
             extensions: Extensions::default(),
             wanted_theme,
             content_width: 0.,
+            window_height: 0.,
             toast: None,
             toast_made: 0,
             open_error: None,
