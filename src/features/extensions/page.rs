@@ -471,6 +471,16 @@ impl Workspace {
                     }
                 }
                 this.extensions.pages.nav_pending.remove(&key);
+                // Steps that go on: the next one runs while these show.
+                let mut next = None;
+                if let (Ok(t), None) = (&tree, &failed) {
+                    each(t, &mut |n| {
+                        if let Node::Steps { next: Some(e), .. } = n {
+                            next.get_or_insert_with(|| e.clone());
+                        }
+                    });
+                }
+                let again = key.clone();
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
                 page.quiet = false;
@@ -482,6 +492,9 @@ impl Workspace {
                     None => tree,
                 });
                 cx.notify();
+                if let Some(e) = next {
+                    this.call(again, Some((e, String::new())), true, cx);
+                }
             });
         })
         .detach();
@@ -849,7 +862,8 @@ impl Workspace {
                 .flex_col()
                 .gap(px(6.))
                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).truncate().child(label.to_owned()))
-                .child(div().w_full().child(list))
+                // The button fills its share always, whatever it says or whether it is open.
+                .child(list.w_full())
                 .into_any_element();
         }
         // A column, like a split's side, stretches it.
@@ -947,10 +961,10 @@ impl Workspace {
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, columns, follow } => self.log(key, text, lines, columns, follow.is_some(), p, cx),
+            Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
-            Node::Steps { steps } => steps_row(p, steps).into_any_element(),
+            Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Hotbar { id, items, selected, add, main } => {
@@ -1366,7 +1380,7 @@ impl Workspace {
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
     #[allow(clippy::too_many_arguments)]
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
@@ -1393,11 +1407,17 @@ impl Workspace {
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
             // A line that can be shown whole is known by its event, which stays as it opens.
-            let first = rows.first().map(|l| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() }).unwrap_or_default();
+            let line_key = |l: &LogLine| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() };
+            let first = rows.first().map(line_key).unwrap_or_default();
             let lens: Vec<usize> = rows.iter().map(|l| l.text.len()).chain(room.then_some(usize::MAX)).collect();
             let (old, same_start) = (s.lens.borrow().len(), *s.first.borrow() == first);
+            // Older lines put before the ones shown: the list keeps its place.
+            let added = count_lines.saturating_sub(old);
+            let prepended = !same_start && added > 0 && old > 0 && rows.get(added).map(line_key).as_ref() == Some(&*s.first.borrow()) && lens[added..] == s.lens.borrow()[..];
             if old != count_lines || !same_start || *s.lens.borrow() != lens {
-                if same_start && count_lines >= old {
+                if prepended {
+                    s.handle.splice(0..0, added);
+                } else if same_start && count_lines >= old {
                     let changed: Vec<usize> = s.lens.borrow().iter().zip(&lens).enumerate().filter(|(_, (a, b))| a != b).map(|(ix, _)| ix).collect();
                     for ix in changed {
                         s.handle.splice(ix..ix + 1, 1);
@@ -1567,6 +1587,16 @@ impl Workspace {
         let pick_bg = gpui::rgba((p.accent << 8) | 0x55);
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
         let state = scroll.map_or_else(|| ListState::new(count_lines, ListAlignment::Bottom, px(600.)), |s| s.handle.clone());
+        // Scrolled up to the first line: the extension is asked for older ones, once at a time.
+        let (this_older, k_older, older) = (cx.entity().downgrade(), key.clone(), older.map(str::to_owned));
+        state.set_scroll_handler(move |e, _, cx| {
+            let Some(event) = older.clone().filter(|_| e.visible_range.start == 0) else { return };
+            let _ = this_older.update(cx, |this, cx| {
+                if this.extensions.pages.pages.get(&k_older).is_some_and(|p| !p.busy) {
+                    this.call(k_older.clone(), Some((event, String::new())), true, cx);
+                }
+            });
+        });
         let (aim, aim_list) = (scroll.map(|s| s.aim.clone()), state.clone());
         let list = list(state, move |ix, _, _| {
             let Some(line) = list_rows.get(ix) else {
@@ -1814,14 +1844,14 @@ mod tests {
 
     #[test]
     fn a_log_inside_a_hotbar_is_found() {
-        let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()) };
+        let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()), older: None };
         let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
         assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
     }
 
     #[test]
     fn a_column_with_steps_is_a_connection_screen() {
-        let steps = Node::Steps { steps: vec![] };
+        let steps = Node::Steps { steps: vec![], next: None };
         assert!(connecting(&Node::Column { children: vec![Node::text("Connecting", portix_extension::ui::TextStyle::Title), steps.clone()] }));
         assert!(!connecting(&Node::Column { children: vec![Node::text("x", portix_extension::ui::TextStyle::Body)] }));
         assert!(!connecting(&steps), "steps alone sit where they are put");

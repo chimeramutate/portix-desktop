@@ -100,7 +100,19 @@ impl Workspace {
             .text_sm()
             .text_color(rgb(p.text))
             .child(gpui::img(crate::ui::icons::glyph(Glyph::Calendar, p.accent)).size(px(16.)))
-            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+            // As wide as the longest quick range in the font on screen, whatever
+            // the system's font, so picking one does not move the row: each is
+            // laid out unseen, at no height.
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .child(label)
+                    .children(ranges.iter().map(|r| div().h_0().overflow_hidden().invisible().child(r.clone()))),
+            )
             .child(crate::ui::icons::caret(open, p.muted))
             .on_click(toggle);
         div()
