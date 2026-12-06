@@ -84,7 +84,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                 }
             },
         )))
-        .child(button(p, (side, 1usize), "\u{27f3}", false).tooltip(ui::tooltip("Reload".into())).on_click(cx.listener(
+        .child(crate::ui::form_widgets::icon_only_button(p, (side, 1usize), crate::ui::icons::Glyph::Refresh, false).tooltip(ui::tooltip("Reload".into())).on_click(cx.listener(
             move |this, _, window, cx| {
                 let dir = this.pane_mut(id, remote).map(|p| p.dir.clone()).unwrap_or_default();
                 if !dir.is_empty() {

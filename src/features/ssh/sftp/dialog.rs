@@ -27,7 +27,7 @@ fn diff_view(d: &crate::domain::sftp::text_diff::TextDiff, p: &Palette) -> gpui:
                 .p_2()
                 .rounded(px(6.))
                 .bg(rgb(p.surface_dark))
-                .font_family("Menlo")
+                .font_family(crate::ui::MONO)
                 .text_xs()
                 .children(rows),
         )

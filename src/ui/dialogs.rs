@@ -70,7 +70,7 @@ fn mono(p: &Palette, s: impl Into<SharedString>) -> gpui::Div {
         .py_1()
         .rounded(px(6.))
         .bg(rgb(p.surface_dark))
-        .font_family("Menlo")
+        .font_family(crate::ui::MONO)
         .text_xs()
         .text_color(rgb(p.text))
         .child(s.into())

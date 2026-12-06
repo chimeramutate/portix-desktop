@@ -101,7 +101,7 @@ impl Workspace {
             .text_color(rgb(p.text))
             .child(gpui::img(crate::ui::icons::glyph(Glyph::Calendar, p.accent)).size(px(16.)))
             .child(div().font_weight(FontWeight::MEDIUM).child(label))
-            .child(div().text_color(rgb(p.muted)).child(if open { "\u{25B4}" } else { "\u{25BE}" }))
+            .child(crate::ui::icons::caret(open, p.muted))
             .on_click(toggle);
         div()
             .flex_none()
@@ -283,7 +283,7 @@ impl Workspace {
                 .cursor_pointer()
                 .child(div().text_xs().text_color(rgb(if on { p.accent } else { p.muted })).child(label))
                 .child(div().text_sm().child(at.format("%a %d %b %Y").to_string()))
-                .child(div().text_lg().font_family("Menlo").font_weight(FontWeight::SEMIBOLD).child(at.format("%H:%M").to_string()))
+                .child(div().text_lg().font_family(crate::ui::MONO).font_weight(FontWeight::SEMIBOLD).child(at.format("%H:%M").to_string()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_range(
                         |d| {
@@ -354,7 +354,7 @@ impl Workspace {
                 .mx_1()
                 .rounded(px(4.))
                 .cursor_pointer()
-                .font_family("Menlo")
+                .font_family(crate::ui::MONO)
                 .text_sm()
                 .text_color(rgb(if on { p.bg } else { p.text }))
                 .when(on, |s| s.bg(rgb(p.accent)))

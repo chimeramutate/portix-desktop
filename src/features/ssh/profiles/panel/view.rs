@@ -214,7 +214,10 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .rounded(px(6.))
                     .focus(|f| f.bg(rgb(p.surface_dark)))
-                    .child(if panel.advanced { "\u{25BE} Advanced" } else { "\u{25B8} Advanced" })
+                    .flex()
+                    .items_center()
+                    .child(gpui::img(crate::ui::icons::glyph(if panel.advanced { crate::ui::icons::Glyph::ArrowDropDown } else { crate::ui::icons::Glyph::ArrowRight }, p.text)).size(px(16.)))
+                    .child("Advanced")
                     .on_click(cx.listener(|this, _, _, cx| this.edit_panel(cx, |p| p.advanced = !p.advanced))),
             )
             .when(panel.advanced, |d| {

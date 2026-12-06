@@ -20,6 +20,7 @@ pub fn run() {
     std::thread::spawn(|| crate::infra::sftp::open_copies::sweep(&crate::infra::sftp::open_copies::root()));
 
     ui::application().run(move |cx: &mut App| {
+        add_fonts(cx);
         #[cfg(target_os = "macos")]
         dock::set_icon();
         actions::bind_keys(cx);
@@ -51,4 +52,25 @@ pub fn run() {
         .expect("failed to open the Portix window");
         cx.activate(true);
     });
+}
+
+/// gpui draws Linux's UI text in IBM Plex Sans; without it installed, it falls
+/// back to a font at regular weight only, so nothing is bold. Portix brings it.
+fn add_fonts(cx: &App) {
+    #[cfg(target_os = "linux")]
+    {
+        let fonts: [&'static [u8]; 6] = [
+            include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf"),
+            include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf"),
+            include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+            include_bytes!("../../assets/fonts/IBMPlexSans-Bold.ttf"),
+            include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf"),
+            include_bytes!("../../assets/fonts/IBMPlexMono-SemiBold.ttf"),
+        ];
+        if let Err(e) = cx.text_system().add_fonts(fonts.map(std::borrow::Cow::Borrowed).into()) {
+            eprintln!("Portix: could not load its fonts: {e}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cx;
 }
