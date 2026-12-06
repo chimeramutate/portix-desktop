@@ -948,7 +948,7 @@ impl Workspace {
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, columns, follow } => self.log(key, text, lines, columns, follow.is_some(), p, cx),
+            Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps } => steps_row(p, steps).into_any_element(),
@@ -1367,7 +1367,7 @@ impl Workspace {
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
     #[allow(clippy::too_many_arguments)]
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
@@ -1574,6 +1574,16 @@ impl Workspace {
         let pick_bg = gpui::rgba((p.accent << 8) | 0x55);
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
         let state = scroll.map_or_else(|| ListState::new(count_lines, ListAlignment::Bottom, px(600.)), |s| s.handle.clone());
+        // Scrolled up to the first line: the extension is asked for older ones, once at a time.
+        let (this_older, k_older, older) = (cx.entity().downgrade(), key.clone(), older.map(str::to_owned));
+        state.set_scroll_handler(move |e, _, cx| {
+            let Some(event) = older.clone().filter(|_| e.visible_range.start == 0) else { return };
+            let _ = this_older.update(cx, |this, cx| {
+                if this.extensions.pages.pages.get(&k_older).is_some_and(|p| !p.busy) {
+                    this.call(k_older.clone(), Some((event, String::new())), true, cx);
+                }
+            });
+        });
         let (aim, aim_list) = (scroll.map(|s| s.aim.clone()), state.clone());
         let list = list(state, move |ix, _, _| {
             let Some(line) = list_rows.get(ix) else {
@@ -1821,7 +1831,7 @@ mod tests {
 
     #[test]
     fn a_log_inside_a_hotbar_is_found() {
-        let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()) };
+        let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()), older: None };
         let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
         assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
     }
