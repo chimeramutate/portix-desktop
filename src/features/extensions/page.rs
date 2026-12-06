@@ -471,6 +471,16 @@ impl Workspace {
                     }
                 }
                 this.extensions.pages.nav_pending.remove(&key);
+                // Steps that go on: the next one runs while these show.
+                let mut next = None;
+                if let (Ok(t), None) = (&tree, &failed) {
+                    each(t, &mut |n| {
+                        if let Node::Steps { next: Some(e), .. } = n {
+                            next.get_or_insert_with(|| e.clone());
+                        }
+                    });
+                }
+                let again = key.clone();
                 let page = this.extensions.pages.pages.entry(key).or_default();
                 page.busy = false;
                 page.quiet = false;
@@ -482,6 +492,9 @@ impl Workspace {
                     None => tree,
                 });
                 cx.notify();
+                if let Some(e) = next {
+                    this.call(again, Some((e, String::new())), true, cx);
+                }
             });
         })
         .detach();
@@ -951,7 +964,7 @@ impl Workspace {
             Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
-            Node::Steps { steps } => steps_row(p, steps).into_any_element(),
+            Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Hotbar { id, items, selected, add, main } => {
@@ -1838,7 +1851,7 @@ mod tests {
 
     #[test]
     fn a_column_with_steps_is_a_connection_screen() {
-        let steps = Node::Steps { steps: vec![] };
+        let steps = Node::Steps { steps: vec![], next: None };
         assert!(connecting(&Node::Column { children: vec![Node::text("Connecting", portix_extension::ui::TextStyle::Title), steps.clone()] }));
         assert!(!connecting(&Node::Column { children: vec![Node::text("x", portix_extension::ui::TextStyle::Body)] }));
         assert!(!connecting(&steps), "steps alone sit where they are put");
