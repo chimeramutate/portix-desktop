@@ -616,9 +616,10 @@ impl Workspace {
                 this.extension_call(k.clone(), Some((id.clone(), value.clone())), cx)
             })
         };
-        let ring = |on: bool, i: usize| {
+        // Ids by tile, so focus and tooltips follow a tile that moved.
+        let ring = |on: bool, tile: &str| {
             div()
-                .id(gpui::SharedString::from(format!("x-{}-{id}-tile-{i}", key.1)))
+                .id(gpui::SharedString::from(format!("x-{}-{id}-tile-{tile}", key.1)))
                 .flex_none()
                 .size(px(48.))
                 .p(px(2.))
@@ -626,16 +627,17 @@ impl Workspace {
                 .border_2()
                 .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
         };
-        let accent = p.accent;
+        let (accent, muted) = (p.accent, p.muted);
         let tiles: Vec<_> = items.iter().enumerate().map(|(i, t)| {
             let (k, bar, tile) = (key.clone(), id.to_owned(), t.id.clone());
             let menu = (key.clone(), id.to_owned(), t.id.clone());
             let drop = (key.clone(), id.to_owned());
-            ring(selected == Some(t.id.as_str()), i)
+            let on = selected == Some(t.id.as_str());
+            ring(on, &t.id)
                 .tab_index(0)
                 .tooltip(portix_ui::tooltip(t.title.clone().into()))
                 .cursor_pointer()
-                .focus(move |f| f.border_color(rgb(accent)))
+                .when(!on, |d| d.focus(move |f| f.border_color(rgb(muted))))
                 .on_click(send(format!("open:{}", t.id)))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                     this.extensions.pages.hotbar_menu = Some((menu.0.clone(), menu.1.clone(), menu.2.clone(), e.position));
@@ -664,11 +666,11 @@ impl Workspace {
                 )
         }).collect();
         let plus = add.then(|| {
-            ring(false, items.len())
+            ring(false, "+")
                 .tab_index(0)
                 .tooltip(portix_ui::tooltip("Add".into()))
                 .cursor_pointer()
-                .focus(move |f| f.border_color(rgb(accent)))
+                .focus(move |f| f.border_color(rgb(muted)))
                 .on_click(send("add".into()))
                 .child(div().size_full().rounded(px(8.)).border_1().border_color(rgb(p.border)).flex().items_center().justify_center().child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::Add, p.muted)).size(px(20.))))
         });
