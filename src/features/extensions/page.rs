@@ -1394,11 +1394,17 @@ impl Workspace {
         let scroll = pages.scrolls.get(key);
         if let Some(s) = scroll {
             // A line that can be shown whole is known by its event, which stays as it opens.
-            let first = rows.first().map(|l| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() }).unwrap_or_default();
+            let line_key = |l: &LogLine| if l.open.is_empty() { format!("{}{}", l.time, l.text) } else { l.open.clone() };
+            let first = rows.first().map(line_key).unwrap_or_default();
             let lens: Vec<usize> = rows.iter().map(|l| l.text.len()).chain(room.then_some(usize::MAX)).collect();
             let (old, same_start) = (s.lens.borrow().len(), *s.first.borrow() == first);
+            // Older lines put before the ones shown: the list keeps its place.
+            let added = count_lines.saturating_sub(old);
+            let prepended = !same_start && added > 0 && old > 0 && rows.get(added).map(line_key).as_ref() == Some(&*s.first.borrow()) && lens[added..] == s.lens.borrow()[..];
             if old != count_lines || !same_start || *s.lens.borrow() != lens {
-                if same_start && count_lines >= old {
+                if prepended {
+                    s.handle.splice(0..0, added);
+                } else if same_start && count_lines >= old {
                     let changed: Vec<usize> = s.lens.borrow().iter().zip(&lens).enumerate().filter(|(_, (a, b))| a != b).map(|(ix, _)| ix).collect();
                     for ix in changed {
                         s.handle.splice(ix..ix + 1, 1);
