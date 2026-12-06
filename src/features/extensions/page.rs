@@ -635,14 +635,45 @@ impl Workspace {
                 .border_2()
                 .border_color(if on { rgb(p.accent) } else { gpui::rgba(0) })
         };
-        let (accent, muted, danger, page_bg) = (p.accent, p.muted, p.danger, p.bg);
+        let (accent, muted, danger, page_bg, text) = (p.accent, p.muted, p.danger, p.bg, p.text);
         let tiles: Vec<_> = items.iter().enumerate().map(|(i, t)| {
             let (k, bar, tile) = (key.clone(), id.to_owned(), t.id.clone());
             let menu = (key.clone(), id.to_owned(), t.id.clone());
             let drop = (key.clone(), id.to_owned());
             let on = selected == Some(t.id.as_str());
+            let group = gpui::SharedString::from(format!("x-{}-{id}-hover-{}", key.1, t.id));
+            let (ck, cbar, cvalue) = (key.clone(), id.to_owned(), format!("remove:{}", t.id));
+            // A tile closes as a tab does: an × at its corner while the pointer is on it.
+            let close = div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-close-{}", key.1, t.id)))
+                .absolute()
+                .top(px(-4.))
+                .left(px(-4.))
+                .size(px(18.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(muted))
+                .cursor_pointer()
+                .invisible()
+                .group_hover(group.clone(), |s| s.visible())
+                .hover(move |s| s.text_color(rgb(text)))
+                .tooltip(portix_ui::tooltip("Close".into()))
+                .child("\u{d7}")
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.extensions.pages.hotbar_menu = None;
+                    this.extension_call(ck.clone(), Some((cbar.clone(), cvalue.clone())), cx)
+                }));
             let tip = if t.alert.is_empty() { t.title.clone() } else { format!("{}\n{}", t.title, t.alert) };
             ring(on, &t.id)
+                .group(group)
                 .relative()
                 .tab_index(0)
                 .tooltip(portix_ui::tooltip(tip.into()))
@@ -678,6 +709,7 @@ impl Workspace {
                 .when(!t.alert.is_empty(), |d| {
                     d.child(div().absolute().top(px(-1.)).right(px(-1.)).size(px(12.)).rounded_full().border_2().border_color(rgb(page_bg)).bg(rgb(danger)))
                 })
+                .child(close)
         }).collect();
         let plus = add.then(|| {
             ring(false, "+")
@@ -719,7 +751,7 @@ impl Workspace {
             .text_sm()
             .text_color(rgb(p.text))
             .hover(|h| h.bg(rgb(p.selected_soft)))
-            .child("Remove from hotbar")
+            .child("Close")
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.extensions.pages.hotbar_menu = None;
                 this.extension_call(k.clone(), Some((bar.clone(), format!("remove:{tile}"))), cx)
