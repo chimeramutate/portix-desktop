@@ -88,6 +88,8 @@ impl Workspace {
         let button = div()
             .id(gpui::SharedString::from(format!("{eid}-button")))
             .h(px(32.))
+            // Wide enough for every quick range, so picking one does not move the row.
+            .min_w(px(212.))
             .flex()
             .items_center()
             .gap_2()
@@ -100,7 +102,7 @@ impl Workspace {
             .text_sm()
             .text_color(rgb(p.text))
             .child(gpui::img(crate::ui::icons::glyph(Glyph::Calendar, p.accent)).size(px(16.)))
-            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+            .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(label))
             .child(crate::ui::icons::caret(open, p.muted))
             .on_click(toggle);
         div()

@@ -849,7 +849,8 @@ impl Workspace {
                 .flex_col()
                 .gap(px(6.))
                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).truncate().child(label.to_owned()))
-                .child(div().w_full().child(list))
+                // The button fills its share always, whatever it says or whether it is open.
+                .child(list.w_full())
                 .into_any_element();
         }
         // A column, like a split's side, stretches it.
