@@ -1636,7 +1636,7 @@ impl Workspace {
                 }
             });
         });
-        let (aim, aim_list) = (scroll.map(|s| s.aim.clone()), state.clone());
+        let (aim, aim_list, jump_list) = (scroll.map(|s| s.aim.clone()), state.clone(), state.clone());
         let list = list(state, move |ix, _, _| {
             let Some(line) = list_rows.get(ix) else {
                 return div().h(px(room_h)).into_any_element();
@@ -1809,7 +1809,46 @@ impl Workspace {
                 .when_some(source_w, |d, w| d.child(head(w, 2)))
                 .child(div().flex_1().child(name(3)))
         });
-        let body = div().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
+        // First and last line, a click away in a long log (an hour, 2000 lines).
+        let jump = (rows.len() > 1).then(|| {
+            let (top, bottom, last) = (jump_list.clone(), jump_list, rows.len() - 1);
+            let go = |id: &str, icon: Glyph, tip: &'static str| {
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}", key.1)))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|h| h.bg(rgb(p.surface_card)))
+                    .tooltip(portix_ui::tooltip(tip.into()))
+                    .child(gpui::img(crate::ui::icons::glyph(icon, p.text)).size(px(16.)))
+            };
+            div()
+                // Over the lines: a click here is not a click on the line under it, which would copy it.
+                .occlude()
+                .absolute()
+                .right(px(12.))
+                .bottom(px(12.))
+                .flex()
+                .flex_col()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .overflow_hidden()
+                .font_family(".SystemUIFont")
+                .child(go("to-top", Glyph::ToTop, "First line").on_click(move |_: &ClickEvent, window, _| {
+                    top.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                    window.refresh();
+                }))
+                .child(go("to-bottom", Glyph::ToBottom, "Last line").border_t_1().border_color(rgb(p.border)).on_click(move |_: &ClickEvent, window, _| {
+                    // The room past the end is not a line: the last one sits at the bottom.
+                    if room { bottom.scroll_to_reveal_item(last) } else { bottom.scroll_to(gpui::ListOffset { item_ix: last + 1, offset_in_item: px(0.) }) }
+                    window.refresh();
+                }))
+        });
+        let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
             d.child(
                 div()
                     .p_4()
@@ -1818,7 +1857,7 @@ impl Workspace {
                     .text_color(rgb(p.muted))
                     .child(format!("No line matches. Find looks through the {total_rows} lines loaded; pick another time range to look through others.")),
             )
-        });
+        }).children(jump);
         div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
     }
 }
