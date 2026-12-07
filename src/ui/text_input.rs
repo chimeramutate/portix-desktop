@@ -34,6 +34,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// The characters typing or pasting may add; the rest are dropped.
+    allow: fn(char) -> bool,
 }
 
 /// What the input shows: one bullet per char when masked.
@@ -129,7 +131,13 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            allow: |c| !c.is_control(),
         }
+    }
+
+    /// Only `allow`ed characters go in, control characters never.
+    pub fn allow_only(&mut self, allow: fn(char) -> bool) {
+        self.allow = allow;
     }
 
     pub fn text(&self) -> String {
@@ -391,8 +399,12 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        splice(&mut self.content, range.clone(), new_text);
+        let allow = self.allow;
+        // A copy of what is typed, wiped like the content: it may be a password.
+        let mut new_text: String = new_text.chars().filter(|&c| !c.is_control() && allow(c)).collect();
+        splice(&mut self.content, range.clone(), &new_text);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        wipe(&mut new_text);
         self.marked_range.take();
         cx.notify();
     }
