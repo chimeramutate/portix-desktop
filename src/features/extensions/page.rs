@@ -906,9 +906,11 @@ impl Workspace {
         if inline {
             // In a row of controls: the label over it. The selects share the
             // row's room alike, so they keep even gaps and the row wraps late.
+            // 140 px each: three selects, a time range and a button share one
+            // line in a 1200 px window; the names are cut short, not the row.
             return div()
                 .flex_1()
-                .min_w(px(160.))
+                .min_w(px(140.))
                 .max_w(px(320.))
                 .flex()
                 .flex_col()
@@ -1175,7 +1177,18 @@ impl Workspace {
                 chars_width(longest, 64., 360.)
             })
             .collect();
-        let col = move |i: usize| div().flex_basis(px(basis.get(i).copied().unwrap_or(96.))).flex_grow().flex_shrink().min_w_0();
+        // Never narrower than its longest word, so a word is not broken across lines.
+        let floor: Vec<f32> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let word = |t: &str, per: f32| t.split_whitespace().map(|w| w.chars().count() as f32 * per).fold(0., f32::max);
+                let cells = rows.iter().filter_map(|r| r.cells.get(i)).map(|t| word(t, 8.5)).fold(0., f32::max);
+                // The first column also holds the status dot.
+                (cells.max(word(c, 7.5)) + if i == 0 { 20. } else { 8. }).min(360.)
+            })
+            .collect();
+        let col = move |i: usize| div().flex_basis(px(basis.get(i).copied().unwrap_or(96.))).flex_grow().flex_shrink().min_w(px(floor.get(i).copied().unwrap_or(0.)));
         let copied = self.extensions.pages.copied_cell.as_ref().filter(|(k, t, ..)| k == key && t == id).map(|(_, _, r, c)| (*r, *c));
         let header = div()
             .flex()
@@ -1571,7 +1584,7 @@ impl Workspace {
                                     i.read(cx).focus_handle(cx).focus(window);
                                 })
                         });
-                        div().w(px(260.)).relative().flex().flex_col().child(i).children(clear)
+                        div().w(px(220.)).relative().flex().flex_col().child(i).children(clear)
                     }))
                     .child(
                         div()
@@ -1612,12 +1625,13 @@ impl Workspace {
                                 cx.notify();
                             }))
                     })
-                    .child(div().flex_none().min_w(px(72.)).whitespace_nowrap().text_sm().text_color(rgb(p.muted)).child(count)),
+                    // Room for "3 of 12" only while finding, so the hint beside it fits otherwise.
+                    .when(!count.is_empty(), |d| d.child(div().flex_none().min_w(px(72.)).whitespace_nowrap().text_sm().text_color(rgb(p.muted)).child(count))),
             )
             // Kept to the right; too narrow, it ends in "…" rather than losing its start.
             .child(
                 div().flex_1().min_w_0().flex().justify_end().child(
-                    div().min_w_0().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Drag to copy text, click to copy a line".to_owned() } else { copied }),
+                    div().min_w_0().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Click or drag to copy".to_owned() } else { copied }),
                 ),
             )
             .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
