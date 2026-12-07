@@ -43,13 +43,14 @@ impl Render for Workspace {
         };
         // A newer Portix: its button leads the top bar's right side, in every view.
         let mut update = self.update.as_ref().map(|r| {
-            button(p, "portix-update", if self.updating { "Downloading\u{2026}" } else { "Update" }, true)
+            let ready = self.ready.is_some();
+            button(p, "portix-update", if ready { "Relaunch" } else if self.updating { "Downloading\u{2026}" } else { "Update" }, true)
                 .occlude()
                 .h(px(26.))
                 .text_xs()
-                .tooltip(ui::tooltip(format!("Portix {} is out; this is {}", r.version(), crate::infra::extensions::PORTIX).into()))
+                .tooltip(ui::tooltip(if ready { format!("Portix {} is in place: relaunch to use it", r.version()) } else { format!("Portix {} is out; this is {}", r.version(), crate::infra::extensions::PORTIX) }.into()))
                 .when(self.updating, |b| b.opacity(0.6).cursor_default())
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.update_portix(cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| if ready { this.relaunch_portix(cx) } else { this.update_portix(cx) }))
         });
 
         div()
