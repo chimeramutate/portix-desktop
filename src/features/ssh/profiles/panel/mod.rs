@@ -269,6 +269,7 @@ impl Workspace {
             startup_command: text(&draft.startup_command, false),
             font_size: text(&draft.font_size, false),
         };
+        inputs.host.update(cx, |i, _| i.allow_only(Draft::host_char));
         // Typing re-renders the live card, the chips and the placeholder.
         let observe = inputs.all().map(|i| cx.observe(i, |_, _, cx| cx.notify())).into();
         window.focus(&inputs.name.focus_handle(cx));

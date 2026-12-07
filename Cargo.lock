@@ -4888,6 +4888,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "cocoa 0.26.0",
+ "embed-resource",
  "libc",
  "portix-extension",
  "portix-ssh",

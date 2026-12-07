@@ -46,6 +46,10 @@ cocoa = "0.26"
 # Saved passwords in the Credential Manager, and whether a process still runs.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_Threading"] }
 
+# The exe's icon, name and version (build.rs); already in the lock through gpui.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 # `cargo deb --no-build` after `cargo build --release`: Debian and Ubuntu.
 [package.metadata.deb]
 name = "portix"

@@ -73,6 +73,12 @@ impl Draft {
         if self.name.trim().is_empty() || self.host.trim().is_empty() {
             return Err("Profile name and host are required.".into());
         }
+        if !connect::valid_host(self.host.trim()) {
+            return Err("Host must be a name or an IP address: letters, digits, dots, dashes, or an IPv6 address.".into());
+        }
+        if !self.username.trim().is_empty() && !connect::valid_user(self.username.trim()) {
+            return Err("Username may use letters, digits, dots, dashes and underscores, up to 32.".into());
+        }
         if self.port_num().is_none() {
             return Err("Port must be a number from 1 to 65535.".into());
         }
@@ -80,6 +86,11 @@ impl Draft {
             return Err("Font size must be a number from 8 to 32.".into());
         }
         Ok(())
+    }
+
+    /// What the Host field lets in: a name, an IPv4 or an IPv6 address.
+    pub fn host_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || ".-:".contains(c)
     }
 
     /// Every key but credentialLabel, as the Flutter app writes it.
@@ -92,7 +103,7 @@ impl Draft {
             ("group", json!(group)),
             ("tags", json!(self.tags)),
             ("color", json!(self.color)),
-            ("host", json!(self.host)),
+            ("host", json!(self.host.trim())),
             ("port", json!(self.port_num().unwrap_or(22))),
             ("username", json!(self.username)),
             ("authMethod", json!(if self.auth == AuthMethod::Password { "password" } else { "sshKey" })),
@@ -203,6 +214,16 @@ mod tests {
             assert_eq!(Draft { font_size: f.into(), ..named("n", "h") }.validate().unwrap_err(), font);
         }
         assert!(Draft { font_size: "13.5".into(), ..named("n", "h") }.validate().is_ok());
+        let host = "Host must be a name or an IP address: letters, digits, dots, dashes, or an IPv6 address.";
+        for h in ["a b", "-oProxyCommand=x", "h;rm", "h\tx", "ü.example"] {
+            assert_eq!(named("n", h).validate().unwrap_err(), host, "{h:?}");
+        }
+        for h in ["db-1.example.com", "10.0.0.5", "fe80::1", " h.example "] {
+            assert!(named("n", h).validate().is_ok(), "{h:?}");
+        }
+        let user = "Username may use letters, digits, dots, dashes and underscores, up to 32.";
+        assert_eq!(Draft { username: "a b".into(), ..named("n", "h") }.validate().unwrap_err(), user);
+        assert!(Draft { username: "deploy_1".into(), ..named("n", "h") }.validate().is_ok());
     }
 
     #[test]

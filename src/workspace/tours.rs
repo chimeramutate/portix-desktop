@@ -41,9 +41,22 @@ fn tour(id: &'static str) -> Tour {
     Tour { id: id.into(), steps }
 }
 
+/// Every tour id, the appearance picker's included.
+const ALL: [&str; 4] = [super::appearance::SEEN_ID, "gallery", "new_profile", "files"];
+
 /// The file listing the tours already shown, beside settings.json.
+/// Tours are for a new install: where an earlier Portix left profiles or
+/// settings but never asked how it looks, an update brought the tours, and
+/// they count as shown. The demo seeds its profiles, yet starts like a new install.
 pub(crate) fn seen(store: &std::path::Path) -> Seen {
-    Seen::load(settings::path(store).with_file_name("tours_seen"))
+    let mut seen = Seen::load(settings::path(store).with_file_name("tours_seen"));
+    let used = store.exists() || settings::path(store).exists();
+    if !seen.contains(super::appearance::SEEN_ID) && used && !crate::infra::ssh::backend::on() {
+        for id in ALL {
+            let _ = seen.mark(id);
+        }
+    }
+    seen
 }
 
 impl Workspace {
@@ -57,6 +70,8 @@ impl Workspace {
         // Not over another menu, dialog or message: those come first.
         // First start: how Portix looks is asked before any tour.
         if !self.appearance_open && !self.tours_seen.contains(super::appearance::SEEN_ID) && self.asking.is_none() {
+            // Noted now: a first start quit with the picker open is still a new install.
+            let _ = self.tours_seen.mark(super::appearance::SEEN_ID);
             self.open_appearance(window, cx);
         }
         let busy = self.appearance_open
@@ -109,7 +124,8 @@ impl Workspace {
 
     /// Help → Show Tour Again: every tour shows once more, this view's now.
     pub(super) fn show_tours_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = self.tours_seen.clear() {
+        // The appearance picker stays asked: View → Appearance… is where it lives now.
+        if let Err(e) = self.tours_seen.clear().and_then(|()| self.tours_seen.mark(super::appearance::SEEN_ID)) {
             self.open_error = Some(("Could not reset the tours".into(), e));
         }
         self.end_tour(window);
@@ -128,10 +144,44 @@ mod tests {
         assert_eq!(tour_for(View::Profiles, false), Some("gallery"), "editing a profile is not the new-profile form");
         assert_eq!(tour_for(View::Files, false), Some("files"));
         assert_eq!(tour_for(View::Terminals, false), None);
-        for id in ["gallery", "new_profile", "files"] {
+        for id in &ALL[1..] {
             let t = tour(id);
             let anchors: std::collections::HashSet<_> = t.steps.iter().map(|s| s.anchor.clone()).collect();
             assert!(!t.steps.is_empty() && anchors.len() == t.steps.len(), "{id}");
         }
+    }
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("portix-tours-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_new_install_has_seen_nothing() {
+        let s = seen(&dir("new").join("profiles.json"));
+        assert!(ALL.iter().all(|id| !s.contains(id)));
+    }
+
+    #[test]
+    fn an_update_has_seen_every_tour() {
+        for file in ["profiles.json", "settings.json"] {
+            let d = dir(file);
+            std::fs::write(d.join(file), "[]").unwrap();
+            let s = seen(&d.join("profiles.json"));
+            assert!(ALL.iter().all(|id| s.contains(id)), "{file}");
+        }
+    }
+
+    #[test]
+    fn show_tour_again_lasts_past_a_restart() {
+        let d = dir("again");
+        let store = d.join("profiles.json");
+        std::fs::write(&store, "[]").unwrap();
+        let mut s = seen(&store);
+        s.clear().and_then(|()| s.mark(crate::workspace::appearance::SEEN_ID)).unwrap();
+        let s = seen(&store);
+        assert!(!s.contains("gallery") && s.contains("appearance"));
     }
 }

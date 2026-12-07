@@ -35,7 +35,7 @@ pub fn chain<'a>(target: &'a Profile, all: &'a [Profile]) -> Result<Vec<&'a Prof
     Ok(out)
 }
 
-fn valid_user(u: &str) -> bool {
+pub(crate) fn valid_user(u: &str) -> bool {
     !u.is_empty()
         && u.len() <= 32
         && !u.starts_with('-')
@@ -43,7 +43,7 @@ fn valid_user(u: &str) -> bool {
 }
 
 /// The host reaches known_hosts, so no whitespace or control characters.
-fn valid_host(h: &str) -> bool {
+pub(crate) fn valid_host(h: &str) -> bool {
     if h.is_empty() || h.len() > 253 || h.starts_with('-') {
         return false;
     }
