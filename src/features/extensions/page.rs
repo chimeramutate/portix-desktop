@@ -159,6 +159,20 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
     found
 }
 
+/// The event to send every few seconds: a live log's, else a `Refresh`'s.
+fn tick_of(tree: &Node) -> Option<String> {
+    if let Some((_, Some(event))) = log_of(tree) {
+        return Some(event.to_owned());
+    }
+    let mut found = None;
+    each(tree, &mut |n| {
+        if let Node::Refresh { event } = n {
+            found.get_or_insert_with(|| event.clone());
+        }
+    });
+    found
+}
+
 /// A hotbar tile being dragged to another place.
 #[derive(Clone)]
 struct DraggedTile {
@@ -405,8 +419,7 @@ impl Workspace {
         let Some(key) = self.extensions.pages.current.clone() else { return };
         let Some(page) = self.extensions.pages.pages.get(&key).filter(|p| !p.busy) else { return };
         let Some(Ok(tree)) = &page.tree else { return };
-        if let Some((_, Some(event))) = log_of(tree) {
-            let event = event.to_owned();
+        if let Some(event) = tick_of(tree) {
             self.call(key, Some((event, String::new())), true, cx);
         }
     }
@@ -918,6 +931,8 @@ impl Workspace {
 
     fn ext_node(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         match node {
+            // Nothing to draw, and no gap taken: it only keeps the page refreshing.
+            Node::Refresh { .. } => div().hidden().into_any_element(),
             Node::Column { children } => div().flex().flex_col().gap_3().children(children.iter().map(|c| self.ext_node(key, c, p, cx))).into_any_element(),
             Node::Row { children } => div()
                 .flex()
@@ -1937,6 +1952,10 @@ mod tests {
         let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()), older: None };
         let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
         assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
+        assert_eq!(tick_of(&tree).as_deref(), Some("tick"), "a live log ticks");
+        let page = Node::Column { children: vec![Node::text("Rolling out", TextStyle::Body), Node::Refresh { event: "rollout".into() }] };
+        assert_eq!(tick_of(&page).as_deref(), Some("rollout"), "a page that is changing ticks");
+        assert_eq!(tick_of(&Node::text("still", TextStyle::Body)), None);
     }
 
     #[test]
