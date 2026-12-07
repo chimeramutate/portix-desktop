@@ -175,6 +175,8 @@ pub struct Workspace {
     pub(crate) update: Option<crate::infra::app_update::Release>,
     /// Its installer is downloading.
     pub(crate) updating: bool,
+    /// It is in place: the top bar's button relaunches into it.
+    pub(crate) ready: Option<crate::infra::app_update::Ready>,
     /// The top bar's menu that is open, on Linux and Windows.
     pub(crate) app_menu: Option<usize>,
     /// The menu a click outside it just closed: a click on its name keeps it closed.
@@ -301,6 +303,7 @@ impl Workspace {
             open_error: None,
             update: None,
             updating: false,
+            ready: None,
             app_menu: None,
             app_menu_closed: None,
             app_menu_row: None,

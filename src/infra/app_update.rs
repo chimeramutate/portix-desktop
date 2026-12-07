@@ -118,31 +118,135 @@ fn downloads() -> PathBuf {
     backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir)
 }
 
-/// Gets `release` going on this system and says what happens next.
+/// What Relaunch does once a newer Portix is in place.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ready {
+    /// The new Portix stands here: it starts once this one has quit.
+    Start(PathBuf),
+    /// Windows: the installer, run quietly as this Portix quits; it starts the new one.
+    Installer(PathBuf),
+}
+
+/// How far an update got by itself.
+pub enum Installed {
+    /// In place, or ready to go in: Relaunch finishes it.
+    Ready(Ready),
+    /// The user installs it (a .deb or .rpm, or Portix not run from its app):
+    /// what to do, and the program file that changes once they have.
+    ByHand(String, Option<PathBuf>),
+}
+
+/// This program's file. On Linux a file replaced while running reads "… (deleted)".
+fn this_program() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let text = exe.to_string_lossy();
+    Some(text.strip_suffix(" (deleted)").map_or(exe.clone(), PathBuf::from))
+}
+
+/// The `Portix.app` this Portix runs from: `…/Portix.app/Contents/MacOS/portix`.
+fn running_bundle(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors().nth(3).filter(|b| b.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+}
+
+/// Puts the app in `dmg` where `bundle` is: copied beside it, then swapped
+/// in with two renames, so a failed copy leaves this Portix as it was.
+/// A running app's files may be replaced; it keeps running from what it loaded.
+fn replace_bundle(dmg: &Path, bundle: &Path) -> Result<(), String> {
+    let run = |cmd: &mut std::process::Command| -> Result<(), String> {
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
+    };
+    let parent = bundle.parent().ok_or("Portix's folder could not be found.")?;
+    let mount = dmg.with_extension("mount");
+    let _ = std::fs::create_dir_all(&mount);
+    run(std::process::Command::new("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mount).arg(dmg))?;
+    let done = (|| {
+        let app = std::fs::read_dir(&mount).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app")).ok_or("The download has no Portix in it.")?;
+        let (new, old) = (parent.join(".Portix-update.app"), parent.join(".Portix-old.app"));
+        let _ = std::fs::remove_dir_all(&new);
+        let _ = std::fs::remove_dir_all(&old);
+        run(std::process::Command::new("/usr/bin/ditto").arg(&app).arg(&new))?;
+        std::fs::rename(bundle, &old).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&new, bundle) {
+            let _ = std::fs::rename(&old, bundle);
+            return Err(e.to_string());
+        }
+        let _ = std::fs::remove_dir_all(&old);
+        Ok(())
+    })();
+    let _ = run(std::process::Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(&mount));
+    let _ = std::fs::remove_dir(&mount);
+    let _ = std::fs::remove_file(dmg);
+    done
+}
+
+/// Gets `release` in place on this system, or says what the user does.
 /// Blocks; run it off the UI thread.
-pub fn install(release: &Release) -> Result<String, String> {
+pub fn install(release: &Release) -> Result<Installed, String> {
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file());
     let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
     let Some(name) = asset_for(&names, std::env::consts::OS, std::env::consts::ARCH, appimage.is_some()) else {
         // A .deb or .rpm (or a system without a build): the release page has them.
         apps::open_url(&release.html_url).map_err(|e| e.to_string())?;
-        return Ok(format!("The page of Portix {} is open in your browser: install the package for your system from there.", release.version()));
+        let said = format!("The page of Portix {} is open in your browser: install the package for your system, and Portix offers to relaunch.", release.version());
+        return Ok(Installed::ByHand(said, this_program()));
     };
     let asset = release.assets.iter().find(|a| a.name == name).ok_or("The installer went missing from the release.")?;
     let bytes = download(asset)?;
     if let Some(running) = appimage {
         // The AppImage is replaced where it is; the next start is the new one.
         write_whole(&running, &bytes)?;
-        return Ok(format!("Portix {} is in place. Restart Portix to use it.", release.version()));
+        return Ok(Installed::Ready(Ready::Start(running)));
+    }
+    if cfg!(windows) {
+        let path = std::env::temp_dir().join(name);
+        write_whole(&path, &bytes)?;
+        return Ok(Installed::Ready(Ready::Installer(path)));
+    }
+    if let Some(bundle) = this_program().as_deref().and_then(running_bundle) {
+        let dmg = std::env::temp_dir().join(name);
+        write_whole(&dmg, &bytes)?;
+        match replace_bundle(&dmg, &bundle) {
+            Ok(()) => return Ok(Installed::Ready(Ready::Start(bundle))),
+            // A folder Portix may not write to: the drag in Finder still works.
+            Err(_) => {}
+        }
     }
     let path = downloads().join(name);
     write_whole(&path, &bytes)?;
     apps::open(crate::domain::sftp::editors::DEFAULT_APP, &path).map_err(|e| e.to_string())?;
-    Ok(if cfg!(target_os = "macos") {
-        format!("Portix {} is open in Finder: drag it to Applications, replacing this one, then start it again.", release.version())
-    } else {
-        format!("The Portix {} installer has started. Close Portix when it asks.", release.version())
-    })
+    Ok(Installed::ByHand(format!("Portix {} is open in Finder: quit Portix, drag it to Applications, then start it again.", release.version()), None))
+}
+
+/// Starts what `ready` names once this Portix has quit; the caller quits next.
+pub fn relaunch(ready: &Ready) -> std::io::Result<()> {
+    match ready {
+        Ready::Installer(setup) => {
+            // Closes this Portix if it is still there, and starts the new one when done.
+            std::process::Command::new(setup).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"]).spawn()?;
+        }
+        Ready::Start(path) => {
+            // Waits for this process to end, so the two never run at once.
+            let start: Vec<&std::ffi::OsStr> = if cfg!(target_os = "macos") { vec!["/usr/bin/open".as_ref(), path.as_os_str()] } else { vec![path.as_os_str()] };
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"pid=$1; shift; while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done; exec "$@""#)
+                .arg("sh")
+                .arg(std::process::id().to_string())
+                .args(start)
+                .spawn()?;
+        }
+    }
+    Ok(())
+}
+
+/// When the program file is replaced, as a package manager does: its time changes.
+pub fn changed_since(path: &Path, at: std::time::SystemTime) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t != at)
+}
+
+pub fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 #[cfg(test)]
@@ -159,6 +263,12 @@ mod tests {
         assert_eq!(asset_for(&new, "linux", "x86_64", false), None, "a .deb install: its package manager updates it");
         let old = ["Portix-0.1.1-macos-universal.dmg"];
         assert_eq!(asset_for(&old, "macos", "aarch64", false), Some("Portix-0.1.1-macos-universal.dmg"));
+    }
+
+    #[test]
+    fn the_running_app_is_the_bundle_around_its_program() {
+        assert_eq!(running_bundle(Path::new("/Applications/Portix.app/Contents/MacOS/portix")), Some(PathBuf::from("/Applications/Portix.app")));
+        assert_eq!(running_bundle(Path::new("/Users/me/portix/target/release/portix")), None, "a build run from its folder is not an app");
     }
 
     #[test]

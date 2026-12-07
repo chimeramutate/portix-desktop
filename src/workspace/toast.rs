@@ -10,6 +10,7 @@ use portix_ui::{self as ui, Palette, gpui};
 use gpui::{AnyElement, Context, FontWeight, div, img, prelude::*, px, rgb};
 
 use super::Workspace;
+use crate::infra::app_update::{self, Installed, Ready};
 use crate::infra::runtime::runtime;
 use crate::infra::sftp::apps;
 use crate::ui::form_widgets::small_button;
@@ -32,17 +33,50 @@ impl Workspace {
         self.updating = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let version = release.version().to_owned();
             let done = runtime().spawn_blocking(move || crate::infra::app_update::install(&release)).await.unwrap_or_else(|e| Err(e.to_string()));
-            let _ = this.update(cx, |this, cx| {
+            let watch = this.update(cx, |this, cx| {
                 this.updating = false;
+                let mut watch = None;
                 match done {
-                    Ok(next) => this.toast("Updating Portix".into(), next, None, cx),
+                    Ok(Installed::Ready(ready)) => this.updated(ready, &version, cx),
+                    Ok(Installed::ByHand(next, program)) => {
+                        this.toast("Updating Portix".into(), next, None, cx);
+                        watch = program;
+                    }
                     Err(e) => this.open_error = Some(("Could not update Portix".into(), e)),
                 }
                 cx.notify();
+                watch
             });
+            // Installed by its package manager: once its file is replaced, it can relaunch.
+            let Some(program) = watch.ok().flatten() else { return };
+            let Some(at) = app_update::modified(&program) else { return };
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                if app_update::changed_since(&program, at) {
+                    let _ = this.update(cx, |this, cx| this.updated(Ready::Start(program.clone()), &version, cx));
+                    return;
+                }
+            }
         })
         .detach();
+    }
+
+    /// The newer Portix is in place: the top bar's button relaunches into it.
+    fn updated(&mut self, ready: Ready, version: &str, cx: &mut Context<Self>) {
+        self.ready = Some(ready);
+        self.toast(format!("Portix {version} is ready"), "Relaunch in the top bar starts it; open sessions close.".into(), None, cx);
+    }
+
+    /// Quits into the newer Portix.
+    pub(crate) fn relaunch_portix(&mut self, cx: &mut Context<Self>) {
+        let Some(ready) = &self.ready else { return };
+        match app_update::relaunch(ready) {
+            Ok(()) => cx.quit(),
+            Err(e) => self.open_error = Some(("Could not relaunch Portix".into(), e.to_string())),
+        }
+        cx.notify();
     }
 
     /// Looks for a newer Portix now, from Help, and says what it found.

@@ -26,6 +26,10 @@ OutputBaseFilename=Portix-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; An update run quietly from Portix closes it if it is still open, and starts
+; the new one itself (the last [Run] line), not a second one as well.
+CloseApplications=yes
+RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -41,3 +45,4 @@ Name: "{autodesktop}\Portix"; Filename: "{app}\portix.exe"; IconFilename: "{app}
 
 [Run]
 Filename: "{app}\portix.exe"; Description: "{cm:LaunchProgram,Portix}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\portix.exe"; Flags: nowait; Check: WizardSilent
