@@ -556,7 +556,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).into_any_element();
+            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -566,7 +566,7 @@ impl Workspace {
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
-            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).into_any_element();
+            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
@@ -584,7 +584,26 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
-        self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).into_any_element()
+        self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.confirm_view(&key, p, cx)).into_any_element()
+    }
+
+    /// The page's question, if it asks one, in a dialog over the whole page.
+    fn confirm_view(&self, key: &Key, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Ok(tree)) = self.extensions.pages.pages.get(key).and_then(|p| p.tree.as_ref()) else { return None };
+        let mut found = None;
+        each(tree, &mut |n| {
+            if let Node::Confirm { id, title, text, confirm } = n {
+                found.get_or_insert_with(|| (id.clone(), title.clone(), text.clone(), confirm.clone()));
+            }
+        });
+        let (id, title, text, confirm) = found?;
+        let send = |value: &'static str| {
+            let (k, id) = (key.clone(), id.clone());
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((id.clone(), value.into())), cx))
+        };
+        let buttons = [button(p, "ext-confirm-no", "Cancel", false).on_click(send("")), button(p, "ext-confirm-yes", &confirm, true).on_click(send("yes"))];
+        let body = [div().text_sm().text_color(rgb(p.muted)).child(text).into_any_element()];
+        Some(crate::ui::dialogs::overlay(p, title, body, buttons).into_any_element())
     }
 
     /// The page with the view's name on top; the body goes after it.
@@ -934,7 +953,8 @@ impl Workspace {
     fn ext_node(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         match node {
             // Nothing to draw, and no gap taken: it only keeps the page refreshing.
-            Node::Refresh { .. } => div().hidden().into_any_element(),
+            // Drawn over the page by `confirm_view`.
+            Node::Refresh { .. } | Node::Confirm { .. } => div().hidden().into_any_element(),
             Node::Column { children } => div().flex().flex_col().gap_3().children(children.iter().map(|c| self.ext_node(key, c, p, cx))).into_any_element(),
             Node::Row { children } => div()
                 .flex()
