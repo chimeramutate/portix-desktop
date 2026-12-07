@@ -84,6 +84,10 @@ pub struct Pages {
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
     searches: HashMap<(Key, String), Entity<TextInput>>,
+    /// Which hotbar tile, tab and nav item each view shows: its fields and
+    /// search boxes are kept apart by it, so text typed in one cluster or tab
+    /// stays there.
+    scope: HashMap<Key, String>,
     /// The match a view's log find bar is on.
     found: HashMap<Key, usize>,
     scrolls: HashMap<Key, LogScroll>,
@@ -117,6 +121,29 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
         Node::Split { side, main } => side.iter().chain(main).for_each(|c| each(c, f)),
         Node::Hotbar { main, .. } => each(main, f),
         _ => {}
+    }
+}
+
+/// The tile, tab and nav item `tree` has chosen, as one string.
+fn scope_of(tree: &Node) -> String {
+    let mut scope = String::new();
+    each(tree, &mut |n| match n {
+        Node::Hotbar { id, selected, .. } | Node::Tabs { id, selected, .. } | Node::Nav { id, selected, .. } => {
+            scope.push_str(&format!("{id}={}\u{1f}", selected.as_deref().unwrap_or("")));
+        }
+        _ => {}
+    });
+    scope
+}
+
+impl Pages {
+    /// A form or search box id within what `key` shows now.
+    fn scoped(&self, key: &Key, id: &str) -> String {
+        format!("{}{id}", self.scope.get(key).map_or("", String::as_str))
+    }
+
+    fn search(&self, key: &Key, id: &str) -> Option<&Entity<TextInput>> {
+        self.searches.get(&(key.clone(), self.scoped(key, id)))
     }
 }
 
@@ -329,6 +356,7 @@ impl Pages {
         self.pages.retain(|(ext, _), _| ext != id);
         self.inputs.retain(|((ext, _), ..), _| ext != id);
         self.searches.retain(|((ext, _), _), _| ext != id);
+        self.scope.retain(|(ext, _), _| ext != id);
         self.found.retain(|(ext, _), _| ext != id);
         self.scrolls.retain(|(ext, _), _| ext != id);
         if self.current.as_ref().is_some_and(|(ext, _)| ext == id) {
@@ -417,6 +445,7 @@ impl Workspace {
                 // A text field is made once and kept, so what the user typed stays across redraws.
                 let (mut wanted, mut boxes) = (Vec::new(), Vec::new());
                 if let Ok(t) = &tree {
+                    this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
                         Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
@@ -442,14 +471,14 @@ impl Workspace {
                     }
                 }
                 for (form, name, secret) in wanted {
-                    let k = (key.clone(), form, name);
+                    let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
                         let input = cx.new(|cx| TextInput::new(secret, cx));
                         this.extensions.pages.inputs.insert(k, input);
                     }
                 }
                 for b in boxes {
-                    let k = (key.clone(), b);
+                    let k = (key.clone(), this.extensions.pages.scoped(&key, &b));
                     if !this.extensions.pages.searches.contains_key(&k) {
                         let input = cx.new(|cx| TextInput::new(false, cx));
                         // Typing redraws the rows or matches here, and starts at the first match.
@@ -464,7 +493,7 @@ impl Workspace {
                             cx.notify();
                         })
                         .detach();
-                        if k.1 == LOG {
+                        if b == LOG {
                             this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lens: RefCell::default(), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
@@ -693,6 +722,12 @@ impl Workspace {
                 .tab_index(0)
                 .tooltip(portix_ui::tooltip(tip.into()))
                 .cursor_pointer()
+                // The ring shows where Tab is, not the tile clicked last, or two
+                // tiles would look chosen; a click puts focus back on the window.
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, _| {
+                    window.prevent_default();
+                    window.focus(&this.root_focus);
+                }))
                 .when(!on, |d| d.focus(move |f| f.border_color(rgb(muted))))
                 .on_click(send(format!("open:{}", t.id)))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
@@ -731,6 +766,10 @@ impl Workspace {
                 .tab_index(0)
                 .tooltip(portix_ui::tooltip("Add".into()))
                 .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, window, _| {
+                    window.prevent_default();
+                    window.focus(&this.root_focus);
+                }))
                 .focus(move |f| f.border_color(rgb(muted)))
                 .on_click(send("add".into()))
                 .child(div().size_full().rounded(px(8.)).border_1().border_color(rgb(p.border)).flex().items_center().justify_center().child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::Add, p.muted)).size(px(20.))))
@@ -932,7 +971,7 @@ impl Workspace {
             Node::Form { id, fields, submit } => {
                 let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
                     .iter()
-                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), id.clone(), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
+                    .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), self.extensions.pages.scoped(key, id), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
                     .collect();
                 let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
                 let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1022,7 +1061,7 @@ impl Workspace {
                 }
             }
         };
-        let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
+        let input = search.and_then(|_| self.extensions.pages.search(key, id).cloned());
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         // The first column takes the room left; the others fit what they hold.
         let widths: Rc<Vec<f32>> = Rc::new(
@@ -1258,7 +1297,7 @@ impl Workspace {
     /// Cards in a grid, like the SSH profiles; the search box hides cards
     /// without the typed text.
     fn ext_cards(&self, key: &Key, id: &str, cards: &[Card], search: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
-        let input = search.and_then(|_| self.extensions.pages.searches.get(&(key.clone(), id.to_owned())).cloned());
+        let input = search.and_then(|_| self.extensions.pages.search(key, id).cloned());
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         let shown: Vec<(usize, &Card)> = cards.iter().enumerate().filter(|(_, c)| find::row_shown(&[c.title.clone(), c.subtitle.clone(), c.badge.clone()], &query)).collect();
         let none = shown.is_empty() && !cards.is_empty();
@@ -1360,7 +1399,7 @@ impl Workspace {
     /// Moves a log's find bar to the next or previous match.
     fn log_step(&mut self, key: &Key, forward: bool, cx: &mut Context<Self>) {
         let pages = &self.extensions.pages;
-        let query = pages.searches.get(&(key.clone(), LOG.into())).map(|i| i.read(cx).text()).unwrap_or_default();
+        let query = pages.search(key, LOG).map(|i| i.read(cx).text()).unwrap_or_default();
         let Some(Some(Ok(tree))) = pages.pages.get(key).map(|p| p.tree.as_ref()) else { return };
         let count = log_of(tree).map_or(0, |(text, _)| find::find_in(&text, &query).len());
         let now = pages.found.get(key).copied().unwrap_or(0);
@@ -1371,7 +1410,7 @@ impl Workspace {
     /// Puts the cursor in the find bar of the log on screen (Cmd+F).
     pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
-        if let Some(input) = self.extensions.pages.searches.get(&(key, LOG.into())) {
+        if let Some(input) = self.extensions.pages.search(&key, LOG) {
             let handle: FocusHandle = input.read(cx).focus_handle(cx);
             window.focus(&handle);
         }
@@ -1382,7 +1421,7 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
-        let input = pages.searches.get(&(key.clone(), LOG.into())).cloned();
+        let input = pages.search(key, LOG).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
         let q = find::Query::parse(&query);
         // As the log search did: a search shows only the lines it keeps, unless turned off.
@@ -1474,7 +1513,7 @@ impl Workspace {
             .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
             .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
             .on_action(cx.listener(move |this, _: &FindClose, _, cx| {
-                if let Some(i) = this.extensions.pages.searches.get(&(k3.clone(), LOG.into())) {
+                if let Some(i) = this.extensions.pages.search(&k3, LOG) {
                     i.update(cx, |i, cx| {
                         i.clear();
                         cx.notify();
@@ -1841,6 +1880,18 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 mod tests {
     use super::*;
     use portix_ui as ui;
+
+    #[test]
+    fn each_tile_and_tab_keeps_its_own_fields() {
+        let tree = |tile: &str, tab: &str| {
+            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None };
+            Node::Hotbar { id: "h".into(), items: vec![], selected: Some(tile.into()), add: true, main: Box::new(Node::Column { children: vec![tabs] }) }
+        };
+        let a = scope_of(&tree("dev", "1"));
+        assert_eq!(a, scope_of(&tree("dev", "1")));
+        assert_ne!(a, scope_of(&tree("prod", "1")));
+        assert_ne!(a, scope_of(&tree("dev", "2")));
+    }
 
     #[test]
     fn a_log_inside_a_hotbar_is_found() {
