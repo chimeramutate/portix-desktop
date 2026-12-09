@@ -30,9 +30,23 @@ mod time_range;
 pub struct Page {
     /// The last tree drawn, or why there is none.
     pub tree: Option<Result<Node, String>>,
-    pub busy: bool,
-    /// The call running is a live log's tick: nothing to show for it.
-    quiet: bool,
+    /// Calls on their way: a choice made while one runs sends another.
+    calls: u32,
+    /// Those of them the user made, not a live log's tick: the page shows it is loading.
+    loud: u32,
+    /// The choice being sent: its select shows it at once, not when the answer comes.
+    sending: Option<(String, String)>,
+    /// Goes up with each new tree, so what was made from the last one is known stale.
+    drawn: u64,
+}
+
+/// A log's rows and find matches, made once per tree and search, not on
+/// every frame: a log holds up to 10,000 lines.
+struct LogRows {
+    made_from: (u64, String, bool),
+    rows: Rc<Vec<LogLine>>,
+    total: usize,
+    matches: Rc<Vec<(usize, std::ops::Range<usize>)>>,
 }
 
 /// The element id a log's find bar has in `Pages::searches`.
@@ -91,6 +105,7 @@ pub struct Pages {
     /// The match a view's log find bar is on.
     found: HashMap<Key, usize>,
     scrolls: HashMap<Key, LogScroll>,
+    log_rows: RefCell<HashMap<Key, LogRows>>,
     /// Logs that show every line while a search is typed, not only the lines it keeps.
     all_lines: HashSet<Key>,
     /// What a view's log copied last, said beside its find bar.
@@ -161,14 +176,11 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
 
 /// The event to send every few seconds: a live log's, else a `Refresh`'s.
 fn tick_of(tree: &Node) -> Option<String> {
-    if let Some((_, Some(event))) = log_of(tree) {
-        return Some(event.to_owned());
-    }
     let mut found = None;
-    each(tree, &mut |n| {
-        if let Node::Refresh { event } = n {
-            found.get_or_insert_with(|| event.clone());
-        }
+    each(tree, &mut |n| match n {
+        Node::Log { follow: Some(event), .. } => drop(found.insert(event.clone())),
+        Node::Refresh { event } => drop(found.get_or_insert_with(|| event.clone())),
+        _ => {}
     });
     found
 }
@@ -359,6 +371,23 @@ fn step(p: &'static Palette, id: String, arrow: &'static str, second: bool) -> g
 }
 
 /// Width for a column of `chars` characters of small text, within bounds.
+/// A log line's source as it is drawn: `pod/container` as two lines, anything else as one.
+fn source_parts(s: &str) -> impl Iterator<Item = &str> {
+    let (a, b) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
+    std::iter::once(a).chain(b).filter(|p| !p.is_empty())
+}
+
+/// `s` in at most `n` characters, its middle cut out: a pod's name differs at its end.
+fn middle_cut(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    if count <= n || n < 3 {
+        return s.to_owned();
+    }
+    let head = (n - 1) / 2;
+    let tail = n - 1 - head;
+    s.chars().take(head).chain(std::iter::once('\u{2026}')).chain(s.chars().skip(count - tail)).collect()
+}
+
 fn chars_width(chars: usize, min: f32, max: f32) -> f32 {
     (chars as f32 * 7.2 + 8.).clamp(min, max)
 }
@@ -417,7 +446,7 @@ impl Workspace {
             return;
         }
         let Some(key) = self.extensions.pages.current.clone() else { return };
-        let Some(page) = self.extensions.pages.pages.get(&key).filter(|p| !p.busy) else { return };
+        let Some(page) = self.extensions.pages.pages.get(&key).filter(|p| p.calls == 0) else { return };
         let Some(Ok(tree)) = &page.tree else { return };
         if let Some(event) = tick_of(tree) {
             self.call(key, Some((event, String::new())), true, cx);
@@ -440,11 +469,15 @@ impl Workspace {
         let capabilities = installed.manifest.capabilities.clone();
         let pages = &mut self.extensions.pages;
         let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext), crate::infra::ssh::backend::home().unwrap_or_default().join(".portix/profiles.json")));
+        let sending = event.clone().filter(|_| !quiet);
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
         let page = pages.pages.entry(key.clone()).or_default();
-        page.busy = true;
-        page.quiet = quiet;
+        page.calls += 1;
+        page.loud += u32::from(!quiet);
+        if sending.is_some() {
+            page.sending = sending;
+        }
         if !quiet {
             cx.notify();
         }
@@ -524,11 +557,16 @@ impl Workspace {
                 }
                 let again = key.clone();
                 let page = this.extensions.pages.pages.entry(key).or_default();
-                page.busy = false;
-                page.quiet = false;
+                page.calls = page.calls.saturating_sub(1);
+                page.loud = page.loud.saturating_sub(u32::from(!quiet));
+                // An earlier call ended: the later choice still shows until its answer.
+                if page.loud == 0 {
+                    page.sending = None;
+                }
                 if let Some(k) = ssh_exec::take_pending() {
                     this.extensions.pages.host_key = Some(k);
                 }
+                page.drawn += 1;
                 page.tree = Some(match failed {
                     Some(e) => Err(e),
                     None => tree,
@@ -552,7 +590,7 @@ impl Workspace {
             .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
             .map_or_else(|| key.1.clone(), |v| v.label.clone());
         let page = self.extensions.pages.pages.get(&key);
-        let busy = page.is_some_and(|p| p.busy && !p.quiet);
+        let busy = page.is_some_and(|p| p.loud > 0);
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
@@ -622,7 +660,7 @@ impl Workspace {
                 .items_center()
                 .gap_2()
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-                .when(busy, |d| d.child(div().text_xs().text_color(rgb(p.muted)).child("Working\u{2026}"))),
+                .when(busy, |d| d.child(div().flex().items_center().gap_1p5().text_xs().text_color(rgb(p.muted)).child(crate::features::ssh::connecting::spinner("ext-busy", 12., p.muted)).child("Loading\u{2026}"))),
         )
     }
 
@@ -666,13 +704,21 @@ impl Workspace {
         )
     }
 
+    /// What a select or time range shows: the choice on its way to the
+    /// extension while it works, else what the extension last drew.
+    fn shown<'a>(&'a self, key: &Key, id: &str, choices: &'a [String], selected: Option<&'a str>) -> Option<&'a str> {
+        match self.extensions.pages.pages.get(key).and_then(|p| p.sending.as_ref()) {
+            Some((i, v)) if i == id && choices.contains(v) => Some(v.as_str()),
+            _ => selected,
+        }
+    }
+
     fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
-        let busy = self.extensions.pages.pages.get(key).is_some_and(|p| p.busy && !p.quiet);
+        let busy = self.extensions.pages.pages.get(key).is_some_and(|p| p.loud > 0);
         div()
             .flex()
             .gap_5()
             .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(248.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
-            // While the extension works, what is shown is the old answer: dim it.
             .child({
                 // A log fills the column and scrolls itself; anything else
                 // scrolls the column, so a long page reaches its end.
@@ -681,9 +727,9 @@ impl Workspace {
                     each(n, &mut |c| found |= matches!(c, Node::Log { .. }));
                     found
                 });
-                let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).flex_1().min_w_0().h_full().flex().flex_col().gap_3().when(busy, |d| d.opacity(0.55));
+                let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).relative().flex_1().min_w_0().h_full().flex().flex_col().gap_3();
                 let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
-                column.children(main.iter().map(|c| self.ext_node(key, c, p, cx)))
+                column.children(main.iter().map(|c| self.ext_node(key, c, p, cx))).when(busy, |d| d.child(loading_bar(p)))
             })
     }
 
@@ -965,7 +1011,7 @@ impl Workspace {
                 .gap_x_4()
                 .gap_y_3()
                 .children(children.iter().map(|c| match c {
-                    Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), true, p, cx),
+                    Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), true, p, cx),
                     c => self.ext_node(key, c, p, cx),
                 }))
                 .into_any_element(),
@@ -1034,7 +1080,7 @@ impl Workspace {
                     .child(div().flex().child(send_button))
                     .into_any_element()
             }
-            Node::Select { id, label, options, selected } => self.select(key, id, label, options, selected.as_deref(), false, p, cx),
+            Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), false, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
             Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), p, cx),
@@ -1046,7 +1092,7 @@ impl Workspace {
             Node::Hotbar { id, items, selected, add, main } => {
                 div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
             }
-            Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, selected.as_deref(), from, to, p, cx),
+            Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, self.shown(key, id, ranges, selected.as_deref()), from, to, p, cx),
             Node::Empty { title, text } => div()
                 .py_6()
                 .flex()
@@ -1474,18 +1520,27 @@ impl Workspace {
         let q = find::Query::parse(&query);
         // As the log search did: a search shows only the lines it keeps, unless turned off.
         let only = !pages.all_lines.contains(key) && !q.is_empty();
-        // Plain text has only messages.
-        let mut all: Vec<LogLine> = if lines.is_empty() {
-            text_rows(text).into_iter().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
-        } else {
-            lines.iter().map(|l| LogLine { time: local_time(&l.time), ..l.clone() }).collect()
-        };
-        let total_rows = all.len();
-        if only {
-            all.retain(|l| q.keeps(&l.text));
-        }
-        let rows: Rc<Vec<LogLine>> = Rc::new(all);
-        let matches = find::find_in(&rows.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"), &query);
+        let made_from = (pages.pages.get(key).map_or(0, |p| p.drawn), query.clone(), only);
+        let cached = pages.log_rows.borrow().get(key).filter(|c| c.made_from == made_from).map(|c| (c.rows.clone(), c.total, c.matches.clone()));
+        let (rows, total_rows, matches) = cached.unwrap_or_else(|| {
+            // Plain text has only messages.
+            let mut all: Vec<LogLine> = if lines.is_empty() {
+                text_rows(text).into_iter().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
+            } else {
+                lines.iter().map(|l| LogLine { time: local_time(&l.time), ..l.clone() }).collect()
+            };
+            let total = all.len();
+            if only {
+                all.retain(|l| q.keeps(&l.text));
+            }
+            let matches = if query.is_empty() { Vec::new() } else { find::find_in(&all.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"), &query) };
+            let (rows, matches) = (Rc::new(all), Rc::new(matches));
+            // One log's rows are kept, the one drawn: others are made again when shown.
+            let mut cache = pages.log_rows.borrow_mut();
+            cache.clear();
+            cache.insert(key.clone(), LogRows { made_from, rows: rows.clone(), total, matches: matches.clone() });
+            (rows, total, matches)
+        });
         let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
         // Finding, an empty row after the last line lets any match scroll to the
         // top, as in an editor; without it the last screenful of matches cannot move up.
@@ -1668,7 +1723,7 @@ impl Workspace {
         // message keeps most of the width.
         let time_w = rows.iter().map(|r| stamp_lines(&r.time).map(|s| s.chars().count()).max().unwrap_or(0)).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 160.));
         let level_w = rows.iter().any(|r| !r.level.is_empty()).then_some(56.);
-        let source_w = rows.iter().take(2000).map(|r| r.source.chars().count()).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 180.));
+        let source_w = rows.iter().take(2000).map(|r| source_parts(&r.source).map(|s| s.chars().count()).max().unwrap_or(0)).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 200.));
         let by_line = Rc::new(RefCell::new(by_line));
         let (list_rows, this, list_key) = (rows.clone(), cx.entity().downgrade(), key.clone());
         let picked = pages.picked.get(key).copied();
@@ -1677,10 +1732,12 @@ impl Workspace {
         let state = scroll.map_or_else(|| ListState::new(count_lines, ListAlignment::Bottom, px(600.)), |s| s.handle.clone());
         // Scrolled up to the first line: the extension is asked for older ones, once at a time.
         let (this_older, k_older, older) = (cx.entity().downgrade(), key.clone(), older.map(str::to_owned));
+        // First line asks for them too: the list does not call its scroll handler for a jump.
+        let top_older = (this_older.clone(), k_older.clone(), older.clone());
         state.set_scroll_handler(move |e, _, cx| {
             let Some(event) = older.clone().filter(|_| e.visible_range.start == 0) else { return };
             let _ = this_older.update(cx, |this, cx| {
-                if this.extensions.pages.pages.get(&k_older).is_some_and(|p| !p.busy) {
+                if this.extensions.pages.pages.get(&k_older).is_some_and(|p| p.calls == 0) {
                     this.call(k_older.clone(), Some((event, String::new())), true, cx);
                 }
             });
@@ -1768,7 +1825,24 @@ impl Workspace {
                         d.child(div().px_1().rounded(px(3.)).bg(gpui::rgba((c << 8) | 0x24)).text_color(rgb(c)).child(line.level.clone()))
                     }))
                 })
-                .when_some(source_w, |d, w| d.child(div().w(px(w)).flex_none().min_w_0().text_color(rgb(p.muted)).child(line.source.clone())))
+                // Pod over container, one line each as the time over its day: every row
+                // keeps the same height however long the names, and the full one is a hover away.
+                .when_some(source_w, |d, w| {
+                    let fits = ((w - 8.) / 7.2) as usize;
+                    let cut = source_parts(&line.source).any(|s| s.chars().count() > fits);
+                    d.child(
+                        div()
+                            .id(("log-source", ix))
+                            .w(px(w))
+                            .flex_none()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .text_color(rgb(p.muted))
+                            .children(source_parts(&line.source).map(|s| div().whitespace_nowrap().child(middle_cut(s, fits))))
+                            .when(cut, |d| d.tooltip(portix_ui::tooltip(line.source.clone().into()))),
+                    )
+                })
                 // The message wraps in the room left; a cut line says what is left under it.
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
                     d.on_children_prepainted(move |bounds, window, _| {
@@ -1887,9 +1961,17 @@ impl Workspace {
                 .bg(rgb(p.surface))
                 .overflow_hidden()
                 .font_family(".SystemUIFont")
-                .child(go("to-top", Glyph::ToTop, "First line").on_click(move |_: &ClickEvent, window, _| {
+                .child(go("to-top", Glyph::ToTop, "First line").on_click(move |_: &ClickEvent, window, cx| {
                     top.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
                     window.refresh();
+                    let (this, k, older) = &top_older;
+                    if let Some(event) = older.clone() {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.extensions.pages.pages.get(k).is_some_and(|p| p.calls == 0) {
+                                this.call(k.clone(), Some((event, String::new())), true, cx);
+                            }
+                        });
+                    }
                 }))
                 .child(go("to-bottom", Glyph::ToBottom, "Last line").border_t_1().border_color(rgb(p.border)).on_click(move |_: &ClickEvent, window, _| {
                     // The room past the end is not a line: the last one sits at the bottom.
@@ -1915,6 +1997,17 @@ impl Workspace {
 /// well as color), the label, and what it found.
 /// A column with steps in it is a connection being made: Portix shows it
 /// in a card at the middle of the page, as its own connect screen.
+/// A thin bar sliding along the top of the content while the extension works.
+fn loading_bar(p: &'static Palette) -> impl IntoElement {
+    use gpui::AnimationExt;
+    let accent = p.accent;
+    div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(div().absolute().top_0().h_full().w(gpui::relative(0.3)).bg(rgb(accent)).with_animation(
+        "ext-loading",
+        gpui::Animation::new(Duration::from_millis(1100)).repeat(),
+        |d, t| d.left(gpui::relative(t * 1.3 - 0.3)),
+    ))
+}
+
 fn connecting(n: &Node) -> bool {
     matches!(n, Node::Column { children } if children.iter().any(|c| matches!(c, Node::Steps { .. })))
 }
@@ -1968,6 +2061,14 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 mod tests {
     use super::*;
     use portix_ui as ui;
+
+    #[test]
+    fn a_long_source_keeps_both_ends() {
+        assert_eq!(source_parts("web-7c69-dkfww/app").collect::<Vec<_>>(), ["web-7c69-dkfww", "app"]);
+        assert_eq!(source_parts("node-1").collect::<Vec<_>>(), ["node-1"]);
+        assert_eq!(middle_cut("channel-core-system-7c695d4bd8-dkfww", 15), "channel\u{2026}8-dkfww");
+        assert_eq!(middle_cut("ledger-0", 15), "ledger-0");
+    }
 
     #[test]
     fn each_tile_and_tab_keeps_its_own_fields() {
