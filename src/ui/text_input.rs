@@ -159,6 +159,12 @@ impl TextInput {
         self.is_selecting = false;
     }
 
+    /// Selects the whole content, so typing replaces it.
+    pub fn select_everything(&mut self) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+    }
+
     pub fn clear(&mut self) {
         wipe(&mut self.content);
         self.selected_range = 0..0;

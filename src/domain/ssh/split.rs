@@ -19,6 +19,12 @@ pub enum Side {
 }
 
 impl Side {
+    /// The side of a pane nearest a point in it, `x` and `y` from 0 to 1:
+    /// the pane cut along its diagonals into four.
+    pub fn nearest(x: f32, y: f32) -> Side {
+        [(x, Side::Left), (1. - x, Side::Right), (y, Side::Top), (1. - y, Side::Bottom)].into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Side::Right, |(_, s)| s)
+    }
+
     pub fn axis(self) -> Axis {
         match self {
             Side::Left | Side::Right => Axis::Row,
@@ -162,6 +168,14 @@ impl Groups {
         self.list.iter_mut().for_each(|g| g.root.rename(old, new));
     }
 
+    /// Names workspace `group`; a blank name keeps the old one.
+    pub fn set_label(&mut self, group: u64, label: &str) {
+        let label = label.trim();
+        if let Some(g) = self.list.iter_mut().find(|g| g.id == group).filter(|_| !label.is_empty()) {
+            g.label = label.to_owned();
+        }
+    }
+
     /// Takes session `id` out of every group; a group of one dissolves.
     pub fn remove(&mut self, id: &str) {
         for g in &mut self.list {
@@ -203,6 +217,27 @@ impl Groups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_takes_a_new_name_but_not_a_blank_one() {
+        let mut g = Groups::default();
+        let id = g.split("a", "b", Side::Right).unwrap();
+        g.set_label(id, "  prod  ");
+        assert_eq!(g.get(id).unwrap().label, "prod");
+        g.set_label(id, "   ");
+        assert_eq!(g.get(id).unwrap().label, "prod");
+    }
+
+    #[test]
+    fn a_point_splits_toward_its_nearest_edge() {
+        assert_eq!(Side::nearest(0.1, 0.5), Side::Left);
+        assert_eq!(Side::nearest(0.9, 0.5), Side::Right);
+        assert_eq!(Side::nearest(0.5, 0.1), Side::Top);
+        assert_eq!(Side::nearest(0.5, 0.9), Side::Bottom);
+        // Near a corner, the nearer of its two edges.
+        assert_eq!(Side::nearest(0.05, 0.1), Side::Left);
+        assert_eq!(Side::nearest(0.9, 0.97), Side::Bottom);
+    }
 
     fn leaf(id: &str) -> Split {
         Split::Leaf(id.into())

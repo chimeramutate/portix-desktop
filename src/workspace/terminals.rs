@@ -7,6 +7,8 @@ use super::{Workspace, profile_for};
 use crate::features::ssh::terminals::split_view::{DraggedSession, drag_session};
 use crate::features::ssh::terminals::typing::lock;
 use crate::features::ssh::session;
+use crate::app::actions::{DialogCancel, DialogConfirm};
+use crate::ui::text_input::TextInput;
 
 /// Terminal font size from profiles.json; 0, negative, NaN or huge sizes hang the UI.
 pub fn font_size(size: Option<f32>) -> f32 {
@@ -61,6 +63,37 @@ impl Workspace {
         }
     }
 
+    /// Edits workspace `group`'s name in its row.
+    fn start_rename(&mut self, group: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(label) = self.groups.get(group).map(|g| g.label.clone()) else { return };
+        let input = cx.new(|cx| {
+            let mut t = TextInput::new(false, cx);
+            t.set_text(&label);
+            t.select_everything();
+            t
+        });
+        let handle = input.focus_handle(cx);
+        window.focus(&handle);
+        // Clicking elsewhere keeps the name typed so far.
+        let sub = cx.on_focus_out(&handle, window, |this, _, _, cx| this.end_rename(true, cx));
+        self.renaming = Some((group, input, sub));
+        cx.notify();
+    }
+
+    fn end_rename(&mut self, save: bool, cx: &mut Context<Self>) {
+        let Some((group, input, _)) = self.renaming.take() else { return };
+        if save {
+            self.groups.set_label(group, &input.read(cx).text());
+        }
+        cx.notify();
+    }
+
+    fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.get(self.active_session) {
+            window.focus(&s.view.focus_handle(cx));
+        }
+    }
+
     /// One row per workspace (at its first session) and per session on its own.
     pub(super) fn session_panel(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut rows = Vec::new();
@@ -80,13 +113,35 @@ impl Workspace {
 
     fn group_row(&self, group: u64, label: &str, count: usize, p: &'static Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let selected = self.sessions.get(self.active_session).is_some_and(|s| self.groups.of(&s.ssh_id).is_some_and(|g| g.id == group));
+        if let Some((_, input, _)) = self.renaming.as_ref().filter(|(g, ..)| *g == group) {
+            return div()
+                .key_context("Dialog")
+                .mx_2()
+                .mb(px(2.))
+                .flex()
+                .flex_col()
+                .on_action(cx.listener(|this, _: &DialogConfirm, window, cx| {
+                    this.end_rename(true, cx);
+                    this.focus_terminal(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &DialogCancel, window, cx| {
+                    this.end_rename(false, cx);
+                    this.focus_terminal(window, cx);
+                }))
+                .child(input.clone())
+                .into_any_element();
+        }
         div()
             .flex()
             .items_center()
             .child(
                 div().flex_1().min_w_0().child(
-                    ui::side_panel_tile(p, ("workspace", group as usize), Icon::Folder, label.to_owned(), Some(count), selected).on_click(
-                        cx.listener(move |this, _, window, cx| {
+                    ui::side_panel_tile(p, ("workspace", group as usize), Icon::Folder, label.to_owned(), Some(count), selected)
+                        .tooltip(ui::tooltip("Double-click to rename".into()))
+                        .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
+                            if e.click_count() == 2 {
+                                return this.start_rename(group, window, cx);
+                            }
                             // Shows the workspace at the pane last focused in it, else its first.
                             let Some(g) = this.groups.get(group) else { return };
                             let in_group = this.sessions.get(this.active_session).is_some_and(|s| g.root.contains(&s.ssh_id));
@@ -96,8 +151,7 @@ impl Workspace {
                             }
                             window.focus(&this.sessions[this.active_session].view.focus_handle(cx));
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 ),
             )
             .child(

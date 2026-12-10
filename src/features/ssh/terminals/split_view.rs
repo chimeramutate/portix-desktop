@@ -14,8 +14,6 @@ use super::typing::lock;
 use crate::domain::ssh::split::{Axis, Side, Split};
 use crate::workspace::Workspace;
 
-/// How deep the drop strip on each pane edge is, as in the Flutter app.
-const ZONE: f32 = 92.;
 const DIVIDER: f32 = 6.;
 
 /// A session being dragged onto a pane edge.
@@ -189,11 +187,8 @@ impl Workspace {
                 );
             drag_session(head, DraggedSession { id: id.to_owned(), name: s.name.clone() })
         });
-        let zones: Vec<AnyElement> = if dropping {
-            [Side::Left, Side::Right, Side::Top, Side::Bottom].into_iter().map(|side| drop_zone(id, side, p, cx).into_any_element()).collect()
-        } else {
-            Vec::new()
-        };
+        let hint = self.drop_hint.as_ref().filter(|(at, _)| dropping && at == id).map(|(_, side)| *side);
+        let zones = if dropping { Some(drop_zone(id, hint, p, cx)) } else { None };
         div()
             .relative()
             .size_full()
@@ -287,18 +282,50 @@ fn divider(d: DraggedDivider, row: bool, p: &'static Palette, cx: &mut Context<W
         .on_drag(d, |_, _, _, cx| cx.new(|_| NoPreview))
 }
 
-/// The strip on one edge of pane `target` that splits it toward `side`.
-fn drop_zone(target: &str, side: Side, p: &'static Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let target = target.to_owned();
-    let zone = div().id(SharedString::from(format!("zone-{target}-{side:?}"))).absolute().rounded(px(8.));
-    let zone = match side {
-        Side::Left => zone.left_0().top_0().bottom_0().w(px(ZONE)),
-        Side::Right => zone.right_0().top_0().bottom_0().w(px(ZONE)),
-        Side::Top => zone.top_0().left(px(ZONE)).right(px(ZONE)).h(px(ZONE)),
-        Side::Bottom => zone.bottom_0().left(px(ZONE)).right(px(ZONE)).h(px(ZONE)),
-    };
-    zone.drag_over::<DraggedSession>(move |s, _, _, _| s.bg(ui::alpha(p.accent, 0.34)).border_2().border_color(rgb(p.accent)))
-        .on_drop(cx.listener(move |this, d: &DraggedSession, window, cx| this.split_sessions(&target, &d.id, side, window, cx)))
+/// The whole of pane `target` takes a dragged session: the edge nearest the
+/// pointer is where it goes, and the half of the pane it would take is shown.
+fn drop_zone(target: &str, hint: Option<Side>, p: &'static Palette, cx: &mut Context<Workspace>) -> AnyElement {
+    let (over, dropped) = (target.to_owned(), target.to_owned());
+    let half = hint.map(|side| {
+        let h = div().absolute().m(px(4.)).rounded(px(6.)).bg(ui::alpha(p.accent, 0.22)).border_2().border_color(rgb(p.accent));
+        match side {
+            Side::Left => h.left_0().top_0().bottom_0().w(relative(0.5)),
+            Side::Right => h.right_0().top_0().bottom_0().w(relative(0.5)),
+            Side::Top => h.top_0().left_0().right_0().h(relative(0.5)),
+            Side::Bottom => h.bottom_0().left_0().right_0().h(relative(0.5)),
+        }
+    });
+    div()
+        .id(SharedString::from(format!("zone-{target}")))
+        .absolute()
+        .inset_0()
+        .children(half)
+        .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedSession>, _, cx| {
+            let (b, at) = (e.bounds, e.event.position);
+            let inside = b.contains(&at) && e.drag(cx).id != over;
+            let want = inside.then(|| {
+                let x = f32::from(at.x - b.origin.x) / f32::from(b.size.width).max(1.);
+                let y = f32::from(at.y - b.origin.y) / f32::from(b.size.height).max(1.);
+                (over.clone(), Side::nearest(x, y))
+            });
+            // Every pane hears the move: only the one under the pointer sets the hint, and
+            // the one it leaves clears its own.
+            if want.is_some() && this.drop_hint != want {
+                this.drop_hint = want;
+                cx.notify();
+            } else if want.is_none() && this.drop_hint.as_ref().is_some_and(|(t, _)| *t == over) {
+                this.drop_hint = None;
+                cx.notify();
+            }
+        }))
+        .on_drop(cx.listener(move |this, d: &DraggedSession, window, cx| {
+            let side = this.drop_hint.take().filter(|(t, _)| *t == dropped).map(|(_, s)| s);
+            if let Some(side) = side {
+                this.split_sessions(&dropped, &d.id, side, window, cx);
+            }
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 /// Over the bottom of an ended session, where the terminal says "[process exited]":
