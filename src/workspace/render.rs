@@ -58,8 +58,9 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.root_focus)
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.resizing {
+                if this.resizing || this.drop_hint.is_some() {
                     this.resizing = false;
+                    this.drop_hint = None;
                     cx.notify();
                 }
             }))

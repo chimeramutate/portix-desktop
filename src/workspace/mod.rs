@@ -122,6 +122,10 @@ pub struct Workspace {
     pub(crate) groups: split::Groups,
     /// A divider is being dragged; drop strips stay hidden.
     pub(crate) resizing: bool,
+    /// The pane a dragged session is over, and the side it would split toward.
+    pub(crate) drop_hint: Option<(String, split::Side)>,
+    /// The workspace whose name is being edited in the side panel.
+    pub(crate) renaming: Option<(u64, gpui::Entity<crate::ui::text_input::TextInput>, gpui::Subscription)>,
     /// Where keystrokes go; shared with the terminals' write sinks.
     pub(crate) typing: typing::Shared,
     /// The workspace whose panes all get what is typed in any of them.
@@ -271,6 +275,8 @@ impl Workspace {
             active_session: 0,
             groups: split::Groups::default(),
             resizing: false,
+            drop_hint: None,
+            renaming: None,
             typing: Default::default(),
             broadcast: None,
             theme,
