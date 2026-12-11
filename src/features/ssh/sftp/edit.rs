@@ -73,11 +73,16 @@ impl Workspace {
         let Some((remote, pane, _)) = self.focused_pane(tab) else { return };
         let [path] = pane.selected.as_slice() else { return };
         let Some(file) = pane.known().find(|e| e.path == *path && !e.is_dir).cloned() else { return };
-        let task = runtime().spawn_blocking(apps::installed);
+        let name = file.name.clone();
+        let task = runtime().spawn_blocking(move || {
+            let editors = apps::installed();
+            let icons = editors.iter().map(|e| apps::icon(*e, &name).map(|png| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec())))).collect();
+            (editors, icons)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let editors = task.await.unwrap_or_else(|_| vec![editors::DEFAULT_APP]);
+            let (editors, icons) = task.await.unwrap_or_else(|_| (vec![editors::DEFAULT_APP], vec![None]));
             let _ = this.update_in(cx, |this, window, cx| {
-                this.push_file_dialog(FileDialog::OpenWith { tab, remote, file, editors }, window, cx)
+                this.push_file_dialog(FileDialog::OpenWith { tab, remote, file, editors, icons }, window, cx)
             });
         })
         .detach();
@@ -284,6 +289,7 @@ impl Workspace {
             return cx.notify();
         }
         let name = base_name(&remote_path);
+        let row_path = remote_path.clone();
         if let Some((_, busy)) = self.file_dialogs.first_mut().and_then(FileDialog::state) {
             *busy = true;
         }
@@ -312,9 +318,16 @@ impl Workspace {
                         t.notice = Some(format!("Uploaded {name}."));
                     }
                     this.close_file_dialog(window, cx);
-                    let dir = this.files.iter().find(|t| t.id == tab).map(|t| t.remote.dir.clone()).unwrap_or_default();
-                    if !dir.is_empty() {
-                        this.load_pane(tab, true, dir, window, cx);
+                    // Only the file's row changes: its time and size, the list stays still.
+                    let row = this.files.iter_mut().find(|t| t.id == tab).and_then(|t| t.remote.entries.iter_mut().find(|e| e.path == row_path));
+                    match (row, stamp) {
+                        (Some(e), Some((modified, size))) => (e.modified, e.size) = (modified, size),
+                        _ => {
+                            let dir = this.files.iter().find(|t| t.id == tab).map(|t| t.remote.dir.clone()).unwrap_or_default();
+                            if !dir.is_empty() {
+                                this.load_pane(tab, true, dir, window, cx);
+                            }
+                        }
                     }
                 }
                 Err(Refused::Changed) => {

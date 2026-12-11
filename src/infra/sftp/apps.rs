@@ -70,6 +70,96 @@ pub fn installed() -> Vec<Editor> {
     vec![DEFAULT_APP]
 }
 
+/// The icon Finder shows for `editor`'s app, as a 64-point PNG (128 pixels,
+/// for Retina); for the default app, the icon of `file`'s type. Cached for
+/// the run. Touches the disk; run it off the UI thread.
+#[cfg(target_os = "macos")]
+pub fn icon(editor: Editor, file: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>> = OnceLock::new();
+    let ext = Path::new(file).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let key = editor.app.map_or_else(|| format!(".{ext}"), String::from);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok()?.get(&key) {
+        return hit.clone();
+    }
+    let png = match editor.app {
+        Some(app) => {
+            let mut dirs = vec![PathBuf::from("/Applications")];
+            dirs.extend(std::env::home_dir().map(|h| h.join("Applications")));
+            dirs.iter().map(|d| d.join(format!("{app}.app"))).find(|p| p.exists()).and_then(|p| mac_icon::of_file(&p))
+        }
+        None => mac_icon::of_type(&ext),
+    }
+    .map(Arc::new);
+    cache.lock().ok()?.insert(key, png.clone());
+    png
+}
+
+/// Other systems show a letter in place of an app's icon.
+#[cfg(not(target_os = "macos"))]
+pub fn icon(_: Editor, _: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+mod mac_icon {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSRect, NSPoint, NSSize, NSString};
+    use objc::{class, msg_send, sel, sel_impl};
+    use std::path::Path;
+
+    /// NSBitmapImageFileTypePNG.
+    const PNG: u64 = 4;
+
+    pub fn of_file(path: &Path) -> Option<Vec<u8>> {
+        // SAFETY: NSWorkspace and NSImage may be used off the main thread; every
+        // object here is autoreleased in the pool drained before returning.
+        unsafe { png(|ws| msg_send![ws, iconForFile: ns(&path.to_string_lossy())]) }
+    }
+
+    pub fn of_type(ext: &str) -> Option<Vec<u8>> {
+        // SAFETY: as in `of_file`.
+        unsafe { png(|ws| msg_send![ws, iconForFileType: ns(ext)]) }
+    }
+
+    /// An autoreleased NSString; call inside `png`'s pool.
+    unsafe fn ns(s: &str) -> id {
+        unsafe {
+            let s = NSString::alloc(nil).init_str(s);
+            msg_send![s, autorelease]
+        }
+    }
+
+    unsafe fn png(get: impl FnOnce(id) -> id) -> Option<Vec<u8>> {
+        unsafe {
+            let pool: id = msg_send![class!(NSAutoreleasePool), new];
+            let ws: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let image = get(ws);
+            let mut out = None;
+            if image != nil {
+                // The representation drawn at 128 pixels, not the 1024 one.
+                let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(128., 128.));
+                let cg: *mut std::ffi::c_void = msg_send![image, CGImageForProposedRect: &mut rect context: nil hints: nil];
+                if !cg.is_null() {
+                    let rep: id = msg_send![class!(NSBitmapImageRep), alloc];
+                    let rep: id = msg_send![rep, initWithCGImage: cg];
+                    let data: id = msg_send![rep, representationUsingType: PNG properties: nil];
+                    if data != nil {
+                        let len: usize = msg_send![data, length];
+                        let bytes: *const u8 = msg_send![data, bytes];
+                        out = Some(std::slice::from_raw_parts(bytes, len).to_vec());
+                    }
+                    let _: () = msg_send![rep, release];
+                }
+            }
+            let _: () = msg_send![pool, drain];
+            out
+        }
+    }
+}
+
 /// Opens `path` with `open`, which returns once the app has it. The path is
 /// one argument, never parsed by a shell. Blocks; run it off the UI thread.
 #[cfg(target_os = "macos")]

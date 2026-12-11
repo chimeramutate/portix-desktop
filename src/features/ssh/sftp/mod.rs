@@ -15,6 +15,7 @@ use pane::{actions_row, pane_view};
 type Action = fn(&mut Workspace, u64, &mut Window, &mut Context<Workspace>);
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use crate::infra::ssh::backend::sftp;
@@ -122,7 +123,8 @@ pub enum FileDialog {
     /// Asks about `pending[0]`; the rest wait their turn. Never empty.
     Replace { tab: u64, direction: Direction, target_dir: String, pending: Vec<Entry> },
     /// Open With: one button per app.
-    OpenWith { tab: u64, remote: bool, file: Entry, editors: Vec<crate::domain::sftp::editors::Editor> },
+    /// `icons` holds each editor's app icon, where the system gives one.
+    OpenWith { tab: u64, remote: bool, file: Entry, editors: Vec<crate::domain::sftp::editors::Editor>, icons: Vec<Option<Arc<gpui::Image>>> },
     /// A remote file the default app might run as a program.
     Runnable { tab: u64, file: Entry, editor: crate::domain::sftp::editors::Editor },
     /// A watched copy was saved: write it over the remote file? `overwrite`

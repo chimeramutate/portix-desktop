@@ -4890,6 +4890,7 @@ dependencies = [
  "cocoa 0.26.0",
  "embed-resource",
  "libc",
+ "objc",
  "portix-extension",
  "portix-ssh",
  "portix-terminal",

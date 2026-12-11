@@ -151,6 +151,17 @@ pub fn overlay(
     body: impl IntoIterator<Item = gpui::AnyElement>,
     buttons: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
+    overlay_wide(p, 440., title, body, buttons)
+}
+
+/// `overlay` with a card `width` wide, kept within the window.
+pub fn overlay_wide(
+    p: &Palette,
+    width: f32,
+    title: impl Into<SharedString>,
+    body: impl IntoIterator<Item = gpui::AnyElement>,
+    buttons: impl IntoIterator<Item = impl IntoElement>,
+) -> impl IntoElement {
     div()
         .id("dialog-overlay")
         .absolute()
@@ -162,7 +173,8 @@ pub fn overlay(
         .bg(ui::alpha(0x000000, 0.5))
         .child(
             div()
-                .w(px(440.))
+                .w(px(width))
+                .max_w(gpui::relative(0.9))
                 // A tall body scrolls; the title and buttons stay in view.
                 .max_h(gpui::relative(0.9))
                 .p_4()
