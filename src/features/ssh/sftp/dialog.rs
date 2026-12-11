@@ -1,31 +1,47 @@
 use super::*;
 use crate::infra::sftp::local_fs;
 
-/// The diff in a scrolling monospace box. Lines keep their `+` / `-` marks,
-/// so the change shows without relying on color.
+/// The diff in a scrolling monospace box. Each line keeps its `+` / `-`
+/// mark in a column of its own, so the change shows without relying on
+/// color, and a long line wraps instead of running out of view.
 fn diff_view(d: &crate::domain::sftp::text_diff::TextDiff, p: &Palette) -> gpui::AnyElement {
     use crate::domain::sftp::text_diff::Kind;
     let rows = d.lines.iter().map(|(kind, text)| {
-        let (mark, color) = match kind {
-            Kind::Added => ("+ ", p.green),
-            Kind::Removed => ("- ", p.danger),
-            Kind::Same => ("  ", p.text),
-            Kind::Note => ("", p.muted),
+        let (mark, color, tint) = match kind {
+            Kind::Added => ("+", p.green, Some(p.green)),
+            Kind::Removed => ("\u{2212}", p.danger, Some(p.danger)),
+            Kind::Same => ("", p.text, None),
+            Kind::Note => ("", p.muted, None),
         };
-        div().whitespace_nowrap().overflow_hidden().text_color(rgb(color)).child(format!("{mark}{text}"))
+        div()
+            .flex()
+            .px_2()
+            .when_some(tint, |d, t| d.bg(ui::alpha(t, 0.12)))
+            .text_color(rgb(color))
+            .child(div().w(px(16.)).flex_none().child(mark))
+            .child(div().flex_1().min_w_0().child(text.clone()))
     });
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_sm().text_color(rgb(p.muted)).child(format!("+{} \u{2212}{}", d.added, d.removed)))
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .text_sm()
+                .child(div().text_color(rgb(p.green)).child(format!("+{} added", d.added)))
+                .child(div().text_color(rgb(p.danger)).child(format!("\u{2212}{} removed", d.removed))),
+        )
         .child(
             div()
                 .id("upload-diff")
-                .max_h(px(260.))
+                .max_h(px(360.))
                 .overflow_y_scroll()
-                .p_2()
+                .py_1()
                 .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.border))
                 .bg(rgb(p.surface_dark))
                 .font_family(crate::ui::MONO)
                 .text_xs()
@@ -84,7 +100,7 @@ impl Workspace {
                 body.extend(error(e));
                 (format!("Permissions of {}", base_name(path)), body, Some("Apply"))
             }
-            FileDialog::OpenWith { file, editors, remote, .. } => {
+            FileDialog::OpenWith { file, editors, remote, icons, .. } => {
                 // One row per app, the one Portix would pick marked; Enter on a focused row opens with it.
                 let preferred = crate::domain::sftp::editors::preferred(&file.name, editors);
                 let (accent, hover) = (p.accent, p.surface_card);
@@ -95,6 +111,22 @@ impl Workspace {
                         "Recommended"
                     } else {
                         ""
+                    };
+                    // The app's own icon; a letter where the system gives none.
+                    let icon = match icons.get(ix).cloned().flatten() {
+                        Some(image) => gpui::img(image).size(px(28.)).flex_none().into_any_element(),
+                        None => div()
+                            .size(px(28.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .bg(rgb(p.surface_dark))
+                            .text_sm()
+                            .text_color(rgb(p.muted))
+                            .child(e.name.chars().next().unwrap_or('?').to_string())
+                            .into_any_element(),
                     };
                     div()
                         .id(("open-with", ix))
@@ -110,6 +142,7 @@ impl Workspace {
                         .cursor_pointer()
                         .hover(move |h| h.bg(rgb(hover)).border_color(rgb(accent)))
                         .focus(move |f| f.border_color(rgb(accent)))
+                        .child(icon)
                         .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(e.name))
                         .when(!note.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(rgb(if *e == preferred && !e.is_default() { p.accent } else { p.muted })).child(note)))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.choose_editor(ix, window, cx)))
@@ -138,6 +171,8 @@ impl Workspace {
                 ("Upload changes?".into(), [Some(muted(text)), Some(diff_view(diff, p)), error(e)].into_iter().flatten().collect(), Some(action))
             }
         };
+        // A diff needs room for its lines.
+        let width = if matches!(self.file_dialogs.first(), Some(FileDialog::Upload { .. })) { 720. } else { 440. };
         let buttons = [Some((cancel, false)), primary.map(|p| (p, true))].into_iter().flatten().enumerate().map(|(ix, (label, confirm))| {
             button(p, ("file-dialog", ix), label, confirm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.answer_file_dialog(confirm, window, cx)))
@@ -152,7 +187,7 @@ impl Workspace {
                 .on_action(cx.listener(|this, _: &DialogConfirm, window, cx| this.answer_file_dialog(true, window, cx)))
                 .absolute()
                 .inset_0()
-                .child(dialogs::overlay(p, title, body, buttons.collect::<Vec<_>>())),
+                .child(dialogs::overlay_wide(p, width, title, body, buttons.collect::<Vec<_>>())),
         )
     }
 
@@ -224,7 +259,7 @@ impl Workspace {
     }
 
     fn choose_editor(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FileDialog::OpenWith { tab, remote, file, editors }) = self.file_dialogs.first() else { return };
+        let Some(FileDialog::OpenWith { tab, remote, file, editors, .. }) = self.file_dialogs.first() else { return };
         let Some(editor) = editors.get(ix).copied() else { return };
         let (tab, remote, file) = (*tab, *remote, file.clone());
         self.close_file_dialog(window, cx);
