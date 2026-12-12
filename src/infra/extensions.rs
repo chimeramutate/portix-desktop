@@ -184,6 +184,18 @@ pub fn file_write(dir: &Path, name: &str, content: &str) -> Result<PathBuf, Stri
 }
 
 /// Removes `name` from `dir`; a missing file is fine.
+/// What `name` in `dir` holds; none when it is missing.
+pub fn file_read(dir: &Path, name: &str) -> Result<Option<String>, String> {
+    if !file_name_ok(name) {
+        return Err(format!("\"{name}\" is not a file name an extension may use."));
+    }
+    match fs::read_to_string(dir.join(name)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn file_remove(dir: &Path, name: &str) -> Result<(), String> {
     if !file_name_ok(name) {
         return Err(format!("\"{name}\" is not a file name an extension may use."));
@@ -362,6 +374,8 @@ mod tests {
             assert!(file_write(&dir, bad, "x").is_err(), "{bad:?}");
         }
         assert!(file_write(&dir, "big", &"x".repeat(FILE_MAX + 1)).is_err());
+        assert_eq!(file_read(&dir, "missing.yaml").unwrap(), None);
+        assert!(file_read(&dir, "../x").is_err());
         file_remove(&dir, "missing.yaml").unwrap();
         uninstall(&root, "kubernetes").unwrap();
         assert!(!file.exists(), "uninstall removes the settings");

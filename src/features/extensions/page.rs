@@ -18,6 +18,7 @@ use crate::infra::extension_host::{Runner, ssh_exec};
 use crate::infra::extensions;
 use crate::ui::form_widgets::{button, field, floating_dropdown_search, icon_button, matching_options};
 use crate::ui::icons::Glyph;
+use crate::infra::runtime::runtime;
 use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
@@ -96,6 +97,8 @@ pub struct Pages {
     select_search: Option<Entity<TextInput>>,
     /// A form's text fields: (view, form id, field name).
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
+    /// The `value` each field was last given, so only a new one replaces what was typed.
+    given: HashMap<(Key, String, String), String>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
     searches: HashMap<(Key, String), Entity<TextInput>>,
     /// Which hotbar tile, tab and nav item each view shows: its fields and
@@ -493,7 +496,7 @@ impl Workspace {
                 if let Ok(t) = &tree {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
-                        Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
+                        Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), f.multiline))),
                         Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
                         Node::Log { .. } => boxes.push(LOG.to_owned()),
                         _ => {}
@@ -516,11 +519,13 @@ impl Workspace {
                         this.extensions.pages.pending_copy = None;
                     }
                 }
-                for (form, name, secret) in wanted {
+                for (form, name, secret, value, multiline) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
-                    if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx));
-                        this.extensions.pages.inputs.insert(k, input);
+                    let pages = &mut this.extensions.pages;
+                    let input = pages.inputs.entry(k.clone()).or_insert_with(|| cx.new(|cx| TextInput::new(secret, cx).multiline(multiline))).clone();
+                    if pages.given.get(&k) != Some(&value) {
+                        input.update(cx, |i, _| i.set_text(&value));
+                        pages.given.insert(k, value);
                     }
                 }
                 for b in boxes {
@@ -1035,8 +1040,8 @@ impl Workspace {
                     .into_any_element()
             }
             // The system's file dialog; the chosen path goes to the extension as the event value.
-            Node::File { id, label } => {
-                let (k, fid) = (key.clone(), id.clone());
+            Node::File { id, label, read } => {
+                let (k, fid, read) = (key.clone(), id.clone(), *read);
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
@@ -1044,7 +1049,32 @@ impl Workspace {
                         cx.spawn(async move |this, cx| {
                             let Ok(Ok(Some(paths))) = picked.await else { return };
                             let Some(path) = paths.into_iter().next() else { return };
-                            let _ = this.update(cx, |this, cx| this.extension_call(k, Some((fid, path.to_string_lossy().into_owned())), cx));
+                            let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
+                            let _ = this.update(cx, |this, cx| match value {
+                                Ok(value) => this.extension_call(k, Some((fid, value)), cx),
+                                Err(e) => this.toast("Could not read the file".into(), e, None, cx),
+                            });
+                        })
+                        .detach();
+                    })))
+                    .into_any_element()
+            }
+            // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
+            Node::Save { id, label, name, content } => {
+                let (k, sid, name, content) = (key.clone(), id.clone(), name.clone(), content.clone());
+                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let dir = crate::infra::ssh::backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(crate::infra::ssh::backend::home).unwrap_or_default();
+                        let picked = cx.prompt_for_new_path(&dir, Some(&name));
+                        let (k, sid, content) = (k.clone(), sid.clone(), content.clone());
+                        cx.spawn(async move |this, cx| {
+                            let Ok(Ok(Some(path))) = picked.await else { return };
+                            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let wrote = runtime().spawn_blocking(move || std::fs::write(&path, content).map_err(|e| e.to_string())).await.unwrap_or_else(|e| Err(e.to_string()));
+                            let _ = this.update(cx, |this, cx| match wrote {
+                                Ok(()) => this.extension_call(k, Some((sid, file)), cx),
+                                Err(e) => this.toast("Could not save the file".into(), e, None, cx),
+                            });
                         })
                         .detach();
                     })))
@@ -1067,9 +1097,11 @@ impl Workspace {
                     }
                     this.extension_call(k.clone(), Some((fid.clone(), serde_json::Value::Object(values).to_string())), cx);
                 }));
+                // A form with a body to write takes the page's width.
+                let wide = fields.iter().any(|f| f.multiline);
                 div()
                     .w_full()
-                    .max_w(px(420.))
+                    .when(!wide, |d| d.max_w(px(420.)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2057,6 +2089,15 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 }
 
 /// The ui crate's limits shown here are Portix's, not the extension's.
+/// A file a `file` node with `read` picked, as text: at most 4 MB, UTF-8.
+fn read_text(path: &std::path::Path) -> Result<String, String> {
+    const MAX: u64 = 4 << 20;
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX {
+        return Err(format!("The file is larger than {} MB.", MAX >> 20));
+    }
+    String::from_utf8(std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| "The file is not text.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
