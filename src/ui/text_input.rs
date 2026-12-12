@@ -23,7 +23,7 @@ const BULLET: char = '•';
 const LINE: f32 = 20.;
 /// A multiline input is this many lines tall, at least and at most; more scroll.
 const MIN_LINES: usize = 5;
-const MAX_LINES: usize = 16;
+const MAX_LINES: usize = 12;
 
 /// No Debug: a masked input holds a secret. Put it in a flex column (as
 /// `field` does): a plain block around it can be measured to its empty

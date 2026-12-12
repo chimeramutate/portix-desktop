@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
+use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
@@ -77,6 +77,14 @@ struct LogScroll {
     aim: Rc<Cell<Option<LogAt>>>,
 }
 
+/// What an edit in a live form or a `pairs` editor sends.
+#[derive(Clone)]
+enum Live {
+    Form { event: String, names: Vec<String> },
+    /// Whether each row is on; there is one more row, empty, to add one.
+    Pairs { event: String, ons: Vec<bool> },
+}
+
 #[derive(Default)]
 pub struct Pages {
     runners: HashMap<String, Runner>,
@@ -99,6 +107,11 @@ pub struct Pages {
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
     /// The `value` each field was last given, so only a new one replaces what was typed.
     given: HashMap<(Key, String, String), String>,
+    /// Forms with `change` and `pairs` editors on screen, by (view, scoped id):
+    /// what a change sends.
+    live: HashMap<(Key, String), Live>,
+    /// Bumped by each keystroke in a live form, so only the last one sends.
+    live_typed: HashMap<(Key, String), u64>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
     searches: HashMap<(Key, String), Entity<TextInput>>,
     /// Which hotbar tile, tab and nav item each view shows: its fields and
@@ -492,11 +505,23 @@ impl Workspace {
             let tree = drawn_after.await.unwrap_or_else(|_| Err("The extension stopped.".into())).and_then(|json| Node::parse(&json));
             let _ = this.update(cx, |this, cx| {
                 // A text field is made once and kept, so what the user typed stays across redraws.
-                let (mut wanted, mut boxes) = (Vec::new(), Vec::new());
+                let (mut wanted, mut boxes, mut live) = (Vec::new(), Vec::new(), Vec::new());
                 if let Ok(t) = &tree {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
-                        Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), f.multiline))),
+                        Node::Form { id, fields, change, .. } => {
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), f.multiline)));
+                            if let Some(event) = change {
+                                live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
+                            }
+                        }
+                        Node::Pairs { id, rows, .. } => {
+                            for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true }]).enumerate() {
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), false));
+                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), false));
+                            }
+                            live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect() }));
+                        }
                         Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
                         Node::Log { .. } => boxes.push(LOG.to_owned()),
                         _ => {}
@@ -519,12 +544,33 @@ impl Workspace {
                         this.extensions.pages.pending_copy = None;
                     }
                 }
+                for (form, l) in live {
+                    let sid = this.extensions.pages.scoped(&key, &form);
+                    this.extensions.pages.live.insert((key.clone(), sid), l);
+                }
                 for (form, name, secret, value, multiline) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
+                    if !this.extensions.pages.inputs.contains_key(&k) {
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline));
+                        // Typing in a live form sends its fields once the typing stops.
+                        let (at, mut last) = ((k.0.clone(), k.1.clone()), value.clone());
+                        cx.observe(&input, move |this, input, cx| {
+                            let text = input.read(cx).text();
+                            if text != last {
+                                last = text;
+                                this.live_edit(at.clone(), cx);
+                            }
+                        })
+                        .detach();
+                        this.extensions.pages.inputs.insert(k.clone(), input);
+                    }
                     let pages = &mut this.extensions.pages;
-                    let input = pages.inputs.entry(k.clone()).or_insert_with(|| cx.new(|cx| TextInput::new(secret, cx).multiline(multiline))).clone();
+                    let input = pages.inputs[&k].clone();
+                    // A new value replaces the text; the same text, sent back after a change, leaves the cursor be.
                     if pages.given.get(&k) != Some(&value) {
-                        input.update(cx, |i, _| i.set_text(&value));
+                        if input.read(cx).text() != value {
+                            input.update(cx, |i, _| i.set_text(&value));
+                        }
                         pages.given.insert(k, value);
                     }
                 }
@@ -716,6 +762,104 @@ impl Workspace {
             Some((i, v)) if i == id && choices.contains(v) => Some(v.as_str()),
             _ => selected,
         }
+    }
+
+    /// A keystroke in a live form or `pairs` editor: its fields go to the
+    /// extension once no other key follows for a moment.
+    fn live_edit(&mut self, at: (Key, String), cx: &mut Context<Self>) {
+        if !self.extensions.pages.live.contains_key(&at) {
+            return;
+        }
+        let typed = self.extensions.pages.live_typed.entry(at.clone()).or_default();
+        *typed += 1;
+        let this_one = *typed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.extensions.pages.live_typed.get(&at) == Some(&this_one) {
+                    this.live_send(&at, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sends what a live form or `pairs` editor holds now; for `pairs`,
+    /// `change` turns a row on or off (`Ok`) or removes it (`Err`) first.
+    fn live_send(&mut self, at: &(Key, String), change: Option<Result<usize, usize>>, cx: &mut Context<Self>) {
+        let Some(live) = self.extensions.pages.live.get(at).cloned() else { return };
+        let text = |name: &str| self.extensions.pages.inputs.get(&(at.0.clone(), at.1.clone(), name.to_owned())).map(|i| i.read(cx).text()).unwrap_or_default();
+        let (event, value) = match live {
+            Live::Form { event, names } => (event, serde_json::Value::Object(names.iter().map(|n| (n.clone(), text(n).into())).collect()).to_string()),
+            Live::Pairs { event, ons } => {
+                let mut rows: Vec<Pair> = (0..=ons.len())
+                    .map(|i| Pair { key: text(&format!("{i}:k")), value: text(&format!("{i}:v")), on: ons.get(i).copied().unwrap_or(true) })
+                    .collect();
+                if rows.last().is_some_and(|r| r.key.is_empty() && r.value.is_empty()) {
+                    rows.pop();
+                }
+                match change {
+                    Some(Ok(i)) => {
+                        if let Some(r) = rows.get_mut(i) {
+                            r.on = !r.on;
+                        }
+                    }
+                    Some(Err(i)) if i < rows.len() => drop(rows.remove(i)),
+                    _ => {}
+                }
+                (event, serde_json::to_string(&rows).unwrap_or_default())
+            }
+        };
+        self.call(at.0.clone(), Some((event, value)), true, cx);
+    }
+
+    /// Key and value rows to edit, each with an on box and a ×, and an empty one to add a row.
+    #[allow(clippy::too_many_arguments)]
+    fn pairs(&self, key: &Key, id: &str, rows: &[Pair], key_label: &str, value_label: &str, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let at = (key.clone(), self.extensions.pages.scoped(key, id));
+        let cell = |name: String| self.extensions.pages.inputs.get(&(at.0.clone(), at.1.clone(), name)).cloned();
+        let head = |text: &str| div().flex_1().min_w_0().text_xs().text_color(rgb(p.muted)).child(text.to_owned());
+        let mut list = div().w_full().flex().flex_col().gap_1().child(
+            div().flex().items_center().gap_2().child(div().w(px(20.)).flex_none()).child(head(if key_label.is_empty() { "Key" } else { key_label })).child(head(if value_label.is_empty() { "Value" } else { value_label })).child(div().w(px(28.)).flex_none()),
+        );
+        for i in 0..=rows.len() {
+            let (Some(k), Some(v)) = (cell(format!("{i}:k")), cell(format!("{i}:v"))) else { continue };
+            let row = rows.get(i);
+            let toggle = row.map(|r| {
+                let at = at.clone();
+                crate::ui::form_widgets::checkbox(p, &format!("x-{}-{id}-on-{i}", key.1), "", r.on, {
+                    let this = cx.entity();
+                    move |_, cx| this.update(cx, |this, cx| this.live_send(&at, Some(Ok(i)), cx))
+                })
+            });
+            let remove = row.map(|_| {
+                let at = at.clone();
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-rm-{i}", key.1)))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(rgb(p.muted))
+                    .hover(|d| d.bg(rgb(p.surface_dark)).text_color(rgb(p.text)))
+                    .child("\u{00d7}")
+                    .tooltip(portix_ui::tooltip("Remove".into()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.live_send(&at, Some(Err(i)), cx)))
+            });
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(20.)).flex_none().children(toggle))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(k))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(v))
+                    .child(div().w(px(28.)).flex_none().children(remove)),
+            );
+        }
+        list.into_any_element()
     }
 
     fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
@@ -973,6 +1117,10 @@ impl Workspace {
             })
             .into_arg(),
         );
+        if inline && label.is_empty() {
+            // No label, like a method before an address: as small as its words.
+            return div().flex_none().w(px(120.)).child(list.w_full()).into_any_element();
+        }
         if inline {
             // In a row of controls: the label over it. The selects share the
             // row's room alike, so they keep even gaps and the row wraps late.
@@ -1081,7 +1229,7 @@ impl Workspace {
                     .into_any_element()
             }
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
-            Node::Form { id, fields, submit } => {
+            Node::Form { id, fields, submit, inline, .. } => {
                 let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
                     .iter()
                     .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), self.extensions.pages.scoped(key, id), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
@@ -1097,6 +1245,18 @@ impl Workspace {
                     }
                     this.extension_call(k.clone(), Some((fid.clone(), serde_json::Value::Object(values).to_string())), cx);
                 }));
+                if *inline {
+                    // An address bar: the fields share the row's width, the button at the end.
+                    return div()
+                        .flex_1()
+                        .min_w(px(240.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(inputs.into_iter().map(|(_, _, input)| div().flex_1().min_w_0().flex().flex_col().child(input)))
+                        .when(!submit.is_empty(), |d| d.child(send_button))
+                        .into_any_element();
+                }
                 // A form with a body to write takes the page's width.
                 let wide = fields.iter().any(|f| f.multiline);
                 div()
@@ -1109,10 +1269,11 @@ impl Workspace {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
                         field(p, &shown, input.into_any_element())
                     }))
-                    .child(div().flex().child(send_button))
+                    .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), false, p, cx),
+            Node::Pairs { id, rows, key_label, value_label } => self.pairs(key, id, rows, key_label, value_label, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
             Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), p, cx),
