@@ -4,7 +4,7 @@
 
 use super::*;
 use gpui::{KeyDownEvent, ScrollHandle, UniformListScrollHandle};
-use portix_extension::ui::{Direction, Key as Keystroke, Mark, Place, Style, TextSize, Token};
+use portix_extension::ui::{Direction, Key as Keystroke, Mark, Pick, Place, Style, TextSize, Token, TreeItem};
 
 /// A theme colour by its token.
 fn color(p: &Palette, t: Token) -> u32 {
@@ -109,6 +109,21 @@ impl Workspace {
                 }
             }
             Node::Scroll { id, .. } => scrolls.push(id.clone()),
+            Node::Tree { id, items, .. } => {
+                fn editing<'a>(items: &'a [TreeItem], out: &mut Option<&'a TreeItem>) {
+                    for i in items {
+                        if i.editing {
+                            out.get_or_insert(i);
+                        }
+                        editing(&i.children, out);
+                    }
+                }
+                let mut found = None;
+                editing(items, &mut found);
+                if let Some(item) = found {
+                    wanted.push((format!("{id}-rename"), String::new(), false, item.label.clone(), false));
+                }
+            }
             _ => {}
         });
     }
@@ -129,15 +144,15 @@ impl Workspace {
 
     pub(super) fn primitive(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         match node {
-            Node::Box { style, children, click, value, copy, tip, keys } => {
+            Node::Box { style, children, click, value, copy, tip, keys, pick } => {
                 let d = styled(div().relative(), style, p).children(children.iter().map(|c| self.ext_node(key, c, p, cx)));
                 if click.is_none() && copy.is_none() && tip.is_none() && keys.is_empty() {
-                    return d.into_any_element();
+                    return if style.float { gpui::deferred(d.occlude()).with_priority(1).into_any_element() } else { d.into_any_element() };
                 }
                 // Known by where it sits in the tree drawn now.
                 let d = d.id(gpui::SharedString::from(format!("x-{}-box-{:x}", key.1, node as *const Node as usize)));
                 let pressable = click.is_some() || copy.is_some();
-                let (k, click, value, copy) = (key.clone(), click.clone(), value.clone(), copy.clone());
+                let (k, click, value, copy, pick) = (key.clone(), click.clone(), value.clone(), copy.clone(), *pick);
                 let keys: Vec<Keystroke> = keys.clone();
                 let kk = key.clone();
                 d.when(pressable, |d| d.tab_index(0).cursor_pointer())
@@ -147,8 +162,10 @@ impl Workspace {
                             if let Some(text) = &copy {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
                             }
-                            if let Some(event) = &click {
-                                this.extension_call(k.clone(), Some((event.clone(), value.clone())), cx);
+                            match (&click, pick) {
+                                (Some(event), Some(pick)) => Self::pick_file(k.clone(), event.clone(), pick == Pick::Text, cx),
+                                (Some(event), None) => this.extension_call(k.clone(), Some((event.clone(), value.clone())), cx),
+                                _ => {}
                             }
                         }))
                     })

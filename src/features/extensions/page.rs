@@ -137,6 +137,8 @@ pub struct Pages {
     copied: HashMap<Key, String>,
     /// The scroll handles of primitive `scroll` parts.
     prim_scrolls: primitives::Scrolls,
+    /// The primitive inputs on screen after the last update; one that comes back takes the focus again.
+    prim_shown: HashSet<(Key, String, String)>,
     /// Views whose log has its find bar open.
     find_open: HashSet<Key>,
     /// What is picked in a log, from where the mouse was pressed to where it
@@ -258,6 +260,22 @@ fn tick_of(tree: &Node) -> Option<String> {
         _ => {}
     });
     found
+}
+
+/// A tree line being dragged onto another; the pointer carries its label.
+#[derive(Clone)]
+struct DraggedTreeItem {
+    key: Key,
+    tree: String,
+    item: String,
+    label: String,
+}
+
+impl Render for DraggedTreeItem {
+    fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = portix_ui::palette(window);
+        div().px_2().py_1().rounded(px(6.)).bg(rgb(p.surface_card)).border_1().border_color(rgb(p.border)).text_sm().text_color(rgb(p.text)).child(self.label.clone())
+    }
 }
 
 /// A hotbar tile being dragged to another place.
@@ -602,8 +620,11 @@ impl Workspace {
                 for id in prim_scrolls {
                     this.extensions.pages.prim_scrolls.entry((key.clone(), id)).or_default();
                 }
-                // A primitive input that is new takes the focus, as a find field opened with Cmd+F should.
-                let focus_new = wanted[first_input..].iter().map(|(form, name, ..)| (key.clone(), this.extensions.pages.scoped(&key, form), name.clone())).find(|k| !this.extensions.pages.inputs.contains_key(k));
+                // A primitive input that was not on screen takes the focus with its text selected, as a find field opened with Cmd+F or a rename should.
+                let now: Vec<_> = wanted[first_input..].iter().map(|(form, name, _, value, _)| ((key.clone(), this.extensions.pages.scoped(&key, form), name.clone()), value.clone())).collect();
+                let fresh: Vec<_> = now.iter().filter(|(k, _)| !this.extensions.pages.prim_shown.contains(k)).cloned().collect();
+                this.extensions.pages.prim_shown.retain(|(k, ..)| *k != key);
+                this.extensions.pages.prim_shown.extend(now.into_iter().map(|(k, _)| k));
                 // Copy line on a cut line: the extension has sent it whole now.
                 if let (Ok(t), Some((at, open))) = (&tree, this.extensions.pages.pending_copy.clone())
                     && at == key
@@ -630,12 +651,13 @@ impl Workspace {
                     if !this.extensions.pages.inputs.contains_key(&k) {
                         let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline));
                         // Typing in a live form sends its fields once the typing stops.
-                        let (at, mut last) = ((k.0.clone(), k.1.clone()), value.clone());
+                        let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
                         cx.observe(&input, move |this, input, cx| {
                             let text = input.read(cx).text();
                             if text != last {
+                                let was_empty = last.is_empty();
                                 last = text;
-                                this.live_edit(at.clone(), cx);
+                                this.live_edit(at.clone(), &field, was_empty, cx);
                             }
                         })
                         .detach();
@@ -651,7 +673,15 @@ impl Workspace {
                         pages.given.insert(k, value);
                     }
                 }
-                if let Some(handle) = focus_new.and_then(|k| this.extensions.pages.inputs.get(&k)).map(|i| i.read(cx).focus_handle(cx)) {
+                for (k, value) in &fresh {
+                    if let Some(input) = this.extensions.pages.inputs.get(k) {
+                        input.update(cx, |i, _| {
+                            i.set_text(value);
+                            i.select_everything();
+                        });
+                    }
+                }
+                if let Some(handle) = fresh.first().and_then(|(k, _)| this.extensions.pages.inputs.get(k)).map(|i| i.read(cx).focus_handle(cx)) {
                     cx.defer(move |cx| {
                         if let Some(w) = cx.active_window() {
                             let _ = w.update(cx, |_, window, _| window.focus(&handle));
@@ -849,13 +879,16 @@ impl Workspace {
     }
 
     /// A keystroke in a live form or `pairs` editor: its fields go to the
-    /// extension once no other key follows for a moment.
-    fn live_edit(&mut self, at: (Key, String), cx: &mut Context<Self>) {
-        if !self.extensions.pages.live.contains_key(&at) {
-            return;
-        }
+    /// extension once no other key follows for a moment, but the first key
+    /// in the empty `pairs` row goes at once, so the next empty row shows up.
+    fn live_edit(&mut self, at: (Key, String), field: &str, was_empty: bool, cx: &mut Context<Self>) {
+        let Some(live) = self.extensions.pages.live.get(&at) else { return };
+        let adds = matches!(live, Live::Pairs { ons, .. } if was_empty && field.split(':').next().and_then(|i| i.parse().ok()) == Some(ons.len()));
         let typed = self.extensions.pages.live_typed.entry(at.clone()).or_default();
         *typed += 1;
+        if adds {
+            return self.live_send(&at, None, cx);
+        }
         let this_one = *typed;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(350)).await;
@@ -872,6 +905,11 @@ impl Workspace {
     /// `change` turns a row on or off (`Ok`) or removes it (`Err`) first.
     fn live_send(&mut self, at: &(Key, String), change: Option<Result<usize, usize>>, cx: &mut Context<Self>) {
         let Some(live) = self.extensions.pages.live.get(at).cloned() else { return };
+        // What goes out now comes back drawn; it must not replace keys typed meanwhile.
+        let pages = &mut self.extensions.pages;
+        for (k, input) in pages.inputs.iter().filter(|(k, _)| k.0 == at.0 && k.1 == at.1) {
+            pages.given.insert(k.clone(), input.read(cx).text());
+        }
         let text = |name: &str| self.extensions.pages.inputs.get(&(at.0.clone(), at.1.clone(), name.to_owned())).map(|i| i.read(cx).text()).unwrap_or_default();
         let (event, value) = match live {
             Live::Form { event, names } => (event, serde_json::Value::Object(names.iter().map(|n| (n.clone(), text(n).into())).collect()).to_string()),
@@ -1274,20 +1312,7 @@ impl Workspace {
             Node::File { id, label, read } => {
                 let (k, fid, read) = (key.clone(), id.clone(), *read);
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
-                        let (k, fid) = (k.clone(), fid.clone());
-                        cx.spawn(async move |this, cx| {
-                            let Ok(Ok(Some(paths))) = picked.await else { return };
-                            let Some(path) = paths.into_iter().next() else { return };
-                            let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
-                            let _ = this.update(cx, |this, cx| match value {
-                                Ok(value) => this.extension_call(k, Some((fid, value)), cx),
-                                Err(e) => this.toast("Could not read the file".into(), e, None, cx),
-                            });
-                        })
-                        .detach();
-                    })))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), read, cx))))
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
@@ -1638,13 +1663,47 @@ impl Workspace {
         div().flex().flex_col().gap(px(1.)).pt_1().children(rows).children(self.tree_menu_view(key, id, p, cx))
     }
 
+    /// An item's label as a text field, for a rename: Enter sends the name typed, Escape the old one.
+    fn tree_rename(&self, key: &Key, id: &str, item: &TreeItem, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !item.editing {
+            return None;
+        }
+        let pages = &self.extensions.pages;
+        let input = pages.inputs.get(&(key.clone(), pages.scoped(key, &format!("{id}-rename")), String::new()))?.clone();
+        let send = move |this: &mut Self, name: String, cx: &mut Context<Self>, (k, event, item): &(Key, String, String)| {
+            this.extension_call(k.clone(), Some((event.clone(), serde_json::json!({ "item": item, "name": name }).to_string())), cx);
+        };
+        let at = (key.clone(), format!("{id}-rename"), item.id.clone());
+        let (at2, old, typed) = (at.clone(), item.label.clone(), input.clone());
+        Some(
+            div()
+                .flex_1()
+                .w_0()
+                .key_context("ExtInput")
+                .on_action(cx.listener(move |this, _: &PathGo, _, cx| send(this, typed.read(cx).text(), cx, &at)))
+                // Backspace and Delete are the field's here, not the line's, where they delete the item.
+                .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        send(this, old.clone(), cx, &at2);
+                    }
+                    "backspace" | "delete" => cx.stop_propagation(),
+                    _ => {}
+                }))
+                // A click in the field stays in it, not on the line.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(input)
+                .into_any_element(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tree_rows(&self, key: &Key, id: &str, items: &[TreeItem], level: usize, selected: Option<&str>, rows: &mut Vec<AnyElement>, p: &'static Palette, cx: &mut Context<Self>) {
         for item in items {
             let branch = !item.children.is_empty();
             let flip = (key.clone(), format!("{id}\u{1f}{}", item.id));
             let open = item.open != self.extensions.pages.tree_flipped.contains(&flip);
-            let on = !branch && selected == Some(item.id.as_str());
+            let on = (!branch || item.opens) && selected == Some(item.id.as_str());
             let tone = match item.tone {
                 Some(Status::Ok) => p.accent,
                 Some(Status::Warning) => p.amber,
@@ -1668,11 +1727,28 @@ impl Workspace {
                 .when(on, |d| d.bg(rgb(p.selected)).font_weight(FontWeight::MEDIUM))
                 .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
                 .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)))
-                .child(div().w(px(12.)).flex_none().flex().items_center().when(branch, |d| d.child(crate::ui::icons::caret(open, p.muted))))
+                .child({
+                    let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch, |d| d.child(crate::ui::icons::caret(open, p.muted)));
+                    // On a branch that opens, the line opens it in a tab and only the caret folds it.
+                    let flip = flip.clone();
+                    caret.when(branch && item.opens, |d| {
+                        d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let flipped = &mut this.extensions.pages.tree_flipped;
+                            if !flipped.remove(&flip) {
+                                flipped.insert(flip.clone());
+                            }
+                            cx.notify();
+                        }))
+                    })
+                })
                 // The tag in a fixed width, so the labels line up.
                 .when(!item.tag.is_empty(), |d| d.child(div().w(px(32.)).flex_none().font_family(crate::ui::MONO).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.tag.clone())))
-                .child(div().min_w_0().truncate().when(branch, |d| d.font_weight(FontWeight::MEDIUM)).child(item.label.clone()));
-            let row = if branch {
+                .child(match self.tree_rename(key, id, item, cx) {
+                    Some(field) => field,
+                    None => div().flex_1().w_0().truncate().when(branch, |d| d.font_weight(FontWeight::MEDIUM)).child(item.label.clone()).into_any_element(),
+                });
+            let row = if branch && !item.opens {
                 row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let flipped = &mut this.extensions.pages.tree_flipped;
                     if !flipped.remove(&flip) {
@@ -1687,6 +1763,19 @@ impl Workspace {
                     this.extension_call(k.clone(), Some((tid.clone(), value.clone())), cx)
                 }))
             };
+            // Any line takes a dragged item; the extension decides what the move means.
+            let (mk, mtree, to) = (key.clone(), id.to_owned(), item.id.clone());
+            let drop_bg = gpui::rgba((p.accent << 8) | 0x30);
+            let row = row
+                .when(item.drag, |r| {
+                    r.on_drag(DraggedTreeItem { key: key.clone(), tree: id.to_owned(), item: item.id.clone(), label: item.label.clone() }, |d, _, _, cx| cx.new(|_| d.clone()))
+                })
+                .drag_over::<DraggedTreeItem>(move |s, _, _, _| s.bg(drop_bg))
+                .on_drop(cx.listener(move |this, d: &DraggedTreeItem, _, cx| {
+                    if d.key == mk && d.tree == mtree && d.item != to {
+                        this.extension_call(mk.clone(), Some((format!("{mtree}-move"), serde_json::json!({ "item": d.item, "to": to }).to_string())), cx);
+                    }
+                }));
             let row = if item.menu.is_empty() {
                 row
             } else {
@@ -1727,7 +1816,7 @@ impl Workspace {
                         let at = if e.standard_click() { e.position() } else { window.mouse_position() };
                         dots(this, at, cx)
                     }));
-                row.group(group.clone()).child(more).on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| right(this, e.position, cx)))
+                row.group(group.clone()).when(!item.editing, |r| r.child(more)).on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| right(this, e.position, cx)))
                 // The keyboard's way to the menu's Delete.
                 .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
                     if delete && matches!(e.keystroke.key.as_str(), "delete" | "backspace") {
@@ -2012,6 +2101,21 @@ impl Workspace {
     }
 
     /// Opens a log's find bar with the cursor in it.
+    /// The system's file dialog; the chosen file's path, or with `read` its text, goes to the extension as `id`'s value.
+    pub(super) fn pick_file(k: Key, id: String, read: bool, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
+            let _ = this.update(cx, |this, cx| match value {
+                Ok(value) => this.extension_call(k, Some((id, value)), cx),
+                Err(e) => this.toast("Could not read the file".into(), e, None, cx),
+            });
+        })
+        .detach();
+    }
+
     fn open_log_find(&mut self, key: &Key, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.extensions.pages.find_open.insert(key.clone());
         if let Some(input) = self.extensions.pages.search(key, LOG) {
