@@ -40,7 +40,7 @@ pub fn field(p: &Palette, label: &str, input: AnyElement) -> Div {
         .flex()
         .flex_col()
         .gap(px(6.))
-        .when(!label.is_empty(), |d| d.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.to_owned())))
+        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(p.muted)).child(label.to_owned()))
         .child(input)
 }
 

@@ -79,6 +79,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", FindClose, Some("FindBar")),
         KeyBinding::new("enter", PathGo, Some("PathBar")),
         KeyBinding::new("enter", PathGo, Some("FindBox")),
+        KeyBinding::new("enter", PathGo, Some("ExtInput")),
         KeyBinding::new("escape", FindClose, Some("FindBox")),
         KeyBinding::new("enter", DialogConfirm, Some("Dialog")),
         KeyBinding::new("escape", DialogCancel, Some("Dialog")),
