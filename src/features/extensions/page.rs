@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle};
+use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
 use portix_ui::{Palette, gpui};
-use gpui::{AnyElement, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
+use gpui::{AnyElement, ClickEvent, CursorStyle, DragMoveEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
 use super::find;
 use super::root;
@@ -18,12 +18,14 @@ use crate::infra::extension_host::{Runner, ssh_exec};
 use crate::infra::extensions;
 use crate::ui::form_widgets::{button, field, floating_dropdown_search, icon_button, matching_options};
 use crate::ui::icons::Glyph;
+use crate::infra::runtime::runtime;
 use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
 /// (extension id, view id).
 pub type Key = (String, String);
 
+mod primitives;
 mod time_range;
 
 #[derive(Default)]
@@ -76,6 +78,16 @@ struct LogScroll {
     aim: Rc<Cell<Option<LogAt>>>,
 }
 
+/// What an edit in a live form or a `pairs` editor sends.
+#[derive(Clone)]
+enum Live {
+    Form { event: String, names: Vec<String> },
+    /// Whether each row is on; there is one more row, empty, to add one.
+    Pairs { event: String, ons: Vec<bool> },
+    /// A primitive `input`: its text alone is the value.
+    Text { event: String },
+}
+
 #[derive(Default)]
 pub struct Pages {
     runners: HashMap<String, Runner>,
@@ -88,6 +100,12 @@ pub struct Pages {
     nav_pending: HashMap<Key, String>,
     /// Nav groups folded by a click on their label: (view, label).
     nav_closed: HashSet<(Key, String)>,
+    /// The menu a right click on a tree line opened: (view, tree id, item id, actions, where).
+    tree_menu: Option<TreeMenu>,
+    /// Tree branches the user opened or closed, against the extension's `open`.
+    tree_flipped: HashSet<(Key, String)>,
+    /// Each view's `panes` split: the left pane's share of the width.
+    pane_ratio: HashMap<Key, f32>,
     /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
     hotbar_menu: Option<(Key, String, String, gpui::Point<gpui::Pixels>)>,
     /// The cell of a copy table copied last: (view, table, row, column).
@@ -96,6 +114,13 @@ pub struct Pages {
     select_search: Option<Entity<TextInput>>,
     /// A form's text fields: (view, form id, field name).
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
+    /// The `value` each field was last given, so only a new one replaces what was typed.
+    given: HashMap<(Key, String, String), String>,
+    /// Forms with `change` and `pairs` editors on screen, by (view, scoped id):
+    /// what a change sends.
+    live: HashMap<(Key, String), Live>,
+    /// Bumped by each keystroke in a live form, so only the last one sends.
+    live_typed: HashMap<(Key, String), u64>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
     searches: HashMap<(Key, String), Entity<TextInput>>,
     /// Which hotbar tile, tab and nav item each view shows: its fields and
@@ -110,6 +135,12 @@ pub struct Pages {
     all_lines: HashSet<Key>,
     /// What a view's log copied last, said beside its find bar.
     copied: HashMap<Key, String>,
+    /// The scroll handles of primitive `scroll` parts.
+    prim_scrolls: primitives::Scrolls,
+    /// The primitive inputs on screen after the last update; one that comes back takes the focus again.
+    prim_shown: HashSet<(Key, String, String)>,
+    /// Views whose log has its find bar open.
+    find_open: HashSet<Key>,
     /// What is picked in a log, from where the mouse was pressed to where it
     /// is, each as (line, byte in its message), and the view whose log is
     /// being dragged across.
@@ -132,8 +163,8 @@ pub struct Pages {
 fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     f(node);
     match node {
-        Node::Column { children } | Node::Row { children } => children.iter().for_each(|c| each(c, f)),
-        Node::Split { side, main } => side.iter().chain(main).for_each(|c| each(c, f)),
+        Node::Column { children } | Node::Row { children } | Node::Box { children, .. } | Node::Scroll { children, .. } => children.iter().for_each(|c| each(c, f)),
+        Node::Split { side: a, main: b } | Node::Panes { left: a, right: b } => a.iter().chain(b).for_each(|c| each(c, f)),
         Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
@@ -143,12 +174,56 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
 fn scope_of(tree: &Node) -> String {
     let mut scope = String::new();
     each(tree, &mut |n| match n {
-        Node::Hotbar { id, selected, .. } | Node::Tabs { id, selected, .. } | Node::Nav { id, selected, .. } => {
+        Node::Hotbar { id, selected, .. } | Node::Tabs { id, selected, .. } | Node::Nav { id, selected, .. } | Node::Tree { id, selected, .. } => {
             scope.push_str(&format!("{id}={}\u{1f}", selected.as_deref().unwrap_or("")));
         }
         _ => {}
     });
     scope
+}
+
+/// The left pane's width in a `panes` row `width` wide, at `ratio` of it:
+/// each pane keeps 280 px at least, or half when there is no room for both.
+fn pane_split(ratio: f32, width: f32) -> f32 {
+    const MIN: f32 = 280.;
+    if width < 2. * MIN {
+        return width / 2.;
+    }
+    (ratio * width).clamp(MIN, width - MIN)
+}
+
+/// What a tree's menu sends when `action` is picked on `item`.
+fn tree_menu_value(item: &str, action: &str) -> String {
+    serde_json::json!({ "item": item, "action": action }).to_string()
+}
+
+/// An open tree menu: page, tree id, item id, its actions, and where it opens.
+type TreeMenu = (Key, String, String, Vec<String>, gpui::Point<gpui::Pixels>);
+
+/// The divider of a view's `panes`, while it is dragged.
+#[derive(Clone)]
+struct DraggedPane(Key);
+
+/// What a log's scrollbar drags: its own kind, so a pane divider around it does not move.
+struct DraggedBar(Key);
+
+impl Render for DraggedBar {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for DraggedPane {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Whether `nodes` hold a log or viewer, or panes, which fill the height they get.
+fn fills(nodes: &[Node]) -> bool {
+    let mut found = false;
+    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. })));
+    found
 }
 
 impl Pages {
@@ -167,8 +242,10 @@ impl Pages {
 fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
     let mut found = None;
     each(tree, &mut |n| {
-        if let Node::Log { text, lines, follow, .. } = n {
-            found.get_or_insert((log_text(text, lines), follow.as_deref()));
+        match n {
+            Node::Log { text, lines, follow, .. } => drop(found.get_or_insert((log_text(text, lines), follow.as_deref()))),
+            Node::Viewer { text } => drop(found.get_or_insert((log_text(text, &[]), None))),
+            _ => {}
         }
     });
     found
@@ -183,6 +260,22 @@ fn tick_of(tree: &Node) -> Option<String> {
         _ => {}
     });
     found
+}
+
+/// A tree line being dragged onto another; the pointer carries its label.
+#[derive(Clone)]
+struct DraggedTreeItem {
+    key: Key,
+    tree: String,
+    item: String,
+    label: String,
+}
+
+impl Render for DraggedTreeItem {
+    fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = portix_ui::palette(window);
+        div().px_2().py_1().rounded(px(6.)).bg(rgb(p.surface_card)).border_1().border_color(rgb(p.border)).text_sm().text_color(rgb(p.text)).child(self.label.clone())
+    }
 }
 
 /// A hotbar tile being dragged to another place.
@@ -489,16 +582,49 @@ impl Workspace {
             let tree = drawn_after.await.unwrap_or_else(|_| Err("The extension stopped.".into())).and_then(|json| Node::parse(&json));
             let _ = this.update(cx, |this, cx| {
                 // A text field is made once and kept, so what the user typed stays across redraws.
-                let (mut wanted, mut boxes) = (Vec::new(), Vec::new());
+                let (mut wanted, mut boxes, mut live) = (Vec::new(), Vec::new(), Vec::new());
+                // A log that follows starts at its end; any other at its start.
+                // A viewer reads from its top; a log keeps its newest lines at the bottom.
+                let mut reads_down = false;
                 if let Ok(t) = &tree {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
-                        Node::Form { id, fields, .. } => wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret))),
+                        Node::Form { id, fields, change, .. } => {
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), f.multiline)));
+                            if let Some(event) = change {
+                                live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
+                            }
+                        }
+                        Node::Pairs { id, rows, .. } => {
+                            for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true }]).enumerate() {
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), false));
+                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), false));
+                            }
+                            live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect() }));
+                        }
                         Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
                         Node::Log { .. } => boxes.push(LOG.to_owned()),
+                        Node::Viewer { .. } => {
+                            reads_down = true;
+                            boxes.push(LOG.to_owned());
+                        }
                         _ => {}
                     });
                 }
+                // Primitive inputs and scrolls, made once and kept like a form's.
+                let mut prim_scrolls = Vec::new();
+                let first_input = wanted.len();
+                if let Ok(t) = &tree {
+                    Self::primitive_parts(t, &mut wanted, &mut live, &mut prim_scrolls);
+                }
+                for id in prim_scrolls {
+                    this.extensions.pages.prim_scrolls.entry((key.clone(), id)).or_default();
+                }
+                // A primitive input that was not on screen takes the focus with its text selected, as a find field opened with Cmd+F or a rename should.
+                let now: Vec<_> = wanted[first_input..].iter().map(|(form, name, _, value, _)| ((key.clone(), this.extensions.pages.scoped(&key, form), name.clone()), value.clone())).collect();
+                let fresh: Vec<_> = now.iter().filter(|(k, _)| !this.extensions.pages.prim_shown.contains(k)).cloned().collect();
+                this.extensions.pages.prim_shown.retain(|(k, ..)| *k != key);
+                this.extensions.pages.prim_shown.extend(now.into_iter().map(|(k, _)| k));
                 // Copy line on a cut line: the extension has sent it whole now.
                 if let (Ok(t), Some((at, open))) = (&tree, this.extensions.pages.pending_copy.clone())
                     && at == key
@@ -516,12 +642,51 @@ impl Workspace {
                         this.extensions.pages.pending_copy = None;
                     }
                 }
-                for (form, name, secret) in wanted {
+                for (form, l) in live {
+                    let sid = this.extensions.pages.scoped(&key, &form);
+                    this.extensions.pages.live.insert((key.clone(), sid), l);
+                }
+                for (form, name, secret, value, multiline) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx));
-                        this.extensions.pages.inputs.insert(k, input);
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline));
+                        // Typing in a live form sends its fields once the typing stops.
+                        let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
+                        cx.observe(&input, move |this, input, cx| {
+                            let text = input.read(cx).text();
+                            if text != last {
+                                let was_empty = last.is_empty();
+                                last = text;
+                                this.live_edit(at.clone(), &field, was_empty, cx);
+                            }
+                        })
+                        .detach();
+                        this.extensions.pages.inputs.insert(k.clone(), input);
                     }
+                    let pages = &mut this.extensions.pages;
+                    let input = pages.inputs[&k].clone();
+                    // A new value replaces the text; the same text, sent back after a change, leaves the cursor be.
+                    if pages.given.get(&k) != Some(&value) {
+                        if input.read(cx).text() != value {
+                            input.update(cx, |i, _| i.set_text(&value));
+                        }
+                        pages.given.insert(k, value);
+                    }
+                }
+                for (k, value) in &fresh {
+                    if let Some(input) = this.extensions.pages.inputs.get(k) {
+                        input.update(cx, |i, _| {
+                            i.set_text(value);
+                            i.select_everything();
+                        });
+                    }
+                }
+                if let Some(handle) = fresh.first().and_then(|(k, _)| this.extensions.pages.inputs.get(k)).map(|i| i.read(cx).focus_handle(cx)) {
+                    cx.defer(move |cx| {
+                        if let Some(w) = cx.active_window() {
+                            let _ = w.update(cx, |_, window, _| window.focus(&handle));
+                        }
+                    });
                 }
                 for b in boxes {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &b));
@@ -540,7 +705,7 @@ impl Workspace {
                         })
                         .detach();
                         if b == LOG {
-                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, ListAlignment::Bottom, px(600.)), lens: RefCell::default(), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
+                            this.extensions.pages.scrolls.entry(key.clone()).or_insert_with(|| LogScroll { handle: ListState::new(0, if reads_down { ListAlignment::Top } else { ListAlignment::Bottom }, px(600.)), lens: RefCell::default(), first: RefCell::default(), target: RefCell::default(), aim: Rc::default() });
                         }
                         this.extensions.pages.searches.insert(k, input);
                     }
@@ -713,6 +878,115 @@ impl Workspace {
         }
     }
 
+    /// A keystroke in a live form or `pairs` editor: its fields go to the
+    /// extension once no other key follows for a moment, but the first key
+    /// in the empty `pairs` row goes at once, so the next empty row shows up.
+    fn live_edit(&mut self, at: (Key, String), field: &str, was_empty: bool, cx: &mut Context<Self>) {
+        let Some(live) = self.extensions.pages.live.get(&at) else { return };
+        let adds = matches!(live, Live::Pairs { ons, .. } if was_empty && field.split(':').next().and_then(|i| i.parse().ok()) == Some(ons.len()));
+        let typed = self.extensions.pages.live_typed.entry(at.clone()).or_default();
+        *typed += 1;
+        if adds {
+            return self.live_send(&at, None, cx);
+        }
+        let this_one = *typed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.extensions.pages.live_typed.get(&at) == Some(&this_one) {
+                    this.live_send(&at, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sends what a live form or `pairs` editor holds now; for `pairs`,
+    /// `change` turns a row on or off (`Ok`) or removes it (`Err`) first.
+    fn live_send(&mut self, at: &(Key, String), change: Option<Result<usize, usize>>, cx: &mut Context<Self>) {
+        let Some(live) = self.extensions.pages.live.get(at).cloned() else { return };
+        // What goes out now comes back drawn; it must not replace keys typed meanwhile.
+        let pages = &mut self.extensions.pages;
+        for (k, input) in pages.inputs.iter().filter(|(k, _)| k.0 == at.0 && k.1 == at.1) {
+            pages.given.insert(k.clone(), input.read(cx).text());
+        }
+        let text = |name: &str| self.extensions.pages.inputs.get(&(at.0.clone(), at.1.clone(), name.to_owned())).map(|i| i.read(cx).text()).unwrap_or_default();
+        let (event, value) = match live {
+            Live::Form { event, names } => (event, serde_json::Value::Object(names.iter().map(|n| (n.clone(), text(n).into())).collect()).to_string()),
+            Live::Text { event } => (event, text("")),
+            Live::Pairs { event, ons } => {
+                let mut rows: Vec<Pair> = (0..=ons.len())
+                    .map(|i| Pair { key: text(&format!("{i}:k")), value: text(&format!("{i}:v")), on: ons.get(i).copied().unwrap_or(true) })
+                    .collect();
+                if rows.last().is_some_and(|r| r.key.is_empty() && r.value.is_empty()) {
+                    rows.pop();
+                }
+                match change {
+                    Some(Ok(i)) => {
+                        if let Some(r) = rows.get_mut(i) {
+                            r.on = !r.on;
+                        }
+                    }
+                    Some(Err(i)) if i < rows.len() => drop(rows.remove(i)),
+                    _ => {}
+                }
+                (event, serde_json::to_string(&rows).unwrap_or_default())
+            }
+        };
+        self.call(at.0.clone(), Some((event, value)), true, cx);
+    }
+
+    /// Key and value rows to edit, each with an on box and a ×, and an empty one to add a row.
+    #[allow(clippy::too_many_arguments)]
+    fn pairs(&self, key: &Key, id: &str, rows: &[Pair], key_label: &str, value_label: &str, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let at = (key.clone(), self.extensions.pages.scoped(key, id));
+        let cell = |name: String| self.extensions.pages.inputs.get(&(at.0.clone(), at.1.clone(), name)).cloned();
+        let head = |text: &str| div().flex_1().min_w_0().text_xs().text_color(rgb(p.muted)).child(text.to_owned());
+        let mut list = div().w_full().flex().flex_col().gap_1().child(
+            div().flex().items_center().gap_2().child(div().w(px(20.)).flex_none()).child(head(if key_label.is_empty() { "Key" } else { key_label })).child(head(if value_label.is_empty() { "Value" } else { value_label })).child(div().w(px(28.)).flex_none()),
+        );
+        for i in 0..=rows.len() {
+            let (Some(k), Some(v)) = (cell(format!("{i}:k")), cell(format!("{i}:v"))) else { continue };
+            let row = rows.get(i);
+            let toggle = row.map(|r| {
+                let at = at.clone();
+                crate::ui::form_widgets::checkbox(p, &format!("x-{}-{id}-on-{i}", key.1), "", r.on, {
+                    let this = cx.entity();
+                    move |_, cx| this.update(cx, |this, cx| this.live_send(&at, Some(Ok(i)), cx))
+                })
+            });
+            let remove = row.map(|_| {
+                let at = at.clone();
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-rm-{i}", key.1)))
+                    .tab_index(0)
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(rgb(p.muted))
+                    .hover(|d| d.bg(rgb(p.surface_dark)).text_color(rgb(p.text)))
+                    .focus(|d| d.bg(rgb(p.surface_dark)).text_color(rgb(p.text)))
+                    .child("\u{00d7}")
+                    .tooltip(portix_ui::tooltip("Remove".into()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.live_send(&at, Some(Err(i)), cx)))
+            });
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(20.)).flex_none().children(toggle))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(k))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(v))
+                    .child(div().w(px(28.)).flex_none().children(remove)),
+            );
+        }
+        list.into_any_element()
+    }
+
     fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
         let busy = self.extensions.pages.pages.get(key).is_some_and(|p| p.loud > 0);
         div()
@@ -722,11 +996,7 @@ impl Workspace {
             .child({
                 // A log fills the column and scrolls itself; anything else
                 // scrolls the column, so a long page reaches its end.
-                let has_log = main.iter().any(|n| {
-                    let mut found = false;
-                    each(n, &mut |c| found |= matches!(c, Node::Log { .. }));
-                    found
-                });
+                let has_log = fills(main);
                 let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).relative().flex_1().min_w_0().h_full().flex().flex_col().gap_3();
                 let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
                 column.children(main.iter().map(|c| self.ext_node(key, c, p, cx))).when(busy, |d| d.child(loading_bar(p)))
@@ -968,6 +1238,10 @@ impl Workspace {
             })
             .into_arg(),
         );
+        if inline && label.is_empty() {
+            // No label, like a method before an address: as small as its words.
+            return div().flex_none().w(px(120.)).child(list.w_full()).into_any_element();
+        }
         if inline {
             // In a row of controls: the label over it. The selects share the
             // row's room alike, so they keep even gaps and the row wraps late.
@@ -1035,23 +1309,35 @@ impl Workspace {
                     .into_any_element()
             }
             // The system's file dialog; the chosen path goes to the extension as the event value.
-            Node::File { id, label } => {
-                let (k, fid) = (key.clone(), id.clone());
+            Node::File { id, label, read } => {
+                let (k, fid, read) = (key.clone(), id.clone(), *read);
+                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), read, cx))))
+                    .into_any_element()
+            }
+            // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
+            Node::Save { id, label, name, content } => {
+                let (k, sid, name, content) = (key.clone(), id.clone(), name.clone(), content.clone());
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
-                        let (k, fid) = (k.clone(), fid.clone());
+                        let dir = crate::infra::ssh::backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(crate::infra::ssh::backend::home).unwrap_or_default();
+                        let picked = cx.prompt_for_new_path(&dir, Some(&name));
+                        let (k, sid, content) = (k.clone(), sid.clone(), content.clone());
                         cx.spawn(async move |this, cx| {
-                            let Ok(Ok(Some(paths))) = picked.await else { return };
-                            let Some(path) = paths.into_iter().next() else { return };
-                            let _ = this.update(cx, |this, cx| this.extension_call(k, Some((fid, path.to_string_lossy().into_owned())), cx));
+                            let Ok(Ok(Some(path))) = picked.await else { return };
+                            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let wrote = runtime().spawn_blocking(move || std::fs::write(&path, content).map_err(|e| e.to_string())).await.unwrap_or_else(|e| Err(e.to_string()));
+                            let _ = this.update(cx, |this, cx| match wrote {
+                                Ok(()) => this.extension_call(k, Some((sid, file)), cx),
+                                Err(e) => this.toast("Could not save the file".into(), e, None, cx),
+                            });
                         })
                         .detach();
                     })))
                     .into_any_element()
             }
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
-            Node::Form { id, fields, submit } => {
+            Node::Form { id, fields, submit, inline, .. } => {
                 let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
                     .iter()
                     .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), self.extensions.pages.scoped(key, id), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
@@ -1067,9 +1353,23 @@ impl Workspace {
                     }
                     this.extension_call(k.clone(), Some((fid.clone(), serde_json::Value::Object(values).to_string())), cx);
                 }));
+                if *inline {
+                    // An address bar: the fields share the row's width, the button at the end.
+                    return div()
+                        .flex_1()
+                        .min_w(px(240.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(inputs.into_iter().map(|(_, _, input)| div().flex_1().min_w_0().flex().flex_col().child(input)))
+                        .when(!submit.is_empty(), |d| d.child(send_button))
+                        .into_any_element();
+                }
+                // A form with a body to write takes the page's width.
+                let wide = fields.iter().any(|f| f.multiline);
                 div()
                     .w_full()
-                    .max_w(px(420.))
+                    .when(!wide, |d| d.max_w(px(420.)))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -1077,14 +1377,51 @@ impl Workspace {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
                         field(p, &shown, input.into_any_element())
                     }))
-                    .child(div().flex().child(send_button))
+                    .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), false, p, cx),
+            Node::Choice { id, options, selected } => {
+                let on = self.shown(key, id, options, selected.as_deref()).map(str::to_owned);
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_4()
+                    .children(options.iter().map(|o| {
+                        let picked = on.as_deref() == Some(o.as_str());
+                        let ring = if picked { p.accent } else { p.muted };
+                        div()
+                            .id(gpui::SharedString::from(format!("x-{}-{id}-{o}", key.1)))
+                            .tab_index(0)
+                            .h(px(32.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(if picked { p.text } else { p.muted }))
+                            .hover(|h| h.text_color(rgb(p.text)))
+                            .focus(|f| f.text_color(rgb(p.text)))
+                            .child(div().size(px(16.)).flex_none().rounded_full().border_2().border_color(rgb(ring)).flex().items_center().justify_center().when(picked, |d| d.child(div().size(px(6.)).rounded_full().bg(rgb(ring)))))
+                            .child(o.clone())
+                            .on_click({
+                                let (k, id, o) = (key.clone(), id.clone(), o.clone());
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((id.clone(), o.clone())), cx))
+                            })
+                    }))
+                    .into_any_element()
+            }
+            Node::Pairs { id, rows, key_label, value_label } => self.pairs(key, id, rows, key_label, value_label, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), p, cx),
+            Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), false, p, cx),
+            Node::Viewer { text } => self.log(key, text, &[], &[], false, None, true, p, cx),
+            Node::Box { .. } | Node::Label { .. } | Node::Icon { .. } | Node::Input { .. } | Node::Scroll { .. } => self.primitive(key, node, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
+            Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), p, cx).into_any_element(),
+            Node::Panes { left, right } => self.panes(key, left, right, p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
@@ -1317,6 +1654,269 @@ impl Workspace {
 
     /// A list of sections in groups, like a cluster browser's side bar.
     #[allow(clippy::too_many_arguments)]
+    /// Items in branches that open and close; a click on a leaf sends its id.
+    #[allow(clippy::too_many_arguments)]
+    fn tree(&self, key: &Key, id: &str, items: &[TreeItem], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let selected = self.extensions.pages.nav_pending.get(key).map(String::as_str).or(selected);
+        let mut rows = Vec::new();
+        self.tree_rows(key, id, items, 0, selected, &mut rows, p, cx);
+        div().flex().flex_col().gap(px(1.)).pt_1().children(rows).children(self.tree_menu_view(key, id, p, cx))
+    }
+
+    /// An item's label as a text field, for a rename: Enter sends the name typed, Escape the old one.
+    fn tree_rename(&self, key: &Key, id: &str, item: &TreeItem, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !item.editing {
+            return None;
+        }
+        let pages = &self.extensions.pages;
+        let input = pages.inputs.get(&(key.clone(), pages.scoped(key, &format!("{id}-rename")), String::new()))?.clone();
+        let send = move |this: &mut Self, name: String, cx: &mut Context<Self>, (k, event, item): &(Key, String, String)| {
+            this.extension_call(k.clone(), Some((event.clone(), serde_json::json!({ "item": item, "name": name }).to_string())), cx);
+        };
+        let at = (key.clone(), format!("{id}-rename"), item.id.clone());
+        let (at2, old, typed) = (at.clone(), item.label.clone(), input.clone());
+        Some(
+            div()
+                .flex_1()
+                .w_0()
+                .key_context("ExtInput")
+                .on_action(cx.listener(move |this, _: &PathGo, _, cx| send(this, typed.read(cx).text(), cx, &at)))
+                // Backspace and Delete are the field's here, not the line's, where they delete the item.
+                .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        send(this, old.clone(), cx, &at2);
+                    }
+                    "backspace" | "delete" => cx.stop_propagation(),
+                    _ => {}
+                }))
+                // A click in the field stays in it, not on the line.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(input)
+                .into_any_element(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree_rows(&self, key: &Key, id: &str, items: &[TreeItem], level: usize, selected: Option<&str>, rows: &mut Vec<AnyElement>, p: &'static Palette, cx: &mut Context<Self>) {
+        for item in items {
+            let branch = !item.children.is_empty();
+            let flip = (key.clone(), format!("{id}\u{1f}{}", item.id));
+            let open = item.open != self.extensions.pages.tree_flipped.contains(&flip);
+            let on = (!branch || item.opens) && selected == Some(item.id.as_str());
+            let tone = match item.tone {
+                Some(Status::Ok) => p.accent,
+                Some(Status::Warning) => p.amber,
+                Some(Status::Error) => p.danger,
+                _ => p.muted,
+            };
+            let (text, soft) = (p.text, p.selected_soft);
+            let row = div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-t-{}", key.1, item.id)))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl(px(6. + 14. * level as f32))
+                .pr_2()
+                .h(px(28.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_sm()
+                .text_color(rgb(if on || branch { p.text } else { p.muted }))
+                .when(on, |d| d.bg(rgb(p.selected)).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
+                // The text size again: a focus style without it draws the focused line larger.
+                .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)).text_sm())
+                .child({
+                    let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch, |d| d.child(crate::ui::icons::caret(open, p.muted)));
+                    // On a branch that opens, the line opens it in a tab and only the caret folds it.
+                    let flip = flip.clone();
+                    caret.when(branch && item.opens, |d| {
+                        d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let flipped = &mut this.extensions.pages.tree_flipped;
+                            if !flipped.remove(&flip) {
+                                flipped.insert(flip.clone());
+                            }
+                            cx.notify();
+                        }))
+                    })
+                })
+                // The tag in a fixed width, so the labels line up.
+                .when(!item.tag.is_empty(), |d| d.child(div().w(px(32.)).flex_none().font_family(crate::ui::MONO).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.tag.clone())))
+                .child(match self.tree_rename(key, id, item, cx) {
+                    Some(field) => field,
+                    None => div().flex_1().w_0().truncate().when(branch, |d| d.font_weight(FontWeight::MEDIUM)).child(item.label.clone()).into_any_element(),
+                });
+            let row = if branch && !item.opens {
+                row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let flipped = &mut this.extensions.pages.tree_flipped;
+                    if !flipped.remove(&flip) {
+                        flipped.insert(flip.clone());
+                    }
+                    cx.notify();
+                }))
+            } else {
+                let (k, tid, value) = (key.clone(), id.to_owned(), item.id.clone());
+                row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.extensions.pages.nav_pending.insert(k.clone(), value.clone());
+                    this.extension_call(k.clone(), Some((tid.clone(), value.clone())), cx)
+                }))
+            };
+            // Any line takes a dragged item; the extension decides what the move means.
+            let (mk, mtree, to) = (key.clone(), id.to_owned(), item.id.clone());
+            let drop_bg = gpui::rgba((p.accent << 8) | 0x30);
+            let row = row
+                .when(item.drag, |r| {
+                    r.on_drag(DraggedTreeItem { key: key.clone(), tree: id.to_owned(), item: item.id.clone(), label: item.label.clone() }, |d, _, _, cx| cx.new(|_| d.clone()))
+                })
+                .drag_over::<DraggedTreeItem>(move |s, _, _, _| s.bg(drop_bg))
+                .on_drop(cx.listener(move |this, d: &DraggedTreeItem, _, cx| {
+                    if d.key == mk && d.tree == mtree && d.item != to {
+                        this.extension_call(mk.clone(), Some((format!("{mtree}-move"), serde_json::json!({ "item": d.item, "to": to }).to_string())), cx);
+                    }
+                }));
+            let row = if item.menu.is_empty() {
+                row
+            } else {
+                let open_menu = || {
+                    let (k, tid, iid, actions) = (key.clone(), id.to_owned(), item.id.clone(), item.menu.clone());
+                    move |this: &mut Self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>| {
+                        this.extensions.pages.tree_menu = Some((k.clone(), tid.clone(), iid.clone(), actions.clone(), at));
+                        cx.notify();
+                    }
+                };
+                let (right, dots) = (open_menu(), open_menu());
+                let group = gpui::SharedString::from(format!("x-{}-{id}-row-{}", key.1, item.id));
+                let menu_here = self.extensions.pages.tree_menu.as_ref().is_some_and(|(k, t, i, ..)| k == key && t == id && *i == item.id);
+                let shown = on || menu_here;
+                let (dk, did, diid, delete) = (key.clone(), id.to_owned(), item.id.clone(), item.menu.iter().any(|a| a == "Delete"));
+                // The ⋯ at the end of the line opens the same menu a right click does.
+                let more = div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-more-{}", key.1, item.id)))
+                    .tab_index(0)
+                    .ml_auto()
+                    .flex_none()
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .text_color(rgb(p.muted))
+                    .hover(move |h| h.bg(rgb(p.surface_dark)).text_color(rgb(text)))
+                    .focus(move |f| f.visible().bg(rgb(p.surface_dark)).text_color(rgb(text)))
+                    .when(!shown, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+                    // Not over the menu it opened.
+                    .when(!menu_here, |d| d.tooltip(portix_ui::tooltip("More actions".into())))
+                    .child("\u{22ef}")
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        // From the keyboard there is no pointer: under the ⋯ then.
+                        let at = if e.standard_click() { e.position() } else { window.mouse_position() };
+                        dots(this, at, cx)
+                    }));
+                row.group(group.clone()).when(!item.editing, |r| r.child(more)).on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| right(this, e.position, cx)))
+                // The keyboard's way to the menu's Delete.
+                .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+                    if delete && matches!(e.keystroke.key.as_str(), "delete" | "backspace") {
+                        cx.stop_propagation();
+                        this.extension_call(dk.clone(), Some((format!("{did}-menu"), tree_menu_value(&diid, "Delete"))), cx);
+                    }
+                }))
+            };
+            rows.push(row.into_any_element());
+            if branch && open {
+                self.tree_rows(key, id, &item.children, level + 1, selected, rows, p, cx);
+            }
+        }
+    }
+
+    /// The menu a right click on a tree line opens.
+    fn tree_menu_view(&self, key: &Key, id: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (k, tree, item, actions, at) = self.extensions.pages.tree_menu.clone().filter(|(k, t, ..)| k == key && t == id)?;
+        let rows = actions.into_iter().enumerate().map(|(i, action)| {
+            let (k, tree, item) = (k.clone(), tree.clone(), item.clone());
+            div()
+                .id(gpui::SharedString::from(format!("tree-menu-{i}")))
+                .px_2()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_sm()
+                .text_color(rgb(if action == "Delete" { p.danger } else { p.text }))
+                .hover(|h| h.bg(rgb(p.selected_soft)))
+                .child(action.clone())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.extensions.pages.tree_menu = None;
+                    this.extension_call(k.clone(), Some((format!("{tree}-menu"), tree_menu_value(&item, &action))), cx)
+                }))
+        });
+        let menu = div()
+            .occlude()
+            .min_w(px(160.))
+            .p_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface))
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.extensions.pages.tree_menu = None;
+                cx.notify();
+            }))
+            .children(rows);
+        Some(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1).into_any_element())
+    }
+
+    /// Two columns side by side with a divider to drag between them.
+    fn panes(&self, key: &Key, left: &[Node], right: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let ratio = self.extensions.pages.pane_ratio.get(key).copied().unwrap_or(0.5);
+        let k = key.clone();
+        let border = p.border;
+        div()
+            .id(gpui::SharedString::from(format!("x-{}-panes", key.1)))
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedPane>, _, cx| {
+                if e.drag(cx).0 != k {
+                    return;
+                }
+                let len = f32::from(e.bounds.size.width);
+                if len > 0. {
+                    let at = f32::from(e.event.position.x - e.bounds.origin.x);
+                    this.extensions.pages.pane_ratio.insert(k.clone(), pane_split(at / len, len) / len);
+                    cx.notify();
+                }
+            }))
+            .child(self.pane_column(key, "left", left, p, cx).w(gpui::relative(ratio)).flex_none())
+            .child(
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-panes-divider", key.1)))
+                    .w(px(13.))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child(div().w(px(1.)).h_full().bg(rgb(border)))
+                    .on_drag(DraggedPane(key.clone()), |d, _, _, cx| cx.new(|_| d.clone())),
+            )
+            .child(self.pane_column(key, "right", right, p, cx).flex_1())
+    }
+
+    /// One side of `panes`: it scrolls, or a log in it fills its height.
+    fn pane_column(&self, key: &Key, side: &str, nodes: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let column = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}", key.1))).min_w(px(280.)).min_h_0().h_full().flex().flex_col().gap_3();
+        let column = if fills(nodes) { column } else { column.overflow_y_scroll() };
+        column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)))
+    }
+
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         let selected = self.extensions.pages.nav_pending.get(key).map(String::as_str).or(selected);
         let shut = &self.extensions.pages.nav_closed;
@@ -1501,19 +2101,57 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Puts the cursor in the find bar of the log on screen (Cmd+F).
-    pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
-        if let Some(input) = self.extensions.pages.search(&key, LOG) {
+    /// Opens a log's find bar with the cursor in it.
+    /// The system's file dialog; the chosen file's path, or with `read` its text, goes to the extension as `id`'s value.
+    pub(super) fn pick_file(k: Key, id: String, read: bool, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
+            let _ = this.update(cx, |this, cx| match value {
+                Ok(value) => this.extension_call(k, Some((id, value)), cx),
+                Err(e) => this.toast("Could not read the file".into(), e, None, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_log_find(&mut self, key: &Key, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.extensions.pages.find_open.insert(key.clone());
+        if let Some(input) = self.extensions.pages.search(key, LOG) {
             let handle: FocusHandle = input.read(cx).focus_handle(cx);
             window.focus(&handle);
         }
+        cx.notify();
+    }
+
+    /// Empties and hides a log's find bar (Esc or its ×).
+    fn close_log_find(&mut self, key: &Key, cx: &mut Context<Self>) {
+        self.extensions.pages.find_open.remove(key);
+        if let Some(i) = self.extensions.pages.search(key, LOG) {
+            i.update(cx, |i, cx| {
+                i.clear();
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Puts the cursor in the find bar of the log on screen (Cmd+F).
+    pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
+        // A page built from primitives says itself what Cmd+F does.
+        if self.primitive_find(&key, cx) {
+            return;
+        }
+        self.open_log_find(&key, window, cx);
     }
 
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
     #[allow(clippy::too_many_arguments)]
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, viewer: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.search(key, LOG).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
@@ -1606,118 +2244,190 @@ impl Workspace {
             0 => "No match".into(),
             n => format!("{} of {n}{}", current + 1, if n == find::MAX_MATCHES { "+" } else { "" }),
         };
-        let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
-        let (copy_key, copy_lines) = (key.clone(), rows.clone());
-        // Copy all copies a text as it is, unless a search shows only some of it.
-        let whole = (lines.is_empty() && !only).then(|| text.to_owned());
         let copied = pages.copied.get(key).cloned().unwrap_or_default();
-        let bar = div()
-            .key_context("FindBar")
-            .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
-            .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
-            .on_action(cx.listener(move |this, _: &FindClose, _, cx| {
-                if let Some(i) = this.extensions.pages.search(&k3, LOG) {
-                    i.update(cx, |i, cx| {
-                        i.clear();
-                        cx.notify();
-                    });
-                }
-            }))
-            .flex()
-            .items_center()
-            .gap_3()
-            // The find field with its steps beside it, one 32 px line.
-            .child(
+        // A viewer's find stays out of the way until asked for: Cmd+F opens it.
+        let finding = pages.find_open.contains(key) || !query.is_empty();
+        // A log keeps its find bar and buttons as they are; a viewer has its own, quieter ones.
+        let (bar, find) = if viewer {
+            (None, Some({
+                let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
+                let copied = pages.copied.get(key).cloned().unwrap_or_default();
+                // A small square button in the corner, as an editor's find widget has.
+                let tool = move |id: String, icon: Option<Glyph>, text: &'static str, tip: &'static str, on: bool| {
+                    let card = p.surface_card;
+                    div()
+                        .id(gpui::SharedString::from(id))
+                        .tab_index(0)
+                        .size(px(26.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(rgb(if on { p.accent } else { p.muted }))
+                        .when(on, |d| d.bg(gpui::rgba((p.accent << 8) | 0x24)))
+                        .hover(move |h| h.bg(rgb(card)))
+                        .tooltip(portix_ui::tooltip(tip.into()))
+                        .when_some(icon, |d, g| d.child(gpui::img(crate::ui::icons::glyph(g, if on { p.accent } else { p.muted })).size(px(16.))))
+                        .when(icon.is_none(), |d| d.child(text))
+                };
                 div()
+                    .key_context("FindBar")
+                    .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
+                    .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
+                    .on_action(cx.listener(move |this, _: &FindClose, _, cx| this.close_log_find(&k3, cx)))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(div().text_sm().text_color(rgb(p.muted)).child("Find"))
-                    .children(input.map(|i| {
-                        // An × inside the field empties it, as Esc does.
-                        let clear = (!query.is_empty()).then(|| {
-                            let i = i.clone();
-                            div()
-                                .id(gpui::SharedString::from(format!("x-{}-find-clear", key.1)))
-                                .absolute()
-                                .right(px(6.))
-                                .top(px(6.))
-                                .size(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .text_color(rgb(p.muted))
-                                .hover(|h| h.bg(rgb(p.selected_soft)).text_color(rgb(p.text)))
-                                .cursor_pointer()
-                                .child("\u{2715}")
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    i.update(cx, |i, cx| {
-                                        i.clear();
-                                        cx.notify();
-                                    });
-                                    i.read(cx).focus_handle(cx).focus(window);
-                                })
-                        });
-                        div().w(px(220.)).relative().flex().flex_col().child(i).children(clear)
+                    .gap_1()
+                    .bg(rgb(p.surface))
+                    .font_family(".SystemUIFont")
+                    // Open, a strip over the lines, so it hides none of them; closed, a note in the corner.
+                    .map(|d| if finding {
+                        d.justify_end().px_2().py_1().border_b_1().border_color(rgb(p.border))
+                    } else {
+                        // Over the lines: a press here is not a press on the line under it, which would copy it.
+                        d.occlude().absolute().top(px(6.)).right(px(16.)).p_1().rounded(px(6.)).border_1().border_color(rgb(p.border))
+                    })
+                    .map(|d| if !finding {
+                        d.child(div().px_1().text_xs().text_color(rgb(p.accent)).child(copied.clone()))
+                    } else {
+                        let (k_only, k_close) = (key.clone(), key.clone());
+                        let only_on = !self.extensions.pages.all_lines.contains(key);
+                        let count = if count.is_empty() { String::new() } else if count == "No match" { "No results".into() } else { count.clone() };
+                        d.children(input.map(|i| div().flex_1().min_w(px(100.)).max_w(px(280.)).flex().flex_col().child(i)))
+                            .child(div().flex_none().min_w(px(64.)).px_1().whitespace_nowrap().text_xs().text_color(rgb(p.muted)).child(count))
+                            .child(tool(format!("x-{}-find-prev", key.1), None, "\u{2191}", "Previous match", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
+                            .child(tool(format!("x-{}-find-next", key.1), None, "\u{2193}", "Next match", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx))))
+                            // Only matching: the lines the search keeps, or every line with the matches marked.
+                            .child(tool(format!("x-{}-only", key.1), Some(Glyph::FilterList), "", "Only matching lines", only_on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let all = &mut this.extensions.pages.all_lines;
+                                if !all.remove(&k_only) {
+                                    all.insert(k_only.clone());
+                                }
+                                this.extensions.pages.found.remove(&k_only);
+                                cx.notify();
+                            })))
+                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{2715}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.close_log_find(&k_close, cx))))
+                    })
+            }))
+        } else {
+            (Some({
+                let (k1, k2, k3, k4, k5) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
+                let (copy_key, copy_lines) = (key.clone(), rows.clone());
+                // Copy all copies a text as it is, unless a search shows only some of it.
+                let whole = (lines.is_empty() && !only).then(|| text.to_owned());
+                let copied = pages.copied.get(key).cloned().unwrap_or_default();
+                div()
+                    .key_context("FindBar")
+                    .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
+                    .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
+                    .on_action(cx.listener(move |this, _: &FindClose, _, cx| {
+                        if let Some(i) = this.extensions.pages.search(&k3, LOG) {
+                            i.update(cx, |i, cx| {
+                                i.clear();
+                                cx.notify();
+                            });
+                        }
                     }))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    // The find field with its steps beside it, one 32 px line.
                     .child(
                         div()
                             .flex()
-                            .h(px(32.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .overflow_hidden()
-                            .child(step(p, format!("x-{}-find-prev", key.1), "\u{2191}", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
-                            .child(step(p, format!("x-{}-find-next", key.1), "\u{2193}", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx)))),
-                    )
-                    .child({
-                        // Only matching: the lines the search keeps, or every line with the matches marked.
-                        let on = !self.extensions.pages.all_lines.contains(key);
-                        let k = key.clone();
-                        div()
-                            .id(gpui::SharedString::from(format!("x-{}-only", key.1)))
-                            .h(px(32.))
-                            .px_3()
-                            .flex()
                             .items_center()
                             .gap_2()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(if on { p.accent } else { p.border }))
-                            .when(on, |d| d.bg(gpui::rgba((p.accent << 8) | 0x1f)))
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(rgb(if on { p.accent } else { p.muted }))
-                            .child(if on { "\u{2713} Only matching" } else { "Only matching" })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let all = &mut this.extensions.pages.all_lines;
-                                if !all.remove(&k) {
-                                    all.insert(k.clone());
-                                }
-                                this.extensions.pages.found.remove(&k);
-                                cx.notify();
+                            .child(div().text_sm().text_color(rgb(p.muted)).child("Find"))
+                            .children(input.map(|i| {
+                                // An × inside the field empties it, as Esc does.
+                                let clear = (!query.is_empty()).then(|| {
+                                    let i = i.clone();
+                                    div()
+                                        .id(gpui::SharedString::from(format!("x-{}-find-clear", key.1)))
+                                        .absolute()
+                                        .right(px(6.))
+                                        .top(px(6.))
+                                        .size(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.))
+                                        .text_color(rgb(p.muted))
+                                        .hover(|h| h.bg(rgb(p.selected_soft)).text_color(rgb(p.text)))
+                                        .cursor_pointer()
+                                        .child("\u{2715}")
+                                        .on_click(move |_: &ClickEvent, window, cx| {
+                                            i.update(cx, |i, cx| {
+                                                i.clear();
+                                                cx.notify();
+                                            });
+                                            i.read(cx).focus_handle(cx).focus(window);
+                                        })
+                                });
+                                div().w(px(220.)).relative().flex().flex_col().child(i).children(clear)
                             }))
-                    })
-                    // Room for "3 of 12" only while finding, so the hint beside it fits otherwise.
-                    .when(!count.is_empty(), |d| d.child(div().flex_none().min_w(px(72.)).whitespace_nowrap().text_sm().text_color(rgb(p.muted)).child(count))),
-            )
-            // Kept to the right; too narrow, it ends in "…" rather than losing its start.
-            .child(
-                div().flex_1().min_w_0().flex().justify_end().child(
-                    div().min_w_0().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Click or drag to copy".to_owned() } else { copied }),
-                ),
-            )
-            .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let (all, n) = match &whole {
-                    Some(t) => (t.clone(), t.lines().count()),
-                    None => (copy_lines.iter().map(copy_line).collect::<Vec<_>>().join("\n"), copy_lines.len()),
-                };
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all));
-                this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {n} lines"));
-                cx.notify();
-            })));
+                            .child(
+                                div()
+                                    .flex()
+                                    .h(px(32.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .overflow_hidden()
+                                    .child(step(p, format!("x-{}-find-prev", key.1), "\u{2191}", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k4, false, cx))))
+                                    .child(step(p, format!("x-{}-find-next", key.1), "\u{2193}", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.log_step(&k5, true, cx)))),
+                            )
+                            .child({
+                                // Only matching: the lines the search keeps, or every line with the matches marked.
+                                let on = !self.extensions.pages.all_lines.contains(key);
+                                let k = key.clone();
+                                div()
+                                    .id(gpui::SharedString::from(format!("x-{}-only", key.1)))
+                                    .h(px(32.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(if on { p.accent } else { p.border }))
+                                    .when(on, |d| d.bg(gpui::rgba((p.accent << 8) | 0x1f)))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(rgb(if on { p.accent } else { p.muted }))
+                                    .child(if on { "\u{2713} Only matching" } else { "Only matching" })
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let all = &mut this.extensions.pages.all_lines;
+                                        if !all.remove(&k) {
+                                            all.insert(k.clone());
+                                        }
+                                        this.extensions.pages.found.remove(&k);
+                                        cx.notify();
+                                    }))
+                            })
+                            // Room for "3 of 12" only while finding, so the hint beside it fits otherwise.
+                            .when(!count.is_empty(), |d| d.child(div().flex_none().min_w(px(72.)).whitespace_nowrap().text_sm().text_color(rgb(p.muted)).child(count))),
+                    )
+                    // Kept to the right; too narrow, it ends in "…" rather than losing its start.
+                    .child(
+                        div().flex_1().min_w_0().flex().justify_end().child(
+                            div().min_w_0().text_sm().truncate().text_color(rgb(if copied.is_empty() { p.muted } else { p.accent })).child(if copied.is_empty() { "Click or drag to copy".to_owned() } else { copied }),
+                        ),
+                    )
+                    .child(icon_button(p, gpui::SharedString::from(format!("x-{}-copy-all", key.1)), Glyph::Copy, "Copy all", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let (all, n) = match &whole {
+                            Some(t) => (t.clone(), t.lines().count()),
+                            None => (copy_lines.iter().map(copy_line).collect::<Vec<_>>().join("\n"), copy_lines.len()),
+                        };
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(all));
+                        this.extensions.pages.copied.insert(copy_key.clone(), format!("Copied {n} lines"));
+                        cx.notify();
+                    })))
+            }), None)
+        };
         // Columns: time, level, source, message. Only the lines in view are drawn.
         // A time with its day takes two short lines (time over date), so the
         // message keeps most of the width.
@@ -1742,7 +2452,7 @@ impl Workspace {
                 }
             });
         });
-        let (aim, aim_list, jump_list) = (scroll.map(|s| s.aim.clone()), state.clone(), state.clone());
+        let (aim, aim_list, track) = (scroll.map(|s| s.aim.clone()), state.clone(), state.clone());
         let list = list(state, move |ix, _, _| {
             let Some(line) = list_rows.get(ix) else {
                 return div().h(px(room_h)).into_any_element();
@@ -1932,64 +2642,117 @@ impl Workspace {
                 .when_some(source_w, |d, w| d.child(head(w, 2)))
                 .child(div().flex_1().child(name(3)))
         });
-        // First and last line, a click away in a long log (an hour, 2000 lines).
-        let jump = (rows.len() > 1).then(|| {
-            let (top, bottom, last) = (jump_list.clone(), jump_list, rows.len() - 1);
-            let go = |id: &str, icon: Glyph, tip: &'static str| {
+        if viewer {
+            // A bar on the right to drag through a long log; the wheel moves it too.
+            // Sizes come from the last frame: the wheel redraws the page, so it keeps up.
+            let (max, view) = (track.max_offset_for_scrollbar().height, track.viewport_bounds().size.height);
+            let thumb_of = |max: gpui::Pixels, view: gpui::Pixels| (view * (view / (view + max))).max(px(24.)).min(view);
+            let scrollbar = (max > px(0.) && view > px(0.)).then(|| {
+                let thumb = thumb_of(max, view);
+                let top = (-track.scroll_px_offset_for_scrollbar().y / max).clamp(0., 1.) * (view - thumb);
+                let (seek, (this, k, older)) = (track.clone(), top_older);
                 div()
-                    .id(gpui::SharedString::from(format!("x-{}-{id}", key.1)))
-                    .size(px(28.))
+                    .id(gpui::SharedString::from(format!("x-{}-scrollbar", key.1)))
+                    // Over the lines: a press here is not a press on the line under it, which would copy it.
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(12.))
+                    .group("log-bar")
+                    .on_drag(DraggedBar(key.clone()), |v, _, _, cx| cx.new(|_| DraggedBar(v.0.clone())))
+                    .on_drag_move::<DraggedBar>(move |e, window, cx| {
+                        let (b, max) = (e.bounds, seek.max_offset_for_scrollbar().height);
+                        let thumb = thumb_of(max, b.size.height);
+                        let r = ((e.event.position.y - b.top() - thumb / 2.) / (b.size.height - thumb).max(px(1.))).clamp(0., 1.);
+                        seek.set_offset_from_scrollbar(gpui::point(px(0.), max * r));
+                        window.refresh();
+                        // At the first line the extension is asked for older ones, as the wheel does.
+                        if let Some(event) = older.clone().filter(|_| r == 0.) {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.extensions.pages.pages.get(&k).is_some_and(|p| p.calls == 0) {
+                                    this.call(k.clone(), Some((event, String::new())), true, cx);
+                                }
+                            });
+                        }
+                    })
+                    .child(div().absolute().right(px(3.)).top(top).h(thumb).w(px(6.)).rounded(px(3.)).bg(rgb(p.border)).group_hover("log-bar", |s| s.bg(rgb(p.muted))))
+            });
+            let list = div().relative().flex().flex_col().when(room, |d| d.flex_1()).flex_shrink().min_h_0().child(list.w_full()).children(scrollbar);
+            // Closed, only "Copied …" shows in the corner, and only once something was copied.
+            let (strip, corner) = if finding { (find, None) } else { (None, find.filter(|_| !copied.is_empty())) };
+            let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(strip).children(header).child(list).when(no_match, |d| {
+                d.child(
+                    div()
+                        .p_4()
+                        .font_family(".SystemUIFont")
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child(format!("No line matches. Find looks through the {total_rows} lines loaded; pick another time range to look through others.")),
+                )
+            });
+            body.children(corner).into_any_element()
+        } else {
+            // First and last line, a click away in a long log (an hour, 2000 lines).
+            let jump = (rows.len() > 1).then(|| {
+                let (top, bottom, last) = (track.clone(), track, rows.len() - 1);
+                let go = |id: &str, icon: Glyph, tip: &'static str| {
+                    div()
+                        .id(gpui::SharedString::from(format!("x-{}-{id}", key.1)))
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|h| h.bg(rgb(p.surface_card)))
+                        .tooltip(portix_ui::tooltip(tip.into()))
+                        .child(gpui::img(crate::ui::icons::glyph(icon, p.text)).size(px(16.)))
+                };
+                div()
+                    // Over the lines: a click here is not a click on the line under it, which would copy it.
+                    .occlude()
+                    .absolute()
+                    .right(px(12.))
+                    .bottom(px(12.))
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|h| h.bg(rgb(p.surface_card)))
-                    .tooltip(portix_ui::tooltip(tip.into()))
-                    .child(gpui::img(crate::ui::icons::glyph(icon, p.text)).size(px(16.)))
-            };
-            div()
-                // Over the lines: a click here is not a click on the line under it, which would copy it.
-                .occlude()
-                .absolute()
-                .right(px(12.))
-                .bottom(px(12.))
-                .flex()
-                .flex_col()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.surface))
-                .overflow_hidden()
-                .font_family(".SystemUIFont")
-                .child(go("to-top", Glyph::ToTop, "First line").on_click(move |_: &ClickEvent, window, cx| {
-                    top.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
-                    window.refresh();
-                    let (this, k, older) = &top_older;
-                    if let Some(event) = older.clone() {
-                        let _ = this.update(cx, |this, cx| {
-                            if this.extensions.pages.pages.get(k).is_some_and(|p| p.calls == 0) {
-                                this.call(k.clone(), Some((event, String::new())), true, cx);
-                            }
-                        });
-                    }
-                }))
-                .child(go("to-bottom", Glyph::ToBottom, "Last line").border_t_1().border_color(rgb(p.border)).on_click(move |_: &ClickEvent, window, _| {
-                    // The room past the end is not a line: the last one sits at the bottom.
-                    if room { bottom.scroll_to_reveal_item(last) } else { bottom.scroll_to(gpui::ListOffset { item_ix: last + 1, offset_in_item: px(0.) }) }
-                    window.refresh();
-                }))
-        });
-        let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
-            d.child(
-                div()
-                    .p_4()
+                    .flex_col()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.surface))
+                    .overflow_hidden()
                     .font_family(".SystemUIFont")
-                    .text_sm()
-                    .text_color(rgb(p.muted))
-                    .child(format!("No line matches. Find looks through the {total_rows} lines loaded; pick another time range to look through others.")),
-            )
-        }).children(jump);
-        div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().child(bar).child(body).into_any_element()
+                    .child(go("to-top", Glyph::ToTop, "First line").on_click(move |_: &ClickEvent, window, cx| {
+                        top.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                        window.refresh();
+                        let (this, k, older) = &top_older;
+                        if let Some(event) = older.clone() {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.extensions.pages.pages.get(k).is_some_and(|p| p.calls == 0) {
+                                    this.call(k.clone(), Some((event, String::new())), true, cx);
+                                }
+                            });
+                        }
+                    }))
+                    .child(go("to-bottom", Glyph::ToBottom, "Last line").border_t_1().border_color(rgb(p.border)).on_click(move |_: &ClickEvent, window, _| {
+                        // The room past the end is not a line: the last one sits at the bottom.
+                        if room { bottom.scroll_to_reveal_item(last) } else { bottom.scroll_to(gpui::ListOffset { item_ix: last + 1, offset_in_item: px(0.) }) }
+                        window.refresh();
+                    }))
+            });
+            let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(header).child(list).when(no_match, |d| {
+                d.child(
+                    div()
+                        .p_4()
+                        .font_family(".SystemUIFont")
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child(format!("No line matches. Find looks through the {total_rows} lines loaded; pick another time range to look through others.")),
+                )
+            }).children(jump);
+            div().flex_1().min_h(px(240.)).flex().flex_col().gap_2().children(bar).child(body).into_any_element()
+        }
     }
 }
 
@@ -2057,10 +2820,47 @@ impl<F: Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static> IntoArg for F {
 }
 
 /// The ui crate's limits shown here are Portix's, not the extension's.
+/// A file a `file` node with `read` picked, as text: at most 4 MB, UTF-8.
+fn read_text(path: &std::path::Path) -> Result<String, String> {
+    const MAX: u64 = 4 << 20;
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX {
+        return Err(format!("The file is larger than {} MB.", MAX >> 20));
+    }
+    String::from_utf8(std::fs::read(path).map_err(|e| e.to_string())?).map_err(|_| "The file is not text.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use portix_ui as ui;
+
+    #[test]
+    fn forms_and_pairs_inside_panes_are_found() {
+        let tree = Node::Panes {
+            left: vec![Node::Form { id: "f".into(), fields: vec![], submit: String::new(), inline: false, change: Some("f".into()) }],
+            right: vec![Node::Pairs { id: "p".into(), rows: vec![], key_label: String::new(), value_label: String::new() }],
+        };
+        let mut ids = Vec::new();
+        each(&tree, &mut |n| match n {
+            Node::Form { id, .. } | Node::Pairs { id, .. } => ids.push(id.clone()),
+            _ => {}
+        });
+        assert_eq!(ids, ["f", "p"]);
+    }
+
+    #[test]
+    fn a_tree_menu_names_the_item_and_the_action() {
+        let v: serde_json::Value = serde_json::from_str(&tree_menu_value("0/2", "Delete")).unwrap();
+        assert_eq!((v["item"].as_str(), v["action"].as_str()), (Some("0/2"), Some("Delete")));
+    }
+
+    #[test]
+    fn panes_keep_each_side_at_least_280() {
+        assert_eq!(pane_split(0.5, 1000.), 500.);
+        assert_eq!(pane_split(0.1, 1000.), 280.);
+        assert_eq!(pane_split(0.95, 1000.), 720.);
+        assert_eq!(pane_split(0.9, 500.), 250.);
+    }
 
     #[test]
     fn a_long_source_keeps_both_ends() {

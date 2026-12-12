@@ -7,6 +7,7 @@
 //! reach is the host interfaces below, each checked against the capabilities
 //! the user accepted at install.
 
+mod http_send;
 mod process_run;
 pub mod ssh_exec;
 
@@ -24,7 +25,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, host, process, ssh, storage};
+use self::portix::extension::{files, host, http, process, ssh, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -137,6 +138,22 @@ impl files::Host for State {
             return Err("This extension may not keep files: it did not ask for the storage capability.".into());
         }
         crate::infra::extensions::file_remove(&crate::infra::extensions::files_dir(&self.data), &name)
+    }
+
+    fn read(&mut self, name: String) -> Result<Option<String>, String> {
+        if !self.capabilities.contains(&Capability::Storage) {
+            return Err("This extension may not keep files: it did not ask for the storage capability.".into());
+        }
+        crate::infra::extensions::file_read(&crate::infra::extensions::files_dir(&self.data), &name)
+    }
+}
+
+impl http::Host for State {
+    fn send(&mut self, request: http::Request) -> Result<http::Response, String> {
+        if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
+            return Err(format!("This extension may not connect to {}.", request.url));
+        }
+        http_send::send(request)
     }
 }
 

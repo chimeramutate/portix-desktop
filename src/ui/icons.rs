@@ -85,11 +85,43 @@ pub enum Glyph {
     Refresh,
     ToTop,
     ToBottom,
+    FilterList,
+    Search,
+    Close,
 }
 
 impl Glyph {
+    /// An icon by the name an extension gives it, such as "copy" or "search".
+    pub fn named(name: &str) -> Option<Glyph> {
+        Some(match name {
+            "add" => Glyph::Add,
+            "more" => Glyph::More,
+            "edit" => Glyph::Edit,
+            "copy" => Glyph::Copy,
+            "delete" => Glyph::Delete,
+            "lock" => Glyph::Lock,
+            "check" => Glyph::Check,
+            "upload" => Glyph::Upload,
+            "download" => Glyph::Download,
+            "calendar" => Glyph::Calendar,
+            "arrow_drop_down" => Glyph::ArrowDropDown,
+            "arrow_drop_up" => Glyph::ArrowDropUp,
+            "arrow_right" => Glyph::ArrowRight,
+            "refresh" => Glyph::Refresh,
+            "to_top" => Glyph::ToTop,
+            "to_bottom" => Glyph::ToBottom,
+            "filter_list" => Glyph::FilterList,
+            "search" => Glyph::Search,
+            "close" => Glyph::Close,
+            _ => return None,
+        })
+    }
+
     fn body(self) -> &'static str {
         match self {
+            Glyph::Search => r#"<path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>"#,
+            Glyph::Close => r#"<path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>"#,
+            Glyph::FilterList => r#"<path d="M10 18h4v-2h-4v2zM3 6v2h18V6H3zm3 7h12v-2H6v2z"/>"#,
             Glyph::Add => r#"<path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>"#,
             Glyph::More => r#"<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>"#,
             Glyph::Edit => r#"<path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM5.92 19H5v-.92l9.06-9.06.92.92L5.92 19zM20.71 5.63l-2.34-2.34c-.2-.2-.45-.29-.71-.29s-.51.1-.7.29l-1.83 1.83 3.75 3.75 1.83-1.83c.39-.39.39-1.02 0-1.41z"/>"#,

@@ -51,6 +51,41 @@ interface files {
 
     /// Removes `name`; a missing file is fine.
     remove: func(name: string) -> result<_, string>;
+
+    /// What `name` holds; none when there is no such file.
+    read: func(name: string) -> result<option<string>, string>;
+}
+
+/// HTTP requests, for an extension with a `network` capability: to its
+/// origin, or to any address with origin `*`. Redirects are followed; a
+/// status of 400 or more is an answer, not an error.
+interface http {
+    record header {
+        name: string,
+        value: string,
+    }
+
+    record request {
+        /// GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS.
+        method: string,
+        /// An http:// or https:// address.
+        url: string,
+        headers: list<header>,
+        /// Sent as is; empty sends none.
+        body: string,
+    }
+
+    record response {
+        status: u16,
+        headers: list<header>,
+        /// As text; at most 10 MB is read.
+        body: string,
+        /// From sending to the whole answer, in milliseconds.
+        millis: u32,
+    }
+
+    /// The answer, or why there is none (no connection, a timeout after 30 s).
+    send: func(request: request) -> result<response, string>;
 }
 
 /// The user's SSH profiles that the user allowed this extension to use, in
@@ -91,6 +126,7 @@ world extension {
     import storage;
     import files;
     import ssh;
+    import http;
 
     /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
     /// JSON in the layout of the `ui` module of the portix-extension crate.
