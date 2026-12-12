@@ -1726,7 +1726,8 @@ impl Workspace {
                 .text_color(rgb(if on || branch { p.text } else { p.muted }))
                 .when(on, |d| d.bg(rgb(p.selected)).font_weight(FontWeight::MEDIUM))
                 .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
-                .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)))
+                // The text size again: a focus style without it draws the focused line larger.
+                .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)).text_sm())
                 .child({
                     let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch, |d| d.child(crate::ui::icons::caret(open, p.muted)));
                     // On a branch that opens, the line opens it in a tab and only the caret folds it.
