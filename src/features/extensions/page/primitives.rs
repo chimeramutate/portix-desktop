@@ -100,10 +100,10 @@ pub(super) type Scrolls = HashMap<(Key, String), UniformListScrollHandle>;
 impl Workspace {
     /// The text fields and scroll handles the primitives in `tree` need,
     /// made once and kept across redraws, as forms' are.
-    pub(super) fn primitive_parts(tree: &Node, wanted: &mut Vec<(String, String, bool, String, bool)>, live: &mut Vec<(String, Live)>, scrolls: &mut Vec<String>) {
+    pub(super) fn primitive_parts(tree: &Node, wanted: &mut Vec<Wanted>, live: &mut Vec<(String, Live)>, scrolls: &mut Vec<String>) {
         each(tree, &mut |n| match n {
-            Node::Input { id, value, change, multiline, .. } => {
-                wanted.push((id.clone(), String::new(), false, value.clone(), *multiline));
+            Node::Input { id, value, change, multiline, bare, .. } => {
+                wanted.push((id.clone(), String::new(), false, value.clone(), (*multiline, false, false, *bare)));
                 if let Some(event) = change {
                     live.push((id.clone(), Live::Text { event: event.clone() }));
                 }
@@ -121,23 +121,36 @@ impl Workspace {
                 let mut found = None;
                 editing(items, &mut found);
                 if let Some(item) = found {
-                    wanted.push((format!("{id}-rename"), String::new(), false, item.label.clone(), false));
+                    wanted.push((format!("{id}-rename"), String::new(), false, item.label.clone(), (false, false, false, false)));
                 }
             }
             _ => {}
         });
     }
 
-    /// Sends the event a box maps to the find key, if the page has one (Cmd+F).
-    pub(super) fn primitive_find(&mut self, key: &Key, cx: &mut Context<Self>) -> bool {
+    /// Cmd+F on a page with a box that maps the find key: the box under the
+    /// pointer gets it, the cursor going into the first input in it. With the
+    /// pointer elsewhere, a log or viewer on the page opens its own find bar;
+    /// on a page without one, the first such box gets it.
+    pub(super) fn primitive_find(&mut self, key: &Key, window: &mut gpui::Window, cx: &mut Context<Self>) -> bool {
         let Some(Some(Ok(tree))) = self.extensions.pages.pages.get(key).map(|p| p.tree.as_ref()) else { return false };
-        let mut found = None;
-        each(tree, &mut |n| {
-            if let Node::Box { keys, .. } = n {
-                found = found.take().or_else(|| keys.iter().find(|k| matches!(k.keys.as_str(), "cmd-f" | "ctrl-f" | "secondary-f")).map(|k| k.event.clone()));
-            }
+        let (mut first, mut log) = (None, false);
+        each(tree, &mut |n| match n {
+            Node::Box { keys, .. } => first = first.take().or_else(|| find_key(keys).map(|k| k.event.clone())),
+            Node::Log { .. } | Node::Viewer { .. } => log = true,
+            _ => {}
         });
-        let Some(event) = found else { return false };
+        let at = window.mouse_position();
+        let over = self.extensions.pages.find_boxes.borrow().iter().find(|b| b.0 == *key && b.1.contains(&at)).map(|b| (b.2.clone(), b.3.clone()));
+        let (event, input) = match (over, first) {
+            (Some((event, input)), _) => (event, input),
+            (None, Some(event)) if !log => (event, None),
+            _ => return false,
+        };
+        if let Some(i) = input.and_then(|id| self.extensions.pages.inputs.get(&(key.clone(), self.extensions.pages.scoped(key, &id), String::new())).cloned()) {
+            i.update(cx, |i, _| i.select_everything());
+            window.focus(&i.read(cx).focus_handle(cx));
+        }
         self.extension_call(key.clone(), Some((event, String::new())), cx);
         true
     }
@@ -153,9 +166,16 @@ impl Workspace {
                 let d = d.id(gpui::SharedString::from(format!("x-{}-box-{:x}", key.1, node as *const Node as usize)));
                 let pressable = click.is_some() || copy.is_some();
                 let (k, click, value, copy, pick) = (key.clone(), click.clone(), value.clone(), copy.clone(), *pick);
+                // A box with the find key keeps where it is drawn, so Cmd+F goes where the pointer is.
+                let find = find_key(keys).map(|k| {
+                    let mut input = None;
+                    children.iter().for_each(|c| each(c, &mut |n| if let Node::Input { id, .. } = n { input.get_or_insert_with(|| id.clone()); }));
+                    (key.clone(), k.event.clone(), input)
+                });
                 let keys: Vec<Keystroke> = keys.clone();
                 let kk = key.clone();
-                d.when(pressable, |d| d.tab_index(0).cursor_pointer())
+                let d = d
+                    .when(pressable, |d| d.tab_index(0).cursor_pointer())
                     .when_some(tip.clone(), |d, t| d.tooltip(portix_ui::tooltip(t.into())))
                     .when(pressable, |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -169,6 +189,18 @@ impl Workspace {
                             }
                         }))
                     })
+                    .when_some(find, |d, (fk, event, input)| {
+                        let boxes = self.extensions.pages.find_boxes.clone();
+                        let store = gpui::canvas(
+                            move |bounds, _, _| {
+                                let mut b = boxes.borrow_mut();
+                                b.retain(|x| !(x.0 == fk && x.2 == event));
+                                b.push((fk.clone(), bounds, event.clone(), input.clone()));
+                            },
+                            |_, _, _, _| {},
+                        );
+                        d.child(store.absolute().top_0().left_0().size_full())
+                    })
                     .when(!keys.is_empty(), |d| {
                         d.on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                             let typed = e.keystroke.unparse();
@@ -177,8 +209,10 @@ impl Workspace {
                                 this.extension_call(kk.clone(), Some((k.event.clone(), String::new())), cx);
                             }
                         }))
-                    })
-                    .into_any_element()
+                    });
+                // Floating over the page, as a dialog does: nothing under it takes the click. Not
+                // deferred, so a select inside it can still open its own list over it.
+                d.when(style.float, |d| d.occlude()).into_any_element()
             }
             Node::Label { text, style, marks } => {
                 let d = styled(div(), style, p);
@@ -295,4 +329,12 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+}
+
+/// A box with the find key: its page, where it was drawn, its find event and its first input's id.
+pub(super) type FindBox = (Key, gpui::Bounds<gpui::Pixels>, String, Option<String>);
+
+/// The find keystroke (Cmd+F) among a box's keys.
+fn find_key(keys: &[Keystroke]) -> Option<&Keystroke> {
+    keys.iter().find(|k| matches!(k.keys.as_str(), "cmd-f" | "ctrl-f" | "secondary-f"))
 }

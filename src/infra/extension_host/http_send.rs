@@ -1,5 +1,7 @@
 //! `http::send` for extensions: one request, its whole answer as text.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::http::{Header, Request, Response};
@@ -9,7 +11,21 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_MAX: u64 = 10 << 20;
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
-pub fn send(request: Request) -> Result<Response, String> {
+/// `stop` set while it waits gives up on the answer; the request itself runs out on its own.
+pub fn send(request: Request, stop: &AtomicBool) -> Result<Response, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || drop(tx.send(send_now(request))));
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("The request stopped.".into()),
+            Err(_) if stop.load(Ordering::SeqCst) => return Err("Cancelled.".into()),
+            Err(_) => {}
+        }
+    }
+}
+
+fn send_now(request: Request) -> Result<Response, String> {
     let method = request.method.trim().to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err(format!("{method} is not a method Portix sends."));
@@ -66,7 +82,7 @@ mod tests {
         });
 
         let headers = vec![Header { name: "X-Token".into(), value: "abc".into() }];
-        let answer = send(Request { method: "post".into(), url: format!("http://127.0.0.1:{port}/users?id=1"), headers, body: "{\"a\":1}".into() }).unwrap();
+        let answer = send_now(Request { method: "post".into(), url: format!("http://127.0.0.1:{port}/users?id=1"), headers, body: "{\"a\":1}".into() }).unwrap();
 
         let seen = server.join().unwrap().to_ascii_lowercase();
         assert!(seen.starts_with("post /users?id=1 http/1.1"), "{seen}");
@@ -77,7 +93,24 @@ mod tests {
     }
 
     #[test]
+    fn cancel_gives_up_on_a_server_that_never_answers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            s.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let answer = send(Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() }, &stop);
+        assert_eq!(answer.unwrap_err(), "Cancelled.");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(listener);
+    }
+
+    #[test]
     fn a_method_outside_the_list_is_refused() {
-        assert!(send(Request { method: "TRACE".into(), url: "http://127.0.0.1:1/".into(), headers: vec![], body: String::new() }).is_err());
+        assert!(send_now(Request { method: "TRACE".into(), url: "http://127.0.0.1:1/".into(), headers: vec![], body: String::new() }).is_err());
     }
 }

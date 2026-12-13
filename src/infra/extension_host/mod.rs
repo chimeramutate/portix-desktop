@@ -12,7 +12,9 @@ mod process_run;
 pub mod ssh_exec;
 
 use std::path::PathBuf;
-use std::sync::{OnceLock, mpsc};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use portix_extension::manifest::{Capability, may_run, may_run_ssh};
 
@@ -31,8 +33,36 @@ use self::portix::extension::{files, host, http, process, ssh, storage};
 /// stop for a loop that never ends.
 const FUEL: u64 = 4_000_000_000;
 const MEMORY: usize = 256 << 20;
-/// The most log lines kept per extension.
+/// The most console lines kept per extension, and the most characters of each.
 const LOG_LINES: usize = 200;
+const LOG_CHARS: usize = 64 * 1024;
+
+/// A line in an extension's console: what it logged, or how a call failed.
+#[derive(Clone)]
+pub struct ConsoleLine {
+    /// Counts up, so a line opened stays open as older ones drop off.
+    pub id: u64,
+    pub at: chrono::DateTime<chrono::Local>,
+    pub error: bool,
+    pub text: String,
+}
+
+/// An extension's console, kept while Portix runs, shared by its thread and its page.
+#[derive(Default)]
+pub struct Console {
+    pub lines: VecDeque<ConsoleLine>,
+    next: u64,
+}
+
+impl Console {
+    fn push(&mut self, error: bool, text: &str) {
+        if self.lines.len() >= LOG_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(ConsoleLine { id: self.next, at: chrono::Local::now(), error, text: text.chars().take(LOG_CHARS).collect() });
+        self.next += 1;
+    }
+}
 
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -48,7 +78,9 @@ struct State {
     table: ResourceTable,
     limits: StoreLimits,
     capabilities: Vec<Capability>,
-    log: Vec<String>,
+    log: Arc<Mutex<Console>>,
+    /// Set by Cancel: the HTTP request in flight gives up.
+    stop: Arc<AtomicBool>,
     /// Where its `storage` settings live.
     data: PathBuf,
     /// Which SSH profiles it may use: those that allow this id.
@@ -68,10 +100,11 @@ impl WasiView for State {
 
 impl host::Host for State {
     fn log(&mut self, message: String) {
-        if self.log.len() >= LOG_LINES {
-            self.log.remove(0);
-        }
-        self.log.push(message.chars().take(500).collect());
+        self.log.lock().unwrap().push(false, &message);
+    }
+
+    fn error(&mut self, message: String) {
+        self.log.lock().unwrap().push(true, &message);
     }
 }
 
@@ -153,7 +186,7 @@ impl http::Host for State {
         if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
-        http_send::send(request)
+        http_send::send(request, &self.stop)
     }
 }
 
@@ -248,7 +281,7 @@ struct Loaded {
     bindings: Extension,
 }
 
-fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path, profiles: &std::path::Path) -> Result<Loaded, String> {
+fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path, profiles: &std::path::Path, log: Arc<Mutex<Console>>, stop: Arc<AtomicBool>) -> Result<Loaded, String> {
     let bytes = std::fs::read(wasm).map_err(|e| format!("Could not read {}: {e}", wasm.display()))?;
     let component = Component::new(engine(), &bytes).map_err(|e| format!("extension.wasm is not a Portix extension component: {e}"))?;
     let mut linker = Linker::<State>::new(engine());
@@ -260,7 +293,8 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         table: ResourceTable::new(),
         limits: StoreLimitsBuilder::new().memory_size(MEMORY).instances(16).build(),
         capabilities: capabilities.to_vec(),
-        log: Vec::new(),
+        log,
+        stop,
         data: data.to_path_buf(),
         id: id.to_owned(),
         profiles: profiles.to_path_buf(),
@@ -290,6 +324,8 @@ enum Job {
 /// A running extension: calls go to its thread, answers come back.
 pub struct Runner {
     jobs: mpsc::Sender<Job>,
+    pub console: Arc<Mutex<Console>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Runner {
@@ -299,13 +335,18 @@ impl Runner {
     pub fn start(id: &str, wasm: PathBuf, capabilities: Vec<Capability>, data: PathBuf, profiles: PathBuf) -> Runner {
         let (jobs, rx) = mpsc::channel::<Job>();
         let ext = id.to_owned();
+        let console = Arc::new(Mutex::new(Console::default()));
+        let log = console.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let _ = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
             let mut loaded: Option<Loaded> = None;
             for job in rx {
                 if loaded.is_none() {
-                    match load(&ext, &wasm, &capabilities, &data, &profiles) {
+                    match load(&ext, &wasm, &capabilities, &data, &profiles, log.clone(), stopped.clone()) {
                         Ok(l) => loaded = Some(l),
                         Err(e) => {
+                            log.lock().unwrap().push(true, &e);
                             match job {
                                 Job::Render(_, reply) => drop(reply.send(Err(e))),
                                 Job::Event(.., reply) => drop(reply.send(Err(e))),
@@ -316,27 +357,35 @@ impl Runner {
                 }
                 let Some(l) = loaded.as_mut() else { continue };
                 let _ = l.store.set_fuel(FUEL);
+                // A Cancel before this call is not for it.
+                stopped.store(false, Ordering::SeqCst);
                 let failed = match job {
                     Job::Render(view, reply) => {
                         let r = l.bindings.call_render(&mut l.store, &view).map_err(trap);
-                        let failed = r.is_err();
+                        let failed = r.as_ref().err().cloned();
                         let _ = reply.send(r);
                         failed
                     }
                     Job::Event(view, id, value, reply) => {
                         let r = l.bindings.call_event(&mut l.store, &view, &id, &value).map_err(trap);
-                        let failed = r.is_err();
+                        let failed = r.as_ref().err().cloned();
                         let _ = reply.send(r);
                         failed
                     }
                 };
                 // A component that trapped cannot be entered again: start it afresh next time.
-                if failed {
+                if let Some(e) = failed {
+                    log.lock().unwrap().push(true, &e);
                     loaded = None;
                 }
             }
         });
-        Runner { jobs }
+        Runner { jobs, console, stop }
+    }
+
+    /// Gives up the HTTP request the extension is waiting on.
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     pub fn render(&self, view: &str) -> oneshot::Receiver<Result<String, String>> {

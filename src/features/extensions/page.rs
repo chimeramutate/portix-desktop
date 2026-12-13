@@ -22,6 +22,10 @@ use crate::infra::runtime::runtime;
 use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
+/// A text box a page asks for: its form, its name, secret or not, the text
+/// it starts with, and (multiline, wrap, code, bare).
+type Wanted = (String, String, bool, String, (bool, bool, bool, bool));
+
 /// (extension id, view id).
 pub type Key = (String, String);
 
@@ -91,6 +95,15 @@ enum Live {
 #[derive(Default)]
 pub struct Pages {
     runners: HashMap<String, Runner>,
+    /// The console under an extension's page is open, for every extension.
+    console_open: bool,
+    /// Console lines opened to their whole text: (extension, line id).
+    console_opened: HashSet<(String, u64)>,
+    console_scroll: gpui::ScrollHandle,
+    /// The console's height, as its top edge was dragged; 0 until then.
+    console_height: f32,
+    /// The newest console line shown, so a new one is scrolled into view.
+    console_seen: Cell<Option<u64>>,
     pub pages: HashMap<Key, Page>,
     /// The view on screen when `View::ExtensionView` shows.
     pub current: Option<Key>,
@@ -106,6 +119,14 @@ pub struct Pages {
     tree_flipped: HashSet<(Key, String)>,
     /// Each view's `panes` split: the left pane's share of the width.
     pane_ratio: HashMap<Key, f32>,
+    /// The same, for panes stacked with `below`: the top pane's share of the height.
+    pane_ratio_below: HashMap<Key, f32>,
+    /// Each tab strip's scroll and the tab it last brought into view, by view and tabs id.
+    tab_scroll: RefCell<HashMap<(Key, String), TabScroll>>,
+    /// Each `aside` panel's width, by view and aside id.
+    aside_width: HashMap<(Key, String), f32>,
+    /// A `panes` grip being dragged: its view, and where it would go (true for below) once known.
+    docking: Option<(Key, Option<bool>)>,
     /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
     hotbar_menu: Option<(Key, String, String, gpui::Point<gpui::Pixels>)>,
     /// The cell of a copy table copied last: (view, table, row, column).
@@ -141,6 +162,9 @@ pub struct Pages {
     prim_shown: HashSet<(Key, String, String)>,
     /// Views whose log has its find bar open.
     find_open: HashSet<Key>,
+    /// Where each box with a find key was last drawn: its page, its find event and the id of the first input in it.
+    // ponytail: a box no longer drawn keeps its place here; clear by frame if pages ever drop such boxes.
+    find_boxes: Rc<RefCell<Vec<primitives::FindBox>>>,
     /// What is picked in a log, from where the mouse was pressed to where it
     /// is, each as (line, byte in its message), and the view whose log is
     /// being dragged across.
@@ -164,7 +188,7 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     f(node);
     match node {
         Node::Column { children } | Node::Row { children } | Node::Box { children, .. } | Node::Scroll { children, .. } => children.iter().for_each(|c| each(c, f)),
-        Node::Split { side: a, main: b } | Node::Panes { left: a, right: b } => a.iter().chain(b).for_each(|c| each(c, f)),
+        Node::Split { side: a, main: b } | Node::Panes { left: a, right: b, .. } | Node::Aside { main: a, side: b, .. } => a.iter().chain(b).for_each(|c| each(c, f)),
         Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
@@ -185,11 +209,15 @@ fn scope_of(tree: &Node) -> String {
 /// The left pane's width in a `panes` row `width` wide, at `ratio` of it:
 /// each pane keeps 280 px at least, or half when there is no room for both.
 fn pane_split(ratio: f32, width: f32) -> f32 {
-    const MIN: f32 = 280.;
-    if width < 2. * MIN {
+    pane_split_min(ratio, width, 280.)
+}
+
+/// `pane_split` with each side at least `min`: stacked panes are short, so they keep less.
+fn pane_split_min(ratio: f32, width: f32, min: f32) -> f32 {
+    if width < 2. * min {
         return width / 2.;
     }
-    (ratio * width).clamp(MIN, width - MIN)
+    (ratio * width).clamp(min, width - min)
 }
 
 /// What a tree's menu sends when `action` is picked on `item`.
@@ -203,6 +231,46 @@ type TreeMenu = (Key, String, String, Vec<String>, gpui::Point<gpui::Pixels>);
 /// The divider of a view's `panes`, while it is dragged.
 #[derive(Clone)]
 struct DraggedPane(Key);
+
+/// The console's top edge, while it is dragged to set its height.
+#[derive(Clone)]
+struct DraggedConsole;
+
+impl Render for DraggedConsole {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// A tab strip's scroll, and the tab it last brought into view.
+type TabScroll = (gpui::ScrollHandle, Option<String>);
+
+/// An `aside` panel's edge, while it is dragged: its view and aside id.
+#[derive(Clone)]
+struct DraggedAside(Key, String);
+
+impl Render for DraggedAside {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The width of an `aside` panel whose edge is `at` px from the right of a
+/// row `width` wide: 260 px at least, and 320 px left for the page.
+fn aside_width(at: f32, width: f32) -> f32 {
+    at.min(width - 320.).max(260.)
+}
+
+/// A `panes` second pane's grip, while it is dragged to the right or the bottom.
+#[derive(Clone)]
+struct DraggedDock(Key);
+
+impl Render for DraggedDock {
+    fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = portix_ui::palette(window);
+        div().px_2().py_1().rounded(px(6.)).bg(rgb(p.surface_card)).border_1().border_color(rgb(p.accent)).text_xs().text_color(rgb(p.text)).child("Move here")
+    }
+}
 
 /// What a log's scrollbar drags: its own kind, so a pane divider around it does not move.
 struct DraggedBar(Key);
@@ -222,7 +290,7 @@ impl Render for DraggedPane {
 /// Whether `nodes` hold a log or viewer, or panes, which fill the height they get.
 fn fills(nodes: &[Node]) -> bool {
     let mut found = false;
-    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. })));
+    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. })));
     found
 }
 
@@ -590,15 +658,15 @@ impl Workspace {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, change, .. } => {
-                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), f.multiline)));
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false))));
                             if let Some(event) = change {
                                 live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
                             }
                         }
                         Node::Pairs { id, rows, .. } => {
                             for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true }]).enumerate() {
-                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), false));
-                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), false));
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false)));
+                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), (false, false, false, false)));
                             }
                             live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect() }));
                         }
@@ -620,11 +688,11 @@ impl Workspace {
                 for id in prim_scrolls {
                     this.extensions.pages.prim_scrolls.entry((key.clone(), id)).or_default();
                 }
-                // A primitive input that was not on screen takes the focus with its text selected, as a find field opened with Cmd+F or a rename should.
-                let now: Vec<_> = wanted[first_input..].iter().map(|(form, name, _, value, _)| ((key.clone(), this.extensions.pages.scoped(&key, form), name.clone()), value.clone())).collect();
-                let fresh: Vec<_> = now.iter().filter(|(k, _)| !this.extensions.pages.prim_shown.contains(k)).cloned().collect();
+                // A primitive input that was not on screen takes the focus with its text selected, as a find field opened with Cmd+F or a rename should; a bare one, always there, does not.
+                let now: Vec<_> = wanted[first_input..].iter().map(|(form, name, _, value, flags)| ((key.clone(), this.extensions.pages.scoped(&key, form), name.clone()), value.clone(), flags.3)).collect();
+                let fresh: Vec<_> = now.iter().filter(|(k, _, bare)| !bare && !this.extensions.pages.prim_shown.contains(k)).map(|(k, v, _)| (k.clone(), v.clone())).collect();
                 this.extensions.pages.prim_shown.retain(|(k, ..)| *k != key);
-                this.extensions.pages.prim_shown.extend(now.into_iter().map(|(k, _)| k));
+                this.extensions.pages.prim_shown.extend(now.into_iter().map(|(k, ..)| k));
                 // Copy line on a cut line: the extension has sent it whole now.
                 if let (Ok(t), Some((at, open))) = (&tree, this.extensions.pages.pending_copy.clone())
                     && at == key
@@ -646,10 +714,34 @@ impl Workspace {
                     let sid = this.extensions.pages.scoped(&key, &form);
                     this.extensions.pages.live.insert((key.clone(), sid), l);
                 }
-                for (form, name, secret, value, multiline) in wanted {
+                // `variables` nodes: the page's text boxes mark `{{name}}` against
+                // them, a later node's value over an earlier one's of the same name.
+                let (mut variables, mut variable_change) = (None::<(Vec<(String, String, String)>, String)>, None);
+                if let Ok(t) = &tree {
+                    each(t, &mut |n| {
+                        if let Node::Variables { values, scope, change } = n {
+                            // A name with no value is said to be missing from the first.
+                            let all = &mut variables.get_or_insert_with(|| (Vec::new(), scope.clone())).0;
+                            for v in values.iter().filter(|v| v.on) {
+                                all.retain(|(k, ..)| *k != v.key);
+                                all.push((v.key.clone(), v.value.clone(), scope.clone()));
+                            }
+                            variable_change = change.clone().or(variable_change.take());
+                        }
+                    });
+                }
+                // An edited value goes to the extension as `{"key", "value"}`.
+                let edit_variable = variable_change.map(|event| {
+                    let (page, at) = (cx.entity().downgrade(), key.clone());
+                    Rc::new(move |name: String, value: String, cx: &mut gpui::App| {
+                        let value = serde_json::json!({ "key": name, "value": value }).to_string();
+                        let _ = page.update(cx, |this, cx| this.extension_call(at.clone(), Some((event.clone(), value)), cx));
+                    }) as crate::ui::text_input::EditVariable
+                });
+                for (form, name, secret, value, (multiline, wrap, code, bare)) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline));
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).bare(bare));
                         // Typing in a live form sends its fields once the typing stops.
                         let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
                         cx.observe(&input, move |this, input, cx| {
@@ -665,6 +757,10 @@ impl Workspace {
                     }
                     let pages = &mut this.extensions.pages;
                     let input = pages.inputs[&k].clone();
+                    input.update(cx, |i, cx| {
+                        i.set_variables(variables.clone().map(|(values, scope)| crate::ui::text_input::Variables { values, scope }), cx);
+                        i.on_edit_variable(edit_variable.clone());
+                    });
                     // A new value replaces the text; the same text, sent back after a change, leaves the cursor be.
                     if pages.given.get(&k) != Some(&value) {
                         if input.read(cx).text() != value {
@@ -759,7 +855,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -769,7 +865,7 @@ impl Workspace {
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
-            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
@@ -787,7 +883,7 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
-        self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.confirm_view(&key, p, cx)).into_any_element()
+        self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
     }
 
     /// The page's question, if it asks one, in a dialog over the whole page.
@@ -816,7 +912,8 @@ impl Workspace {
         div().id("ext-connect").overflow_y_scroll().flex().items_center().justify_center().p_4().child(card)
     }
 
-    fn header(&self, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    fn header(&self, key: &Key, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let ext = key.0.clone();
         div().children(self.host_key_bar(p, cx)).child(
             div()
                 .p_5()
@@ -825,7 +922,172 @@ impl Workspace {
                 .items_center()
                 .gap_2()
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-                .when(busy, |d| d.child(div().flex().items_center().gap_1p5().text_xs().text_color(rgb(p.muted)).child(crate::features::ssh::connecting::spinner("ext-busy", 12., p.muted)).child("Loading\u{2026}"))),
+                .when(busy, |d| d.child(div().flex().items_center().gap_1p5().text_xs().text_color(rgb(p.muted)).child(crate::features::ssh::connecting::spinner("ext-busy", 12., p.muted)).child("Loading\u{2026}").child(
+                    // Gives up the request it waits on, e.g. an HTTP call to a host that does not answer.
+                    div().id("ext-cancel").px_1p5().rounded_sm().cursor_pointer().hover(|d| d.bg(rgb(p.selected_soft)).text_color(rgb(p.text))).child("Cancel").on_click(cx.listener(move |this, _, _, _| {
+                        if let Some(r) = this.extensions.pages.runners.get(&ext) {
+                            r.cancel();
+                        }
+                    })),
+                )))
+                .child(div().flex_1())
+                .children(self.console_button(p, cx)),
+        )
+    }
+
+    /// Opens and closes the console, with how many errors it holds. It shows
+    /// once the extension has logged something, so a page that never logs looks as it did.
+    fn console_button(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        let pages = &self.extensions.pages;
+        let (lines, errors) = pages.current.as_ref().and_then(|k| pages.runners.get(&k.0)).map_or((0, 0), |r| {
+            let c = r.console.lock().unwrap();
+            (c.lines.len(), c.lines.iter().filter(|l| l.error).count())
+        });
+        if lines == 0 && !pages.console_open {
+            return None;
+        }
+        let label = match errors {
+            0 => "Console".to_owned(),
+            1 => "Console \u{b7} 1 error".to_owned(),
+            n => format!("Console \u{b7} {n} errors"),
+        };
+        Some(button(p, "ext-console", &label, false).h(px(28.)).when(errors > 0, |b| b.text_color(rgb(p.danger))).when(pages.console_open, |b| b.bg(rgb(p.selected))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.extensions.pages.console_open ^= true;
+            cx.notify();
+        })))
+    }
+
+    /// The console under the page: what the extension logged and how its calls failed, oldest first.
+    /// A line shows its time and first line; a click opens the rest under it. Its top edge drags its height.
+    fn console_view(&self, ext: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pages = &self.extensions.pages;
+        if !pages.console_open {
+            return None;
+        }
+        let console = pages.runners.get(ext).map(|r| r.console.clone());
+        let mut rows = Vec::new();
+        let mut errors = 0;
+        if let Some(console) = &console {
+            let console = console.lock().unwrap();
+            let newest = console.lines.back().map(|l| l.id);
+            if newest != pages.console_seen.get() {
+                pages.console_seen.set(newest);
+                let scroll = pages.console_scroll.clone();
+                cx.defer(move |_| scroll.scroll_to_bottom());
+            }
+            for line in &console.lines {
+                errors += usize::from(line.error);
+                let (first, rest) = line.text.split_once('\n').unwrap_or((&line.text, ""));
+                let key = (ext.to_owned(), line.id);
+                let opened = pages.console_opened.contains(&key);
+                let caret = if rest.is_empty() { "" } else if opened { "\u{25be}" } else { "\u{25b8}" };
+                let color = if line.error { p.danger } else { p.text };
+                let head = div()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .py(px(3.))
+                    .child(div().flex_none().w(px(10.)).text_color(rgb(p.muted)).child(caret))
+                    .child(div().flex_none().text_color(rgb(p.muted)).child(line.at.format("%H:%M:%S").to_string()))
+                    .child(div().min_w_0().text_color(rgb(color)).child(first.to_owned()));
+                rows.push(
+                    div()
+                        .id(("ext-console-line", line.id as usize))
+                        .flex_none()
+                        .font_family(crate::ui::MONO)
+                        .when(line.error, |d| d.bg(portix_ui::alpha(p.danger, 0.10)))
+                        .when(!line.error, |d| d.hover(|h| h.bg(rgb(p.surface_card))))
+                        .when(!rest.is_empty(), |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let opened = &mut this.extensions.pages.console_opened;
+                                if !opened.remove(&key) {
+                                    opened.insert(key.clone());
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .child(head)
+                        // The rest, under the first line's text, with a guide down its left.
+                        .when(opened, |d| d.child(div().ml(px(98.)).mr_3().mb_1p5().pl_3().border_l_1().border_color(rgb(p.border)).text_color(rgb(p.muted)).child(rest.to_owned()))),
+                );
+            }
+        }
+        let empty = rows.is_empty();
+        let clear = ext.to_owned();
+        let tool = |id: &'static str, icon: Glyph, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(26.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|h| h.bg(rgb(p.surface_card)))
+                .tooltip(portix_ui::tooltip(tip.into()))
+                .child(gpui::img(crate::ui::icons::glyph(icon, p.muted)).size(px(16.)))
+        };
+        let badge = (errors > 0).then(|| {
+            div().px_1p5().rounded(px(9.)).bg(portix_ui::alpha(p.danger, 0.15)).text_xs().text_color(rgb(p.danger)).child(if errors == 1 { "1 error".to_owned() } else { format!("{errors} errors") })
+        });
+        Some(
+            div()
+                .id("ext-console-panel")
+                .flex_none()
+                .relative()
+                .h(px(if pages.console_height > 0. { pages.console_height } else { 240. }))
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DraggedConsole>, _, cx| {
+                    let height = f32::from(e.bounds.bottom() - e.event.position.y);
+                    this.extensions.pages.console_height = height.clamp(120., 640.);
+                    cx.notify();
+                }))
+                // The top edge: dragged, it sets the height.
+                .child(div().id("ext-console-edge").absolute().top(px(-3.)).left_0().right_0().h(px(6.)).cursor(CursorStyle::ResizeUpDown).on_drag(DraggedConsole, |d, _, _, cx| cx.new(|_| d.clone())))
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(36.))
+                        .pl_3()
+                        .pr_1p5()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Console"))
+                        .children(badge)
+                        .child(div().flex_1())
+                        .child(tool("ext-console-clear", Glyph::Delete, "Clear").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(r) = this.extensions.pages.runners.get(&clear) {
+                                r.console.lock().unwrap().lines.clear();
+                            }
+                            cx.notify();
+                        })))
+                        .child(tool("ext-console-close", Glyph::Close, "Hide").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.console_open = false;
+                            cx.notify();
+                        }))),
+                )
+                .child(
+                    div()
+                        .id("ext-console")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&pages.console_scroll)
+                        .flex()
+                        .flex_col()
+                        .py_1()
+                        .text_xs()
+                        .when(empty, |d| d.child(div().px_3().py_2().text_color(rgb(p.muted)).child("Nothing logged yet. What the extension logs, and any error, shows here.")))
+                        .children(rows),
+                )
+                .into_any_element(),
         )
     }
 
@@ -1403,7 +1665,8 @@ impl Workspace {
                             .text_sm()
                             .text_color(rgb(if picked { p.text } else { p.muted }))
                             .hover(|h| h.text_color(rgb(p.text)))
-                            .focus(|f| f.text_color(rgb(p.text)))
+                            // The size again: a focus style without one draws the label larger.
+                            .focus(|f| f.text_color(rgb(p.text)).text_sm())
                             .child(div().size(px(16.)).flex_none().rounded_full().border_2().border_color(rgb(ring)).flex().items_center().justify_center().when(picked, |d| d.child(div().size(px(6.)).rounded_full().bg(rgb(ring)))))
                             .child(o.clone())
                             .on_click({
@@ -1421,7 +1684,8 @@ impl Workspace {
             Node::Box { .. } | Node::Label { .. } | Node::Icon { .. } | Node::Input { .. } | Node::Scroll { .. } => self.primitive(key, node, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), p, cx).into_any_element(),
-            Node::Panes { left, right } => self.panes(key, left, right, p, cx).into_any_element(),
+            Node::Panes { left, right, below, movable } => self.panes(key, left, right, *below, movable.as_deref(), p, cx).into_any_element(),
+            Node::Aside { id, main, side, open, toggle, tip } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
@@ -1430,6 +1694,7 @@ impl Workspace {
                 div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
             }
             Node::TimeRange { id, ranges, selected, from, to } => self.time_range(key, id, ranges, self.shown(key, id, ranges, selected.as_deref()), from, to, p, cx),
+            Node::Variables { .. } => div().hidden().into_any_element(),
             Node::Empty { title, text } => div()
                 .py_6()
                 .flex()
@@ -1872,14 +2137,67 @@ impl Workspace {
         Some(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1).into_any_element())
     }
 
-    /// Two columns side by side with a divider to drag between them.
-    fn panes(&self, key: &Key, left: &[Node], right: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let ratio = self.extensions.pages.pane_ratio.get(key).copied().unwrap_or(0.5);
-        let k = key.clone();
+    /// Two columns side by side with a divider to drag between them, or with
+    /// `below` one over the other. With `movable`, a grip in the second pane's
+    /// corner moves it: dragged to the nearer edge, right or bottom, or clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn panes(&self, key: &Key, left: &[Node], right: &[Node], below: bool, movable: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let pages = &self.extensions.pages;
+        let ratio = if below { pages.pane_ratio_below.get(key) } else { pages.pane_ratio.get(key) }.copied().unwrap_or(0.5);
+        let (k, kd) = (key.clone(), key.clone());
         let border = p.border;
+        let divider = div()
+            .id(gpui::SharedString::from(format!("x-{}-panes-divider", key.1)))
+            .flex_none()
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_drag(DraggedPane(key.clone()), |d, _, _, cx| cx.new(|_| d.clone()));
+        let divider = if below {
+            divider.h(px(13.)).w_full().flex_col().cursor(CursorStyle::ResizeUpDown).child(div().h(px(1.)).w_full().bg(rgb(border)))
+        } else {
+            divider.w(px(13.)).h_full().cursor(CursorStyle::ResizeLeftRight).child(div().w(px(1.)).h_full().bg(rgb(border)))
+        };
+        let first = self.pane_column(key, "left", left, below, p, cx).flex_none();
+        let first = if below { first.h(gpui::relative(ratio)) } else { first.w(gpui::relative(ratio)) };
+        let second = div().relative().flex().flex_col().flex_1().min_w_0().min_h_0().child(self.pane_column(key, "right", right, below, p, cx).flex_1()).when_some(movable, |d, event| {
+            let (ev, at, down) = (event.to_owned(), key.clone(), key.clone());
+            d.child(
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-panes-grip", key.1)))
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .size(px(24.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::OpenHand)
+                    .text_color(rgb(p.muted))
+                    .hover(|h| h.bg(rgb(p.surface_card)).text_color(rgb(p.text)))
+                    .tooltip(portix_ui::tooltip(if below { "Drag to the right, or click to move it there" } else { "Drag to the bottom, or click to move it there" }.into()))
+                    .child("\u{283f}")
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, _| this.extensions.pages.docking = Some((down.clone(), None))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.extensions.pages.docking = None;
+                        this.extension_call(at.clone(), Some((ev.clone(), if below { "right" } else { "below" }.into())), cx);
+                    }))
+                    .on_drag(DraggedDock(key.clone()), |d, _, _, cx| cx.new(|_| d.clone())),
+            )
+        });
+        // Where a dragged grip would put the second pane, drawn over the panes.
+        let target = pages.docking.as_ref().filter(|(at, _)| at == key).and_then(|(_, t)| *t);
+        let zone = target.map(|to_below| {
+            let z = div().absolute().rounded(px(8.)).border_2().border_color(rgb(p.accent)).bg(portix_ui::alpha(p.accent, 0.12));
+            if to_below { z.left_0().right_0().bottom_0().h(gpui::relative(0.5)) } else { z.top_0().bottom_0().right_0().w(gpui::relative(0.5)) }
+        });
+        let event = movable.map(str::to_owned);
         div()
             .id(gpui::SharedString::from(format!("x-{}-panes", key.1)))
+            .relative()
             .flex()
+            .when(below, |d| d.flex_col())
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1887,32 +2205,108 @@ impl Workspace {
                 if e.drag(cx).0 != k {
                     return;
                 }
-                let len = f32::from(e.bounds.size.width);
+                let (len, at) = if below { (e.bounds.size.height, e.event.position.y - e.bounds.origin.y) } else { (e.bounds.size.width, e.event.position.x - e.bounds.origin.x) };
+                let (len, at) = (f32::from(len), f32::from(at));
                 if len > 0. {
-                    let at = f32::from(e.event.position.x - e.bounds.origin.x);
-                    this.extensions.pages.pane_ratio.insert(k.clone(), pane_split(at / len, len) / len);
+                    let pages = &mut this.extensions.pages;
+                    if below {
+                        pages.pane_ratio_below.insert(k.clone(), pane_split_min(at / len, len, 120.) / len);
+                    } else {
+                        pages.pane_ratio.insert(k.clone(), pane_split(at / len, len) / len);
+                    }
                     cx.notify();
                 }
             }))
-            .child(self.pane_column(key, "left", left, p, cx).w(gpui::relative(ratio)).flex_none())
-            .child(
-                div()
-                    .id(gpui::SharedString::from(format!("x-{}-panes-divider", key.1)))
-                    .w(px(13.))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .child(div().w(px(1.)).h_full().bg(rgb(border)))
-                    .on_drag(DraggedPane(key.clone()), |d, _, _, cx| cx.new(|_| d.clone())),
+            // The grip goes to the edge the pointer is nearer: the right or the bottom.
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedDock>, _, cx| {
+                if e.drag(cx).0 != kd || !e.bounds.contains(&e.event.position) {
+                    return;
+                }
+                let (w, h) = (f32::from(e.bounds.size.width), f32::from(e.bounds.size.height));
+                let (x, y) = (f32::from(e.event.position.x - e.bounds.origin.x), f32::from(e.event.position.y - e.bounds.origin.y));
+                let to_below = (h - y) / h < (w - x) / w;
+                if this.extensions.pages.docking.as_ref().is_none_or(|(_, t)| *t != Some(to_below)) {
+                    this.extensions.pages.docking = Some((kd.clone(), Some(to_below)));
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(move |this, d: &DraggedDock, _, cx| {
+                let target = this.extensions.pages.docking.take().and_then(|(_, t)| t);
+                cx.notify();
+                if let (Some(to_below), Some(event)) = (target, &event)
+                    && to_below != below
+                {
+                    this.extension_call(d.0.clone(), Some((event.clone(), if to_below { "below" } else { "right" }.into())), cx);
+                }
+            }))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.extensions.pages.docking.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(first)
+            .child(divider)
+            .child(second)
+            .children(zone)
+    }
+
+    /// `main` with `side` in a panel at the right whose left edge is dragged to
+    /// size it. Shut, only a thin edge at the right shows; dragging it left
+    /// opens the panel, and dragging the panel's edge to the right shuts it.
+    #[allow(clippy::too_many_arguments)]
+    fn aside(&self, key: &Key, id: &str, main: &[Node], side: &[Node], open: bool, toggle: Option<&str>, tip: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let width = self.extensions.pages.aside_width.get(&(key.clone(), id.to_owned())).copied().unwrap_or(380.);
+        let (k, aid, toggle) = (key.clone(), id.to_owned(), toggle.map(str::to_owned));
+        let edge = div()
+            .id(gpui::SharedString::from(format!("x-{}-aside-{id}-edge", key.1)))
+            .flex_none()
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_drag(DraggedAside(key.clone(), id.to_owned()), |d, _, _, cx| cx.new(|_| d.clone()));
+        let edge = if open {
+            edge.w(px(13.)).flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(p.border)))
+        } else {
+            // Shut: a grip at the right edge, brighter under the pointer.
+            edge.w(px(10.)).ml_1().flex().items_center().justify_center().group("aside-edge").tooltip(portix_ui::tooltip(tip.map_or("Drag to the left to open".into(), |t| format!("Drag to the left for {t}")).into())).child(
+                div().w(px(4.)).h(px(40.)).rounded(px(2.)).bg(rgb(p.border)).group_hover("aside-edge", |h| h.bg(rgb(p.muted))),
             )
-            .child(self.pane_column(key, "right", right, p, cx).flex_1())
+        };
+        let main_col = self.pane_column(key, &format!("aside-{id}-main"), main, false, p, cx).flex_1().min_w_0();
+        div()
+            .id(gpui::SharedString::from(format!("x-{}-aside-{id}", key.1)))
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedAside>, _, cx| {
+                let d = e.drag(cx);
+                if d.0 != k || d.1 != aid {
+                    return;
+                }
+                let row = f32::from(e.bounds.size.width);
+                let at = f32::from(e.bounds.origin.x + e.bounds.size.width - e.event.position.x);
+                // Near the right edge it shuts; pulled past it, it opens.
+                let wanted = if open { at >= 120. } else { at > 160. };
+                if wanted {
+                    this.extensions.pages.aside_width.insert((k.clone(), aid.clone()), aside_width(at, row));
+                }
+                if wanted != open
+                    && let Some(t) = &toggle
+                {
+                    this.extension_call(k.clone(), Some((t.clone(), if wanted { "open" } else { "shut" }.into())), cx);
+                }
+                cx.notify();
+            }))
+            .child(main_col)
+            .child(edge)
+            .when(open, |d| d.child(self.pane_column(key, &format!("aside-{id}-side"), side, false, p, cx).flex_none().w(px(width))))
     }
 
     /// One side of `panes`: it scrolls, or a log in it fills its height.
-    fn pane_column(&self, key: &Key, side: &str, nodes: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let column = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}", key.1))).min_w(px(280.)).min_h_0().h_full().flex().flex_col().gap_3();
+    fn pane_column(&self, key: &Key, side: &str, nodes: &[Node], below: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let column = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}", key.1))).min_h_0().flex().flex_col().gap_3();
+        let column = if below { column.w_full().min_h(px(120.)) } else { column.min_w(px(280.)).h_full() };
         let column = if fills(nodes) { column } else { column.overflow_y_scroll() };
         column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)))
     }
@@ -2034,14 +2428,28 @@ impl Workspace {
     /// A strip of tabs: the selected one underlined in the accent, each with
     /// a × when closable, and a + at the end when the extension adds tabs.
     #[allow(clippy::too_many_arguments)]
-    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
-        let strip = div().flex().items_end().border_b_1().border_color(rgb(p.border)).children(tabs.iter().enumerate().map(|(ix, t)| {
+        // More tabs than fit scroll sideways, each keeping its width; a tab
+        // newly picked or opened is scrolled into view.
+        let handle = {
+            let mut all = self.extensions.pages.tab_scroll.borrow_mut();
+            let (handle, shown) = all.entry((key.clone(), id.to_owned())).or_default();
+            if shown.as_deref() != selected {
+                *shown = selected.map(str::to_owned);
+                if let Some(ix) = tabs.iter().position(|t| Some(t.id.as_str()) == selected) {
+                    handle.scroll_to_item(ix);
+                }
+            }
+            handle.clone()
+        };
+        let strip = div().id(gpui::SharedString::from(format!("x-{}-{id}-strip", key.1))).min_w_0().overflow_x_scroll().track_scroll(&handle).flex().items_end().children(tabs.iter().enumerate().map(|(ix, t)| {
             let on = selected == Some(t.id.as_str());
             let text = p.text;
             div()
                 .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
                 .tab_index(0)
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2071,11 +2479,14 @@ impl Workspace {
                 })
                 .on_click(event(id.to_owned(), t.id.clone(), key.clone()))
         }));
+        // The + stays in view after the tabs, however many there are.
+        let bar = div().id(gpui::SharedString::from(format!("x-{}-{id}-bar", key.1))).flex().items_end().border_b_1().border_color(rgb(p.border)).child(strip);
         match add {
-            Some(tip) => strip.child(
+            Some(tip) => bar.child(
                 div()
                     .id(gpui::SharedString::from(format!("x-{}-{id}-add", key.1)))
                     .tab_index(0)
+                    .flex_none()
                     .px_3()
                     .py(px(6.))
                     .cursor_pointer()
@@ -2086,7 +2497,7 @@ impl Workspace {
                     .child("+")
                     .on_click(event(format!("{id}-add"), String::new(), key.clone())),
             ),
-            None => strip,
+            None => bar,
         }
     }
 
@@ -2127,8 +2538,10 @@ impl Workspace {
     }
 
     /// Empties and hides a log's find bar (Esc or its ×).
-    fn close_log_find(&mut self, key: &Key, cx: &mut Context<Self>) {
+    fn close_log_find(&mut self, key: &Key, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.extensions.pages.find_open.remove(key);
+        // The field goes away: the focus goes back to the window, so Cmd+F and the other keys still work.
+        window.focus(&self.root_focus);
         if let Some(i) = self.extensions.pages.search(key, LOG) {
             i.update(cx, |i, cx| {
                 i.clear();
@@ -2142,7 +2555,7 @@ impl Workspace {
     pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
         // A page built from primitives says itself what Cmd+F does.
-        if self.primitive_find(&key, cx) {
+        if self.primitive_find(&key, window, cx) {
             return;
         }
         self.open_log_find(&key, window, cx);
@@ -2277,7 +2690,7 @@ impl Workspace {
                     .key_context("FindBar")
                     .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
                     .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
-                    .on_action(cx.listener(move |this, _: &FindClose, _, cx| this.close_log_find(&k3, cx)))
+                    .on_action(cx.listener(move |this, _: &FindClose, window, cx| this.close_log_find(&k3, window, cx)))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2309,7 +2722,7 @@ impl Workspace {
                                 this.extensions.pages.found.remove(&k_only);
                                 cx.notify();
                             })))
-                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{2715}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.close_log_find(&k_close, cx))))
+                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{2715}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_log_find(&k_close, window, cx))))
                     })
             }))
         } else {
@@ -2839,6 +3252,8 @@ mod tests {
         let tree = Node::Panes {
             left: vec![Node::Form { id: "f".into(), fields: vec![], submit: String::new(), inline: false, change: Some("f".into()) }],
             right: vec![Node::Pairs { id: "p".into(), rows: vec![], key_label: String::new(), value_label: String::new() }],
+            below: false,
+            movable: None,
         };
         let mut ids = Vec::new();
         each(&tree, &mut |n| match n {
@@ -2852,6 +3267,20 @@ mod tests {
     fn a_tree_menu_names_the_item_and_the_action() {
         let v: serde_json::Value = serde_json::from_str(&tree_menu_value("0/2", "Delete")).unwrap();
         assert_eq!((v["item"].as_str(), v["action"].as_str()), (Some("0/2"), Some("Delete")));
+    }
+
+    #[test]
+    fn stacked_panes_keep_each_side_at_least_120() {
+        assert_eq!(pane_split_min(0.05, 600., 120.), 120.);
+        assert_eq!(pane_split_min(0.95, 600., 120.), 480.);
+        assert_eq!(pane_split_min(0.5, 200., 120.), 100.);
+    }
+
+    #[test]
+    fn an_aside_keeps_260_and_leaves_the_page_320() {
+        assert_eq!(aside_width(400., 1200.), 400.);
+        assert_eq!(aside_width(100., 1200.), 260.);
+        assert_eq!(aside_width(1100., 1200.), 880.);
     }
 
     #[test]
