@@ -181,6 +181,84 @@ pub fn picked(data_file: &Path, path: &Path) -> bool {
     fs::read(picked_file(data_file)).ok().and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok()).is_some_and(|l| l.iter().any(|p| p == path))
 }
 
+/// The keychain service an extension's secrets go under, each as `<id>/<key>`.
+const SECRETS: &str = "Portix Extension Secret";
+
+/// The keys an extension keeps secrets under, beside its settings, so
+/// uninstalling can remove them: names only, never the secrets.
+fn secret_keys_file(data_file: &Path) -> PathBuf {
+    data_file.with_extension("secrets.json")
+}
+
+fn secret_account(data_file: &Path, key: &str) -> Result<String, String> {
+    if key.is_empty() || key.chars().count() > 200 || key.chars().any(char::is_control) {
+        return Err("A secret's key is 1 to 200 characters, with no control characters.".into());
+    }
+    let id = data_file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(format!("{id}/{key}"))
+}
+
+/// The system's keychain; a map in tests, which never touch it.
+mod vault {
+    #[cfg(not(test))]
+    pub use crate::infra::ssh::keychain::{delete, read, save};
+
+    #[cfg(test)]
+    static KEPT: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+    #[cfg(test)]
+    pub fn read(_: &str, id: &str) -> Result<Option<String>, String> {
+        Ok(KEPT.lock().unwrap().iter().find(|(i, _)| i == id).map(|(_, s)| s.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn save(service: &str, id: &str, secret: &str) -> Result<(), String> {
+        delete(service, id)?;
+        KEPT.lock().unwrap().push((id.into(), secret.into()));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn delete(_: &str, id: &str) -> Result<(), String> {
+        KEPT.lock().unwrap().retain(|(i, _)| i != id);
+        Ok(())
+    }
+}
+
+pub fn secret_keys(data_file: &Path) -> Vec<String> {
+    fs::read(secret_keys_file(data_file)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_secret_keys(data_file: &Path, keys: &[String]) -> Result<(), String> {
+    let file = secret_keys_file(data_file);
+    if let Some(dir) = file.parent() {
+        ensure(dir)?;
+    }
+    store::write_atomic(&file, &keys)
+}
+
+pub fn secret_get(data_file: &Path, key: &str) -> Result<Option<String>, String> {
+    vault::read(SECRETS, &secret_account(data_file, key)?)
+}
+
+pub fn secret_set(data_file: &Path, key: &str, value: &str) -> Result<(), String> {
+    vault::save(SECRETS, &secret_account(data_file, key)?, value)?;
+    let mut keys = secret_keys(data_file);
+    if !keys.iter().any(|k| k == key) {
+        keys.push(key.to_owned());
+        write_secret_keys(data_file, &keys)?;
+    }
+    Ok(())
+}
+
+pub fn secret_remove(data_file: &Path, key: &str) -> Result<(), String> {
+    vault::delete(SECRETS, &secret_account(data_file, key)?)?;
+    let mut keys = secret_keys(data_file);
+    let had = keys.len();
+    keys.retain(|k| k != key);
+    if keys.len() == had { Ok(()) } else { write_secret_keys(data_file, &keys) }
+}
+
 /// Most bytes in one private file.
 pub const FILE_MAX: usize = 256 << 10;
 
@@ -245,6 +323,10 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     save_state(root, &s)?;
     let _ = fs::remove_file(data_file(root, id));
     let _ = fs::remove_file(picked_file(&data_file(root, id)));
+    for key in secret_keys(&data_file(root, id)) {
+        let _ = secret_remove(&data_file(root, id), &key);
+    }
+    let _ = fs::remove_file(secret_keys_file(&data_file(root, id)));
     let _ = fs::remove_dir_all(files_dir(&data_file(root, id)));
     match fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -310,6 +392,26 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn secrets_are_kept_listed_by_key_and_gone_on_uninstall() {
+        let root = dir("secrets").join("extensions");
+        fs::create_dir_all(root.join("api")).unwrap();
+        let data = data_file(&root, "api");
+        assert_eq!(secret_get(&data, "token"), Ok(None));
+        secret_set(&data, "token", "s3cret").unwrap();
+        secret_set(&data, "token", "s3cret2").unwrap();
+        secret_set(&data, "c/x", "y").unwrap();
+        assert_eq!(secret_get(&data, "token"), Ok(Some("s3cret2".into())));
+        assert_eq!(secret_keys(&data), ["token", "c/x"]);
+        assert!(!fs::read_to_string(secret_keys_file(&data)).unwrap().contains("s3cret"), "the list holds names, never secrets");
+        assert!(secret_set(&data, "", "v").is_err() && secret_set(&data, "a\nb", "v").is_err());
+        secret_remove(&data, "c/x").unwrap();
+        assert_eq!(secret_keys(&data), ["token"]);
+        uninstall(&root, "api").unwrap();
+        assert_eq!(secret_get(&data, "token"), Ok(None));
+        assert!(!secret_keys_file(&data).exists());
     }
 
     fn theme_json(name: &str) -> String {

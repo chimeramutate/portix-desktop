@@ -59,6 +59,25 @@ interface files {
     read: func(name: string) -> result<option<string>, string>;
 }
 
+/// Secrets such as passwords and tokens, kept in the system's keychain (the
+/// Keychain on macOS, the Secret Service on Linux, the Credential Manager on
+/// Windows) rather than in the extension's files. Same `storage` capability.
+/// A key is at most 200 characters, with no control characters. Uninstalling
+/// the extension removes its secrets.
+interface secrets {
+    /// The secret kept under `key`; none when there is none.
+    get: func(key: string) -> result<option<string>, string>;
+
+    /// Keeps `value` under `key`, replacing what was there.
+    set: func(key: string, value: string) -> result<_, string>;
+
+    /// Removes the secret under `key`; a missing one is fine.
+    remove: func(key: string) -> result<_, string>;
+
+    /// The keys the extension keeps secrets under.
+    keys: func() -> list<string>;
+}
+
 /// HTTP requests, for an extension with a `network` capability: to its
 /// origin, or to any address with origin `*`. Redirects are followed; a
 /// status of 400 or more is an answer, not an error.
@@ -162,6 +181,7 @@ world extension {
     import process;
     import storage;
     import files;
+    import secrets;
     import ssh;
     import http;
 

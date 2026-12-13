@@ -27,7 +27,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, host, http, process, ssh, storage};
+use self::portix::extension::{files, host, http, process, secrets, ssh, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -178,6 +178,40 @@ impl files::Host for State {
             return Err("This extension may not keep files: it did not ask for the storage capability.".into());
         }
         crate::infra::extensions::file_read(&crate::infra::extensions::files_dir(&self.data), &name)
+    }
+}
+
+impl secrets::Host for State {
+    fn get(&mut self, key: String) -> Result<Option<String>, String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::secret_get(&self.data, &key)
+    }
+
+    fn set(&mut self, key: String, value: String) -> Result<(), String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::secret_set(&self.data, &key, &value)
+    }
+
+    fn remove(&mut self, key: String) -> Result<(), String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::secret_remove(&self.data, &key)
+    }
+
+    fn keys(&mut self) -> Vec<String> {
+        if self.may_keep_secrets().is_err() {
+            return Vec::new();
+        }
+        crate::infra::extensions::secret_keys(&self.data)
+    }
+}
+
+impl State {
+    fn may_keep_secrets(&self) -> Result<(), String> {
+        if self.capabilities.contains(&Capability::Storage) {
+            Ok(())
+        } else {
+            Err("This extension may not keep secrets: it did not ask for the storage capability.".into())
+        }
     }
 }
 
