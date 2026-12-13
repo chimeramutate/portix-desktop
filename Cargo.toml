@@ -86,3 +86,19 @@ xdg-utils = "*"
 [lints.rust]
 # objc 0.2's macros (app icons) test a `cargo-clippy` feature.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
+# The compiler that turns an extension's code into machine code: unoptimized,
+# it takes 13 s instead of 1 s on an extension's first open in a debug build.
+[profile.dev.package]
+cranelift-bforest = { opt-level = 3 }
+cranelift-bitset = { opt-level = 3 }
+cranelift-codegen = { opt-level = 3 }
+cranelift-entity = { opt-level = 3 }
+cranelift-frontend = { opt-level = 3 }
+gimli = { opt-level = 3 }
+object = { opt-level = 3 }
+regalloc2 = { opt-level = 3 }
+wasmparser = { opt-level = 3 }
+wasmtime = { opt-level = 3 }
+wasmtime-environ = { opt-level = 3 }
+wasmtime-internal-cranelift = { opt-level = 3 }

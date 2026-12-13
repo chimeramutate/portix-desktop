@@ -5,13 +5,14 @@
 //! dependency), no placeholder, and Portix palette colors.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use portix_ui::{self as ui, gpui};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent,
     ContentMask, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, rgb, size, Edges, Position,
+    UnderlineStyle, Window, actions, anchored, deferred, div, fill, point, prelude::*, px, rgb, size, Edges, Position,
 };
 
 actions!(
@@ -39,9 +40,51 @@ pub struct TextInput {
     last_layout: Option<Vec<(usize, ShapedLine)>>,
     last_bounds: Option<Bounds<Pixels>>,
     multiline: bool,
+    /// Long lines go on below instead of sliding sideways.
+    wrap: bool,
+    /// Drawn as code: a fixed-width font, line numbers, the cursor's line lit.
+    code: bool,
     is_selecting: bool,
     /// The characters typing or pasting may add; the rest are dropped.
     allow: fn(char) -> bool,
+    /// Set, `{{name}}` is marked: in the accent when named here, red when not.
+    variables: Option<Rc<Variables>>,
+    /// The `{{name}}` under the pointer, its value, and where the pointer is.
+    hover: Option<(String, Option<String>, Point<Pixels>)>,
+    /// Saves an edited value: (name, value). Set, a known variable's value can be edited in its card.
+    edit: Option<EditVariable>,
+    /// The card's text box, and what closes the card when it loses the focus.
+    editor: Option<(Entity<TextInput>, gpui::Subscription)>,
+    /// The pointer is over the text box, or over its variable's card: either keeps the card open.
+    over_input: bool,
+    over_card: bool,
+}
+
+/// Saves a variable's value edited in its card: (name, value).
+pub type EditVariable = Rc<dyn Fn(String, String, &mut App)>;
+
+/// What `{{name}}` is checked against: (name, value) pairs and where they live, such as Collection.
+#[derive(PartialEq)]
+pub struct Variables {
+    pub values: Vec<(String, String)>,
+    pub scope: String,
+}
+
+/// Each `{{name}}` in `text`: its range and the name, trimmed.
+fn variable_spans(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find("{{").map(|i| from + i) {
+        let Some(close) = text[open + 2..].find("}}").map(|i| open + 2 + i) else { break };
+        let name = &text[open + 2..close];
+        if name.contains(['{', '\n']) {
+            from = open + 1;
+            continue;
+        }
+        spans.push((open..close + 2, name.trim()));
+        from = close + 2;
+    }
+    spans
 }
 
 /// What the input shows: one bullet per char when masked.
@@ -118,6 +161,37 @@ fn place(lines: &[(usize, ShapedLine)], offset: usize) -> (usize, Pixels) {
     lines.get(row).map_or((0, px(0.)), |(start, line)| (row, line.x_for_index(offset - start)))
 }
 
+/// Where a line of `text` breaks to fit `width`: the start of each row after
+/// the first. `x(i)` is how far along the line byte `i` sits. A row ends after
+/// its last space, or mid-word when one word is wider than the box.
+fn wrap_points(text: &str, width: f32, x: impl Fn(usize) -> f32) -> Vec<usize> {
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    let mut out = Vec::new();
+    let mut row = 0;
+    while x(text.len()) > x(row) + width {
+        let limit = x(row) + width;
+        let after = bounds.partition_point(|&b| b <= row);
+        // At least one char a row, so even a box with no room moves on.
+        let fit = bounds[after..].iter().take_while(|&&b| x(b) <= limit).last().copied().unwrap_or(bounds[after]);
+        let at = text[row..fit].rfind(' ').map(|i| row + i + 1).filter(|&b| b > row).unwrap_or(fit);
+        if at >= text.len() {
+            break;
+        }
+        out.push(at);
+        row = at;
+    }
+    out
+}
+
+/// The line number each row shows: rows a wrapped line goes on in show none.
+fn numbers(shown: &str, starts: &[usize]) -> Vec<Option<usize>> {
+    let mut n = 0;
+    starts.iter().map(|&s| (s == 0 || shown.as_bytes().get(s - 1) == Some(&b'\n')).then(|| { n += 1; n })).collect()
+}
+
+/// Room left of the text for line numbers, in a code box.
+const GUTTER: f32 = 36.;
+
 /// Zeroes the whole buffer, spare capacity included, then empties it.
 fn wipe(s: &mut String) {
     // SAFETY: zero bytes are valid UTF-8, and `clear` follows at once.
@@ -165,6 +239,57 @@ impl TextInput {
             is_selecting: false,
             allow: |c| !c.is_control(),
             multiline: false,
+            wrap: false,
+            code: false,
+            variables: None,
+            hover: None,
+            edit: None,
+            editor: None,
+            over_input: false,
+            over_card: false,
+        }
+    }
+
+    /// Lets a variable's card edit its value, saved with `edit(name, value)`.
+    pub fn on_edit_variable(&mut self, edit: Option<EditVariable>) {
+        self.edit = edit;
+    }
+
+    fn editing(&self, window: &Window, cx: &App) -> bool {
+        self.editor.as_ref().is_some_and(|(e, _)| e.read(cx).focus_handle.is_focused(window))
+    }
+
+    /// Closes the card a moment from now, unless the pointer has come back to it or its box is being typed in.
+    fn close_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.over_input && !this.over_card && !this.editing(window, cx) {
+                    this.close_card(false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Closes the card; with `save`, an edited value is sent first.
+    fn close_card(&mut self, save: bool, cx: &mut Context<Self>) {
+        let hover = self.hover.take();
+        if let (Some((name, value, _)), Some((editor, _))) = (hover, self.editor.take()) {
+            let text = editor.read(cx).text();
+            if let Some(edit) = self.edit.clone().filter(|_| save && Some(&text) != value.as_ref()) {
+                cx.defer(move |cx| edit(name, text, cx));
+            }
+        }
+        self.over_card = false;
+        cx.notify();
+    }
+
+    /// Marks `{{name}}` against `variables`; None marks nothing.
+    pub fn set_variables(&mut self, variables: Option<Variables>, cx: &mut Context<Self>) {
+        if self.variables.as_deref() != variables.as_ref() {
+            self.variables = variables.map(Rc::new);
+            cx.notify();
         }
     }
 
@@ -174,9 +299,29 @@ impl TextInput {
         self
     }
 
+    /// With `multiline`: a line wider than the box goes on below.
+    pub fn wrap(mut self, on: bool) -> Self {
+        self.wrap = on;
+        self
+    }
+
+    /// With `multiline`: a fixed-width font, line numbers and the cursor's line lit.
+    pub fn code(mut self, on: bool) -> Self {
+        self.code = on;
+        self
+    }
+
     /// Only `allow`ed characters go in, control characters never.
     pub fn allow_only(&mut self, allow: fn(char) -> bool) {
         self.allow = allow;
+    }
+
+    /// The rows it shows: its lines, or once drawn wrapped, the rows they make.
+    fn rows(&self) -> usize {
+        match &self.last_layout {
+            Some(lines) if self.wrap => lines.len(),
+            _ => self.content.split('\n').count(),
+        }
     }
 
     pub fn text(&self) -> String {
@@ -265,7 +410,24 @@ impl TextInput {
         }
     }
 
+    /// The offset on the row `by` rows from the cursor's, as near below or above it as that row allows.
+    fn row_beside(&self, by: isize) -> Option<usize> {
+        let lines = self.last_layout.as_ref()?;
+        let (row, x) = place(lines, self.cursor_offset());
+        let (start, line) = lines.get(row.checked_add_signed(by)?)?;
+        // A row's own end, not the start of the next row it runs into.
+        let end = lines.get(row.checked_add_signed(by)? + 1).map_or(usize::MAX, |(next, _)| next - 1);
+        let mut at = (start + line.closest_index_for_x(x)).min(end.max(*start)).min(self.content.len());
+        while !self.content.is_char_boundary(at) {
+            at -= 1;
+        }
+        Some(at)
+    }
+
     fn line_up(&mut self, _: &LineUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.wrap {
+            return self.move_to(self.row_beside(-1).unwrap_or(0), cx);
+        }
         let at = self.cursor_offset();
         let start = line_start(&self.content, at);
         if start == 0 {
@@ -276,6 +438,9 @@ impl TextInput {
     }
 
     fn line_down(&mut self, _: &LineDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.wrap {
+            return self.move_to(self.row_beside(1).unwrap_or(self.content.len()), cx);
+        }
         let at = self.cursor_offset();
         let end = line_end(&self.content, at);
         if end == self.content.len() {
@@ -312,10 +477,43 @@ impl TextInput {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), cx);
         }
+        // A card being typed in stays as it is.
+        if self.editing(window, cx) {
+            return;
+        }
+        let over = self.last_bounds.is_some_and(|b| b.contains(&event.position));
+        let hover = self.variables.as_ref().filter(|_| over && !self.masked && !self.is_selecting).and_then(|vars| {
+            let at = self.index_for_mouse_position(event.position);
+            let (_, name) = variable_spans(&self.content).into_iter().find(|(r, _)| r.start <= at && at < r.end)?;
+            Some((name.to_owned(), vars.values.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())))
+        });
+        let Some((name, value)) = hover else {
+            // Off the name: the card waits a moment, for the pointer on its way to it.
+            if self.hover.is_some() {
+                self.close_soon(window, cx);
+            }
+            return;
+        };
+        if self.hover.as_ref().is_some_and(|(n, v, _)| *n == name && *v == value) {
+            return;
+        }
+        self.editor = None;
+        if let (Some(_), Some(v)) = (&self.edit, &value) {
+            let editor = cx.new(|cx| {
+                let mut e = TextInput::new(false, cx);
+                e.set_text(v);
+                e
+            });
+            let focus = editor.read(cx).focus_handle.clone();
+            let blur = cx.on_blur(&focus, window, |this, _, cx| this.close_card(true, cx));
+            self.editor = Some((editor, blur));
+        }
+        self.hover = Some((name, value, event.position));
+        cx.notify();
     }
 
     fn show_character_palette(&mut self, _: &ShowCharacterPalette, window: &mut Window, _: &mut Context<Self>) {
@@ -477,6 +675,8 @@ impl EntityInputHandler for TextInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         wipe(&mut new_text);
         self.marked_range.take();
+        self.hover = None;
+        self.editor = None;
         cx.notify();
     }
 
@@ -538,6 +738,9 @@ struct PrepaintState {
     selection: Vec<PaintQuad>,
     /// Where the text starts: left of the box once it is wider than the box.
     origin: Point<Pixels>,
+    /// In a code box: each line's number, by row, and the band behind the cursor's row.
+    numbers: Vec<(usize, ShapedLine)>,
+    lit: Option<PaintQuad>,
 }
 
 impl IntoElement for TextElement {
@@ -572,7 +775,7 @@ impl Element for TextElement {
         // wrapping text, and its text and cursor were then clipped away.
         let style = Style {
             position: Position::Absolute,
-            inset: Edges { top: px(5.).into(), left: px(8.).into(), right: px(8.).into(), bottom: px(5.).into() },
+            inset: Edges { top: px(5.).into(), left: px(8. + if self.input.read(cx).code { GUTTER } else { 0. }).into(), right: px(8.).into(), bottom: px(5.).into() },
             ..Style::default()
         };
         (window.request_layout(style, [], cx), ())
@@ -618,16 +821,25 @@ impl Element for TextElement {
             .into_iter()
             .filter(|run| run.len > 0)
             .collect()
+        } else if let Some(vars) = input.variables.as_ref().filter(|_| !masked) {
+            // `{{name}}` in the accent when it has a value, red when not.
+            let mut runs = Vec::new();
+            let mut at_byte = 0;
+            for (range, name) in variable_spans(&shown) {
+                let known = vars.values.iter().any(|(k, _)| k == name);
+                runs.push(TextRun { len: range.start - at_byte, ..run.clone() });
+                runs.push(TextRun { len: range.len(), color: rgb(if known { p.accent } else { p.danger }).into(), ..run.clone() });
+                at_byte = range.end;
+            }
+            runs.push(TextRun { len: shown.len() - at_byte, ..run });
+            runs.into_iter().filter(|r| r.len > 0).collect()
         } else {
             vec![run]
         };
 
         let font_size = style.font_size.to_pixels(window.rem_size());
         // Each line shaped on its own, with the runs that fall in it.
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for text in shown.split('\n') {
-            let end = start + text.len();
+        let shape = |start: usize, end: usize| {
             let mut at_run = 0;
             let mut line_runs = Vec::new();
             for r in &runs {
@@ -637,13 +849,28 @@ impl Element for TextElement {
                 }
                 at_run += r.len;
             }
-            lines.push((start, window.text_system().shape_line(text.to_owned().into(), font_size, &line_runs, None)));
+            window.text_system().shape_line(shown[start..end].to_owned().into(), font_size, &line_runs, None)
+        };
+        let wrap = input.wrap && input.multiline;
+        let width = f32::from(bounds.size.width) - 2.;
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for text in shown.split('\n') {
+            let end = start + text.len();
+            let whole = shape(start, end);
+            let breaks = if wrap { wrap_points(text, width, |i| f32::from(whole.x_for_index(i))) } else { Vec::new() };
+            if breaks.is_empty() {
+                lines.push((start, whole));
+            } else {
+                let edges: Vec<usize> = std::iter::once(0).chain(breaks).chain([text.len()]).collect();
+                lines.extend(edges.windows(2).map(|w| (start + w[0], shape(start + w[0], start + w[1]))));
+            }
             start = end + 1;
         }
 
         // Text wider or taller than the box slides just enough to keep the cursor in view.
         let (row, x) = place(&lines, cursor);
-        let scroll_x = (x + px(2.) - bounds.size.width).max(px(0.));
+        let scroll_x = if wrap { px(0.) } else { (x + px(2.) - bounds.size.width).max(px(0.)) };
         let scroll_y = (px(LINE) * (row + 1) as f32 - bounds.size.height).max(px(0.));
         let (left, top) = (bounds.left() - scroll_x, bounds.top() - scroll_y);
         let (selection, cursor) = if selected_range.is_empty() {
@@ -666,7 +893,25 @@ impl Element for TextElement {
                 .collect();
             (quads, None)
         };
-        PrepaintState { lines: Some(lines), cursor, selection, origin: point(left, top) }
+        let code = input.code && input.multiline;
+        let (numbers, lit) = if code {
+            let starts: Vec<usize> = lines.iter().map(|(s, _)| *s).collect();
+            let muted = TextRun { len: 0, font: style.font(), color: rgb(p.muted).into(), background_color: None, underline: None, strikethrough: None };
+            let numbers = numbers(&shown, &starts)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(row, n)| n.map(|n| {
+                    let n = n.to_string();
+                    (row, window.text_system().shape_line(n.clone().into(), font_size, &[TextRun { len: n.len(), ..muted.clone() }], None))
+                }))
+                .collect();
+            // From the box's inner left edge, gutter and all, to its right.
+            let band = Bounds::from_corners(point(bounds.left() - px(GUTTER + 8.), top + px(LINE) * row as f32), point(bounds.right() + px(8.), top + px(LINE) * (row + 1) as f32));
+            (numbers, Some(fill(band, ui::alpha(p.text, 0.05))))
+        } else {
+            (Vec::new(), None)
+        };
+        PrepaintState { lines: Some(lines), cursor, selection, origin: point(left, top), numbers, lit }
     }
 
     fn paint(
@@ -683,6 +928,19 @@ impl Element for TextElement {
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         let Some(lines) = prepaint.lines.take() else { return };
         let origin = prepaint.origin;
+        let focused = focus_handle.is_focused(window);
+        // The numbers sit right-aligned in the gutter, clipped to the box like the text.
+        if !prepaint.numbers.is_empty() {
+            let gutter = Bounds::from_corners(point(bounds.left() - px(GUTTER + 8.), bounds.top()), point(bounds.right() + px(8.), bounds.bottom()));
+            window.with_content_mask(Some(ContentMask { bounds: gutter }), |window| {
+                if focused && let Some(lit) = prepaint.lit.take() {
+                    window.paint_quad(lit);
+                }
+                for (row, n) in &prepaint.numbers {
+                    let _ = n.paint(point(bounds.left() - px(12.) - n.width, origin.y + px(LINE) * *row as f32), px(LINE), window, cx);
+                }
+            });
+        }
         // Clipped to the box, so long text never draws over its neighbours.
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for selection in prepaint.selection.drain(..) {
@@ -699,10 +957,18 @@ impl Element for TextElement {
             }
         });
         // Mouse hits and IME bounds measure from where the text starts.
-        self.input.update(cx, |input, _cx| {
+        let regrow = self.input.update(cx, |input, _cx| {
+            // Wrapped rows set the box's height, known only now.
+            let regrow = input.wrap && input.last_layout.as_ref().map(Vec::len) != Some(lines.len());
             input.last_layout = Some(lines);
             input.last_bounds = Some(Bounds::from_corners(origin, bounds.bottom_right()));
+            regrow
         });
+        // Asked during paint, a redraw is lost; asked after it, the box takes its new height.
+        if regrow {
+            let input = self.input.clone();
+            window.defer(cx, move |_, cx| input.update(cx, |_, cx| cx.notify()));
+        }
     }
 }
 
@@ -711,6 +977,7 @@ impl Render for TextInput {
         let p = ui::palette(window);
         let focused = self.focus_handle.is_focused(window);
         div()
+            .id(("text-input", cx.entity_id().as_u64() as usize))
             .key_context(if self.multiline { "TextInput Multiline" } else { "TextInput" })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -737,15 +1004,69 @@ impl Render for TextInput {
             .w_full()
             .relative()
             // 32 tall, like a button beside it; the text sits 5 from the top.
-            .h(px(if self.multiline { LINE * self.content.split('\n').count().clamp(MIN_LINES, MAX_LINES) as f32 + 12. } else { 32. }))
+            .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, MAX_LINES) as f32 + 12. } else { 32. }))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER }))
             .bg(rgb(p.surface_dark))
             .text_sm()
+            .when(self.code && self.multiline, |d| d.font_family(crate::ui::MONO))
             .line_height(px(20.))
             .text_color(rgb(p.text))
+            .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                this.over_input = *over;
+                if !*over && this.hover.is_some() {
+                    this.close_soon(window, cx);
+                }
+            }))
             .child(TextElement { input: cx.entity() })
+            .children(self.hover.as_ref().map(|(name, value, at)| {
+                // As Postman shows a variable: its value in a box, where it lives below.
+                let scope = self.variables.as_ref().map_or("", |v| v.scope.as_str());
+                let value_box = match (&self.editor, value) {
+                    (Some((editor, _)), _) => div().flex().flex_col().child(editor.clone()),
+                    (None, value) => {
+                        let shown = match value {
+                            Some(v) if v.is_empty() => div().text_color(rgb(p.muted)).child("Empty"),
+                            Some(v) => div().text_color(rgb(p.text)).child(v.clone()),
+                            None => div().text_color(rgb(p.muted)).child("No value"),
+                        };
+                        div().px_3().py_2().rounded(px(6.)).border_1().border_color(rgb(crate::ui::form_widgets::INPUT_BORDER)).bg(rgb(p.surface_dark)).overflow_hidden().child(shown)
+                    }
+                };
+                let badge = (!scope.is_empty()).then(|| {
+                    let letter: String = scope.chars().take(1).collect();
+                    div().size(px(18.)).flex_none().rounded(px(4.)).bg(rgb(p.amber)).text_color(rgb(p.bg)).text_xs().font_weight(gpui::FontWeight::BOLD).flex().items_center().justify_center().child(letter)
+                });
+                let footer = match value {
+                    Some(_) => div().flex().items_center().gap_2().text_color(rgb(p.muted)).children(badge).child(scope.to_owned()),
+                    None if scope.is_empty() => div().text_color(rgb(p.danger)).child(format!("{name} is not set")),
+                    None => div().text_color(rgb(p.danger)).child(format!("{name} is not in the {} variables", scope.to_lowercase())),
+                };
+                let card = div()
+                    .id("variable-card")
+                    .occlude()
+                    // Enter saves, Escape closes without saving.
+                    .key_context("FindBox")
+                    .on_action(cx.listener(|this, _: &crate::app::actions::PathGo, window, cx| {
+                        this.close_card(true, cx);
+                        window.focus(&this.focus_handle);
+                    }))
+                    .on_action(cx.listener(|this, _: &crate::app::actions::FindClose, window, cx| {
+                        this.editor = None;
+                        this.close_card(false, cx);
+                        window.focus(&this.focus_handle);
+                    }))
+                    .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                        this.over_card = *over;
+                        if !*over {
+                            this.close_soon(window, cx);
+                        }
+                    }))
+                    .w(px(340.))
+                    .p_3().flex().flex_col().gap_2().rounded(px(8.)).bg(rgb(p.surface_card)).border_1().border_color(rgb(p.border)).shadow_lg().text_sm().child(value_box).child(footer);
+                deferred(anchored().position(*at + point(px(0.), px(18.))).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1)
+            }))
     }
 }
 
@@ -766,6 +1087,32 @@ mod tests {
         assert_eq!(column_in(text, 8, 3), 9, "a short line stops at its end");
         assert_eq!(column_in(text, 3, 1), 4);
         assert_eq!(column_in("é\nx", 0, 1), 0, "never inside a char");
+    }
+
+    #[test]
+    fn long_lines_break_after_a_space_or_mid_word() {
+        // Every char 1 wide: a box 6 wide holds six.
+        let x = |i: usize| i as f32;
+        assert_eq!(wrap_points("hello world again", 6., x), vec![6, 12], "after the spaces");
+        assert_eq!(wrap_points("abcdefghij", 4., x), vec![4, 8], "a word wider than the box is cut");
+        assert_eq!(wrap_points("short", 6., x), Vec::<usize>::new());
+        assert_eq!(wrap_points("éééé", 2., |i| (i / 2) as f32), vec![4], "on char boundaries");
+        assert_eq!(wrap_points("abc", 0., x), vec![1, 2], "no room still moves on");
+    }
+
+    #[test]
+    fn only_the_first_row_of_a_line_gets_its_number() {
+        // "ab cd" wrapped after "ab ", then "e".
+        assert_eq!(numbers("ab cd\ne", &[0, 3, 6]), vec![Some(1), None, Some(2)]);
+        assert_eq!(numbers("", &[0]), vec![Some(1)]);
+    }
+
+    #[test]
+    fn variables_are_found_between_braces() {
+        let names = |t| variable_spans(t).into_iter().map(|(r, n)| (r, n.to_owned())).collect::<Vec<_>>();
+        assert_eq!(names("{{base}}/u?id={{ id }}"), [(0..8, "base".to_owned()), (14..22, "id".to_owned())]);
+        assert_eq!(names("{{a {{b}}"), [(4..9, "b".to_owned())]);
+        assert!(names("{{open").is_empty() && names("{\"a\":1}").is_empty());
     }
 
     #[test]

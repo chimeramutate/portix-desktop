@@ -2,8 +2,11 @@ package portix:extension@0.1.0;
 
 /// What Portix lends every extension.
 interface host {
-    /// A line in Portix's log for this extension, to debug it.
+    /// A line in the extension's console in Portix, to debug it. Its first
+    /// line is what shows; the rest opens under it.
     log: func(message: string);
+    /// The same, marked as an error.
+    error: func(message: string);
 }
 
 /// Programs on this computer, as Zed's `process:exec`. A call runs only if
