@@ -108,5 +108,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", text_input::Home, Some("TextInput")),
         KeyBinding::new("end", text_input::End, Some("TextInput")),
         KeyBinding::new("ctrl-secondary-space", text_input::ShowCharacterPalette, Some("TextInput")),
+        // The `{{name}}` list: Ctrl+Space opens it inside a name; while it shows, these keys work it.
+        KeyBinding::new("ctrl-space", text_input::SuggestOpen, Some("TextInput")),
+        KeyBinding::new("up", text_input::SuggestUp, Some("Suggest")),
+        KeyBinding::new("down", text_input::SuggestDown, Some("Suggest")),
+        KeyBinding::new("enter", text_input::SuggestAccept, Some("Suggest")),
+        KeyBinding::new("tab", text_input::SuggestAccept, Some("Suggest")),
+        KeyBinding::new("escape", text_input::SuggestClose, Some("Suggest")),
     ]);
 }

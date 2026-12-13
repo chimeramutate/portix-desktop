@@ -17,7 +17,7 @@ use gpui::{
 
 actions!(
     text_input,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, ShowCharacterPalette, Paste, Cut, Copy, Newline, LineUp, LineDown]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, ShowCharacterPalette, Paste, Cut, Copy, Newline, LineUp, LineDown, SuggestOpen, SuggestUp, SuggestDown, SuggestAccept, SuggestClose]
 );
 
 const BULLET: char = '•';
@@ -58,7 +58,13 @@ pub struct TextInput {
     /// The pointer is over the text box, or over its variable's card: either keeps the card open.
     over_input: bool,
     over_card: bool,
+    /// The `{{name}}` list is open, with this row picked.
+    suggest: Option<usize>,
+    suggest_scroll: gpui::ScrollHandle,
 }
+
+/// A variable: its name, its value, and where it lives.
+pub type Var = (String, String, String);
 
 /// Saves a variable's value edited in its card: (name, value).
 pub type EditVariable = Rc<dyn Fn(String, String, &mut App)>;
@@ -67,8 +73,24 @@ pub type EditVariable = Rc<dyn Fn(String, String, &mut App)>;
 /// as Collection; `scope` is where a name with no value would go.
 #[derive(PartialEq)]
 pub struct Variables {
-    pub values: Vec<(String, String, String)>,
+    pub values: Vec<Var>,
     pub scope: String,
+}
+
+/// The part of a `{{name` the cursor at `at` is typing: where the name starts, and what is typed of it.
+fn typing_variable(text: &str, at: usize) -> Option<(usize, &str)> {
+    let open = text[..at].rfind("{{")? + 2;
+    let typed = &text[open..at];
+    (!typed.contains(['}', '{', '\n', ' '])).then_some((open, typed))
+}
+
+/// The names `typed` matches, those it starts first, as Postman lists them.
+fn suggestions<'a>(vars: &'a Variables, typed: &str) -> Vec<&'a Var> {
+    let typed = typed.to_lowercase();
+    let mut found: Vec<_> = vars.values.iter().filter(|(k, ..)| k.to_lowercase().contains(&typed)).collect();
+    // The user's own before generated ones such as `$guid`.
+    found.sort_by_key(|(k, ..)| (!k.to_lowercase().starts_with(&typed), k.starts_with('$'), k.to_lowercase()));
+    found
 }
 
 /// Each `{{name}}` in `text`: its range and the name, trimmed.
@@ -248,6 +270,8 @@ impl TextInput {
             editor: None,
             over_input: false,
             over_card: false,
+            suggest: None,
+            suggest_scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -543,7 +567,68 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
+        self.suggest = None;
         cx.notify()
+    }
+
+    /// What the `{{name}}` list holds now, if the cursor is in a name being typed.
+    fn suggested(&self) -> Option<(usize, Vec<&Var>)> {
+        let vars = self.variables.as_ref().filter(|_| !self.masked)?;
+        let (open, typed) = typing_variable(&self.content, self.cursor_offset())?;
+        Some((open, suggestions(vars, typed)))
+    }
+
+    fn suggest_open(&mut self, _: &SuggestOpen, _: &mut Window, cx: &mut Context<Self>) {
+        self.suggest = self.suggested().filter(|(_, l)| !l.is_empty()).map(|_| 0);
+        cx.notify();
+    }
+
+    fn suggest_move(&mut self, by: isize, cx: &mut Context<Self>) {
+        let n = self.suggested().map_or(0, |(_, l)| l.len());
+        if let (Some(at), true) = (self.suggest, n > 0) {
+            let at = (at as isize + by).rem_euclid(n as isize) as usize;
+            self.suggest = Some(at);
+            self.suggest_scroll.scroll_to_item(at);
+            cx.notify();
+        }
+    }
+
+    fn suggest_up(&mut self, _: &SuggestUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.suggest_move(-1, cx);
+    }
+
+    fn suggest_down(&mut self, _: &SuggestDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.suggest_move(1, cx);
+    }
+
+    fn suggest_close(&mut self, _: &SuggestClose, _: &mut Window, cx: &mut Context<Self>) {
+        self.suggest = None;
+        cx.notify();
+    }
+
+    fn suggest_accept(&mut self, _: &SuggestAccept, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.suggest.unwrap_or(0);
+        if let Some((open, list)) = self.suggested()
+            && let Some((name, ..)) = list.get(at).or(list.first())
+        {
+            let name = name.clone();
+            self.put_variable(open, &name, window, cx);
+        }
+    }
+
+    /// Puts `name` in the `{{` that starts at `open`, closing it unless a `}}` already does.
+    fn put_variable(&mut self, open: usize, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.cursor_offset();
+        let rest = &self.content[at..];
+        // Inside `{{ab|c}}`: the whole name goes, up to the braces.
+        let end = rest.find("}}").filter(|i| !rest[..*i].contains(['{', '\n', ' '])).map(|i| at + i);
+        let (range, text) = match end {
+            Some(end) => (open..end + 2, format!("{name}}}}}")),
+            None => (open..at, format!("{name}}}}}")),
+        };
+        self.selected_range = range.clone();
+        self.replace_text_in_range(Some(self.range_to_utf16(&range)), &text, window, cx);
+        self.suggest = None;
     }
 
     fn cursor_offset(&self) -> usize {
@@ -678,6 +763,13 @@ impl EntityInputHandler for TextInput {
         self.marked_range.take();
         self.hover = None;
         self.editor = None;
+        // `{{` opens the list of names; typing on in the name keeps it open and narrows it.
+        let typed = typing_variable(&self.content, self.cursor_offset()).map(|(_, t)| t.is_empty());
+        self.suggest = match typed {
+            Some(true) => Some(0),
+            Some(false) => self.suggest.map(|_| 0),
+            None => None,
+        };
         cx.notify();
     }
 
@@ -979,7 +1071,12 @@ impl Render for TextInput {
         let focused = self.focus_handle.is_focused(window);
         div()
             .id(("text-input", cx.entity_id().as_u64() as usize))
-            .key_context(if self.multiline { "TextInput Multiline" } else { "TextInput" })
+            .key_context(match (self.multiline, self.suggest.is_some() && self.suggested().is_some_and(|(_, l)| !l.is_empty())) {
+                (true, true) => "TextInput Multiline Suggest",
+                (true, false) => "TextInput Multiline",
+                (false, true) => "TextInput Suggest",
+                (false, false) => "TextInput",
+            })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -998,6 +1095,11 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::line_up))
             .on_action(cx.listener(Self::line_down))
+            .on_action(cx.listener(Self::suggest_open))
+            .on_action(cx.listener(Self::suggest_up))
+            .on_action(cx.listener(Self::suggest_down))
+            .on_action(cx.listener(Self::suggest_accept))
+            .on_action(cx.listener(Self::suggest_close))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1068,6 +1170,64 @@ impl Render for TextInput {
                     .p_3().flex().flex_col().gap_2().rounded(px(8.)).bg(rgb(p.surface_card)).border_1().border_color(rgb(p.border)).shadow_lg().text_sm().child(value_box).child(footer);
                 deferred(anchored().position(*at + point(px(0.), px(18.))).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1)
             }))
+            .children(self.suggest_view(focused, p, cx))
+    }
+}
+
+impl TextInput {
+    /// The `{{name}}` list under the cursor: a scope badge and the name on each
+    /// row, and the picked row's value under its name, as Postman shows it.
+    fn suggest_view(&self, focused: bool, p: &ui::Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let picked = self.suggest.filter(|_| focused)?;
+        let (open, list) = self.suggested()?;
+        if list.is_empty() {
+            return None;
+        }
+        let (bounds, lines) = (self.last_bounds?, self.last_layout.as_ref()?);
+        let (row, x) = place(lines, to_display(&self.content, self.masked, open));
+        let at = point(bounds.left() + x, bounds.top() + px(LINE) * (row + 1) as f32);
+        let rows = list.into_iter().enumerate().map(|(i, (name, value, scope))| {
+            let letter: String = scope.chars().take(1).collect();
+            let badge = div().size(px(18.)).flex_none().rounded(px(4.)).bg(rgb(p.amber)).text_color(rgb(p.bg)).text_xs().font_weight(gpui::FontWeight::BOLD).flex().items_center().justify_center().child(letter);
+            let shown = if value.is_empty() { "(empty)".to_owned() } else { value.clone() };
+            let name = name.clone();
+            div()
+                .id(("variable-suggestion", i))
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .flex()
+                .flex_col()
+                .when(i == picked, |d| d.bg(rgb(p.selected)))
+                .hover(|d| d.bg(rgb(p.selected_soft)))
+                .cursor_pointer()
+                .child(div().flex().items_center().gap_2().child(badge).child(div().truncate().child(name.clone())))
+                .when(i == picked, |d| d.child(div().pl(px(26.)).text_xs().text_color(rgb(p.muted)).truncate().child(shown)))
+                // On the press, before the text box loses the focus.
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.put_variable(open, &name, window, cx);
+                }))
+        });
+        let list = div()
+            .id("variable-suggestions")
+            .occlude()
+            .track_scroll(&self.suggest_scroll)
+            .overflow_y_scroll()
+            .w(px(280.))
+            .max_h(px(260.))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(rgb(p.surface_card))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .text_sm()
+            .font_family(".SystemUIFont")
+            .children(rows);
+        Some(deferred(anchored().position(at + point(px(0.), px(4.))).snap_to_window_with_margin(px(8.)).child(list)).with_priority(2))
     }
 }
 
@@ -1106,6 +1266,18 @@ mod tests {
         // "ab cd" wrapped after "ab ", then "e".
         assert_eq!(numbers("ab cd\ne", &[0, 3, 6]), vec![Some(1), None, Some(2)]);
         assert_eq!(numbers("", &[0]), vec![Some(1)]);
+    }
+
+    #[test]
+    fn typing_after_braces_suggests_the_names_it_matches_starts_first() {
+        assert_eq!(typing_variable("a {{ba", 6), Some((4, "ba")));
+        assert_eq!(typing_variable("{{}}", 2), Some((2, "")));
+        assert_eq!(typing_variable("{{a}} b", 7), None);
+        assert_eq!(typing_variable("{{a b", 5), None);
+        let vars = Variables { values: ["customerId", "base_url", "url_base", "token", "$guid"].map(|k| (k.to_owned(), String::new(), "Dev".to_owned())).to_vec(), scope: String::new() };
+        let names = |t: &str| suggestions(&vars, t).into_iter().map(|(k, ..)| k.as_str()).collect::<Vec<_>>();
+        assert_eq!(names("BA"), ["base_url", "url_base"]);
+        assert_eq!(names(""), ["base_url", "customerId", "token", "url_base", "$guid"]);
     }
 
     #[test]
