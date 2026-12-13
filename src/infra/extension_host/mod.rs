@@ -186,7 +186,20 @@ impl http::Host for State {
         if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
-        http_send::send(request, &self.stop)
+        http_send::send(request, http_send::plain(), None, |_| false, &self.stop)
+    }
+
+    fn send_with(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::Response, String> {
+        let may = |url: &str| portix_extension::manifest::may_connect(&self.capabilities, url);
+        if !may(&request.url) {
+            return Err(format!("This extension may not connect to {}.", request.url));
+        }
+        let proxy = settings.proxy.trim();
+        if !proxy.is_empty() && !may(proxy) {
+            return Err(format!("This extension may not connect to the proxy {proxy}."));
+        }
+        let data = self.data.clone();
+        http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), &self.stop)
     }
 }
 

@@ -152,6 +152,35 @@ pub fn storage_set(file: &Path, key: &str, value: &str) -> Result<(), String> {
     store::write_atomic(file, &data)
 }
 
+/// The files the user chose for an extension with a `File` button, beside
+/// its settings: the only ones `http::send-with` reads. Never the
+/// extension's to write.
+fn picked_file(data_file: &Path) -> PathBuf {
+    data_file.with_extension("picked.json")
+}
+
+/// The most chosen files remembered; the oldest go first.
+const PICKED_MAX: usize = 500;
+
+/// Lets the extension whose settings are `data_file` send `path`.
+pub fn pick_allow(data_file: &Path, path: &Path) -> Result<(), String> {
+    let file = picked_file(data_file);
+    let mut list: Vec<PathBuf> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    list.retain(|p| p != path);
+    list.push(path.to_owned());
+    let over = list.len().saturating_sub(PICKED_MAX);
+    list.drain(..over);
+    if let Some(dir) = file.parent() {
+        ensure(dir)?;
+    }
+    store::write_atomic(&file, &list)
+}
+
+/// Whether the user chose `path` for that extension.
+pub fn picked(data_file: &Path, path: &Path) -> bool {
+    fs::read(picked_file(data_file)).ok().and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok()).is_some_and(|l| l.iter().any(|p| p == path))
+}
+
 /// Most bytes in one private file.
 pub const FILE_MAX: usize = 256 << 10;
 
@@ -215,6 +244,7 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     s.remove(id);
     save_state(root, &s)?;
     let _ = fs::remove_file(data_file(root, id));
+    let _ = fs::remove_file(picked_file(&data_file(root, id)));
     let _ = fs::remove_dir_all(files_dir(&data_file(root, id)));
     match fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -381,5 +411,18 @@ mod tests {
         assert!(!file.exists(), "uninstall removes the settings");
         assert!(!dir.exists(), "and the files");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_a_chosen_file_is_picked_and_uninstall_forgets_it() {
+        let root = dir("picked").join("extensions");
+        let data = data_file(&root, "api");
+        let chosen = Path::new("/somewhere/a.bin");
+        assert!(!picked(&data, chosen));
+        pick_allow(&data, chosen).unwrap();
+        pick_allow(&data, chosen).unwrap();
+        assert!(picked(&data, chosen) && !picked(&data, Path::new("/somewhere/b.bin")));
+        let _ = uninstall(&root, "api");
+        assert!(!picked(&data, chosen));
     }
 }

@@ -2519,6 +2519,11 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
+            // A path the extension gets may then be sent by it, and only such a path.
+            if !read && let Err(e) = extensions::pick_allow(&extensions::data_file(&root(), &k.0), &path) {
+                let _ = this.update(cx, |this, cx| this.toast("Could not keep the file chosen".into(), e, None, cx));
+                return;
+            }
             let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
             let _ = this.update(cx, |this, cx| match value {
                 Ok(value) => this.extension_call(k, Some((id, value)), cx),
