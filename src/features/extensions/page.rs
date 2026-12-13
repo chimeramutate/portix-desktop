@@ -23,8 +23,8 @@ use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
 /// A text box a page asks for: its form, its name, secret or not, the text
-/// it starts with, and (multiline, wrap, code).
-type Wanted = (String, String, bool, String, (bool, bool, bool));
+/// it starts with, and (multiline, wrap, code, bare).
+type Wanted = (String, String, bool, String, (bool, bool, bool, bool));
 
 /// (extension id, view id).
 pub type Key = (String, String);
@@ -158,6 +158,9 @@ pub struct Pages {
     prim_shown: HashSet<(Key, String, String)>,
     /// Views whose log has its find bar open.
     find_open: HashSet<Key>,
+    /// Where each box with a find key was last drawn: its page, its find event and the id of the first input in it.
+    // ponytail: a box no longer drawn keeps its place here; clear by frame if pages ever drop such boxes.
+    find_boxes: Rc<RefCell<Vec<primitives::FindBox>>>,
     /// What is picked in a log, from where the mouse was pressed to where it
     /// is, each as (line, byte in its message), and the view whose log is
     /// being dragged across.
@@ -632,15 +635,15 @@ impl Workspace {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, change, .. } => {
-                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code))));
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false))));
                             if let Some(event) = change {
                                 live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
                             }
                         }
                         Node::Pairs { id, rows, .. } => {
                             for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true }]).enumerate() {
-                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false)));
-                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), (false, false, false)));
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false)));
+                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), (false, false, false, false)));
                             }
                             live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect() }));
                         }
@@ -662,11 +665,11 @@ impl Workspace {
                 for id in prim_scrolls {
                     this.extensions.pages.prim_scrolls.entry((key.clone(), id)).or_default();
                 }
-                // A primitive input that was not on screen takes the focus with its text selected, as a find field opened with Cmd+F or a rename should.
-                let now: Vec<_> = wanted[first_input..].iter().map(|(form, name, _, value, _)| ((key.clone(), this.extensions.pages.scoped(&key, form), name.clone()), value.clone())).collect();
-                let fresh: Vec<_> = now.iter().filter(|(k, _)| !this.extensions.pages.prim_shown.contains(k)).cloned().collect();
+                // A primitive input that was not on screen takes the focus with its text selected, as a find field opened with Cmd+F or a rename should; a bare one, always there, does not.
+                let now: Vec<_> = wanted[first_input..].iter().map(|(form, name, _, value, flags)| ((key.clone(), this.extensions.pages.scoped(&key, form), name.clone()), value.clone(), flags.3)).collect();
+                let fresh: Vec<_> = now.iter().filter(|(k, _, bare)| !bare && !this.extensions.pages.prim_shown.contains(k)).map(|(k, v, _)| (k.clone(), v.clone())).collect();
                 this.extensions.pages.prim_shown.retain(|(k, ..)| *k != key);
-                this.extensions.pages.prim_shown.extend(now.into_iter().map(|(k, _)| k));
+                this.extensions.pages.prim_shown.extend(now.into_iter().map(|(k, ..)| k));
                 // Copy line on a cut line: the extension has sent it whole now.
                 if let (Ok(t), Some((at, open))) = (&tree, this.extensions.pages.pending_copy.clone())
                     && at == key
@@ -712,10 +715,10 @@ impl Workspace {
                         let _ = page.update(cx, |this, cx| this.extension_call(at.clone(), Some((event.clone(), value)), cx));
                     }) as crate::ui::text_input::EditVariable
                 });
-                for (form, name, secret, value, (multiline, wrap, code)) in wanted {
+                for (form, name, secret, value, (multiline, wrap, code, bare)) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code));
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).bare(bare));
                         // Typing in a live form sends its fields once the typing stops.
                         let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
                         cx.observe(&input, move |this, input, cx| {
@@ -2441,8 +2444,10 @@ impl Workspace {
     }
 
     /// Empties and hides a log's find bar (Esc or its ×).
-    fn close_log_find(&mut self, key: &Key, cx: &mut Context<Self>) {
+    fn close_log_find(&mut self, key: &Key, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.extensions.pages.find_open.remove(key);
+        // The field goes away: the focus goes back to the window, so Cmd+F and the other keys still work.
+        window.focus(&self.root_focus);
         if let Some(i) = self.extensions.pages.search(key, LOG) {
             i.update(cx, |i, cx| {
                 i.clear();
@@ -2456,7 +2461,7 @@ impl Workspace {
     pub(crate) fn find_in_extension(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
         // A page built from primitives says itself what Cmd+F does.
-        if self.primitive_find(&key, cx) {
+        if self.primitive_find(&key, window, cx) {
             return;
         }
         self.open_log_find(&key, window, cx);
@@ -2591,7 +2596,7 @@ impl Workspace {
                     .key_context("FindBar")
                     .on_action(cx.listener(move |this, _: &FindNext, _, cx| this.log_step(&k1, true, cx)))
                     .on_action(cx.listener(move |this, _: &FindPrev, _, cx| this.log_step(&k2, false, cx)))
-                    .on_action(cx.listener(move |this, _: &FindClose, _, cx| this.close_log_find(&k3, cx)))
+                    .on_action(cx.listener(move |this, _: &FindClose, window, cx| this.close_log_find(&k3, window, cx)))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2623,7 +2628,7 @@ impl Workspace {
                                 this.extensions.pages.found.remove(&k_only);
                                 cx.notify();
                             })))
-                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{2715}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.close_log_find(&k_close, cx))))
+                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{2715}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_log_find(&k_close, window, cx))))
                     })
             }))
         } else {

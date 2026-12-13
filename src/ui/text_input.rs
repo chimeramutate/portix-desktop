@@ -44,6 +44,8 @@ pub struct TextInput {
     wrap: bool,
     /// Drawn as code: a fixed-width font, line numbers, the cursor's line lit.
     code: bool,
+    /// No border or background: a box around it draws them.
+    bare: bool,
     is_selecting: bool,
     /// The characters typing or pasting may add; the rest are dropped.
     allow: fn(char) -> bool,
@@ -264,6 +266,7 @@ impl TextInput {
             multiline: false,
             wrap: false,
             code: false,
+            bare: false,
             variables: None,
             hover: None,
             edit: None,
@@ -333,6 +336,12 @@ impl TextInput {
     /// With `multiline`: a fixed-width font, line numbers and the cursor's line lit.
     pub fn code(mut self, on: bool) -> Self {
         self.code = on;
+        self
+    }
+
+    /// No border or background of its own, for a field inside a box that draws them.
+    pub fn bare(mut self, on: bool) -> Self {
+        self.bare = on;
         self
     }
 
@@ -1108,10 +1117,10 @@ impl Render for TextInput {
             .relative()
             // 32 tall, like a button beside it; the text sits 5 from the top.
             .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, MAX_LINES) as f32 + 12. } else { 32. }))
-            .rounded(px(6.))
+            // Bare keeps the border's width, unseen, so its text sits where a framed one's does.
             .border_1()
-            .border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER }))
-            .bg(rgb(p.surface_dark))
+            .when(self.bare, |d| d.border_color(gpui::transparent_black()))
+            .when(!self.bare, |d| d.rounded(px(6.)).border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER })).bg(rgb(p.surface_dark)))
             .text_sm()
             .when(self.code && self.multiline, |d| d.font_family(crate::ui::MONO))
             .line_height(px(20.))
