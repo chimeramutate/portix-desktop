@@ -121,6 +121,10 @@ pub struct Pages {
     pane_ratio: HashMap<Key, f32>,
     /// The same, for panes stacked with `below`: the top pane's share of the height.
     pane_ratio_below: HashMap<Key, f32>,
+    /// Each tab strip's scroll and the tab it last brought into view, by view and tabs id.
+    tab_scroll: RefCell<HashMap<(Key, String), TabScroll>>,
+    /// Each `aside` panel's width, by view and aside id.
+    aside_width: HashMap<(Key, String), f32>,
     /// A `panes` grip being dragged: its view, and where it would go (true for below) once known.
     docking: Option<(Key, Option<bool>)>,
     /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
@@ -184,7 +188,7 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     f(node);
     match node {
         Node::Column { children } | Node::Row { children } | Node::Box { children, .. } | Node::Scroll { children, .. } => children.iter().for_each(|c| each(c, f)),
-        Node::Split { side: a, main: b } | Node::Panes { left: a, right: b, .. } => a.iter().chain(b).for_each(|c| each(c, f)),
+        Node::Split { side: a, main: b } | Node::Panes { left: a, right: b, .. } | Node::Aside { main: a, side: b, .. } => a.iter().chain(b).for_each(|c| each(c, f)),
         Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
@@ -238,6 +242,25 @@ impl Render for DraggedConsole {
     }
 }
 
+/// A tab strip's scroll, and the tab it last brought into view.
+type TabScroll = (gpui::ScrollHandle, Option<String>);
+
+/// An `aside` panel's edge, while it is dragged: its view and aside id.
+#[derive(Clone)]
+struct DraggedAside(Key, String);
+
+impl Render for DraggedAside {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The width of an `aside` panel whose edge is `at` px from the right of a
+/// row `width` wide: 260 px at least, and 320 px left for the page.
+fn aside_width(at: f32, width: f32) -> f32 {
+    at.min(width - 320.).max(260.)
+}
+
 /// A `panes` second pane's grip, while it is dragged to the right or the bottom.
 #[derive(Clone)]
 struct DraggedDock(Key);
@@ -267,7 +290,7 @@ impl Render for DraggedPane {
 /// Whether `nodes` hold a log or viewer, or panes, which fill the height they get.
 fn fills(nodes: &[Node]) -> bool {
     let mut found = false;
-    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. })));
+    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. })));
     found
 }
 
@@ -1662,6 +1685,7 @@ impl Workspace {
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), p, cx).into_any_element(),
             Node::Panes { left, right, below, movable } => self.panes(key, left, right, *below, movable.as_deref(), p, cx).into_any_element(),
+            Node::Aside { id, main, side, open, toggle, tip } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
@@ -2226,6 +2250,59 @@ impl Workspace {
             .children(zone)
     }
 
+    /// `main` with `side` in a panel at the right whose left edge is dragged to
+    /// size it. Shut, only a thin edge at the right shows; dragging it left
+    /// opens the panel, and dragging the panel's edge to the right shuts it.
+    #[allow(clippy::too_many_arguments)]
+    fn aside(&self, key: &Key, id: &str, main: &[Node], side: &[Node], open: bool, toggle: Option<&str>, tip: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let width = self.extensions.pages.aside_width.get(&(key.clone(), id.to_owned())).copied().unwrap_or(380.);
+        let (k, aid, toggle) = (key.clone(), id.to_owned(), toggle.map(str::to_owned));
+        let edge = div()
+            .id(gpui::SharedString::from(format!("x-{}-aside-{id}-edge", key.1)))
+            .flex_none()
+            .h_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_drag(DraggedAside(key.clone(), id.to_owned()), |d, _, _, cx| cx.new(|_| d.clone()));
+        let edge = if open {
+            edge.w(px(13.)).flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(p.border)))
+        } else {
+            // Shut: a grip at the right edge, brighter under the pointer.
+            edge.w(px(10.)).ml_1().flex().items_center().justify_center().group("aside-edge").tooltip(portix_ui::tooltip(tip.map_or("Drag to the left to open".into(), |t| format!("Drag to the left for {t}")).into())).child(
+                div().w(px(4.)).h(px(40.)).rounded(px(2.)).bg(rgb(p.border)).group_hover("aside-edge", |h| h.bg(rgb(p.muted))),
+            )
+        };
+        let main_col = self.pane_column(key, &format!("aside-{id}-main"), main, false, p, cx).flex_1().min_w_0();
+        div()
+            .id(gpui::SharedString::from(format!("x-{}-aside-{id}", key.1)))
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedAside>, _, cx| {
+                let d = e.drag(cx);
+                if d.0 != k || d.1 != aid {
+                    return;
+                }
+                let row = f32::from(e.bounds.size.width);
+                let at = f32::from(e.bounds.origin.x + e.bounds.size.width - e.event.position.x);
+                // Near the right edge it shuts; pulled past it, it opens.
+                let wanted = if open { at >= 120. } else { at > 160. };
+                if wanted {
+                    this.extensions.pages.aside_width.insert((k.clone(), aid.clone()), aside_width(at, row));
+                }
+                if wanted != open
+                    && let Some(t) = &toggle
+                {
+                    this.extension_call(k.clone(), Some((t.clone(), if wanted { "open" } else { "shut" }.into())), cx);
+                }
+                cx.notify();
+            }))
+            .child(main_col)
+            .child(edge)
+            .when(open, |d| d.child(self.pane_column(key, &format!("aside-{id}-side"), side, false, p, cx).flex_none().w(px(width))))
+    }
+
     /// One side of `panes`: it scrolls, or a log in it fills its height.
     fn pane_column(&self, key: &Key, side: &str, nodes: &[Node], below: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let column = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}", key.1))).min_h_0().flex().flex_col().gap_3();
@@ -2351,14 +2428,28 @@ impl Workspace {
     /// A strip of tabs: the selected one underlined in the accent, each with
     /// a × when closable, and a + at the end when the extension adds tabs.
     #[allow(clippy::too_many_arguments)]
-    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
-        let strip = div().flex().items_end().border_b_1().border_color(rgb(p.border)).children(tabs.iter().enumerate().map(|(ix, t)| {
+        // More tabs than fit scroll sideways, each keeping its width; a tab
+        // newly picked or opened is scrolled into view.
+        let handle = {
+            let mut all = self.extensions.pages.tab_scroll.borrow_mut();
+            let (handle, shown) = all.entry((key.clone(), id.to_owned())).or_default();
+            if shown.as_deref() != selected {
+                *shown = selected.map(str::to_owned);
+                if let Some(ix) = tabs.iter().position(|t| Some(t.id.as_str()) == selected) {
+                    handle.scroll_to_item(ix);
+                }
+            }
+            handle.clone()
+        };
+        let strip = div().id(gpui::SharedString::from(format!("x-{}-{id}-strip", key.1))).min_w_0().overflow_x_scroll().track_scroll(&handle).flex().items_end().children(tabs.iter().enumerate().map(|(ix, t)| {
             let on = selected == Some(t.id.as_str());
             let text = p.text;
             div()
                 .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
                 .tab_index(0)
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2388,11 +2479,14 @@ impl Workspace {
                 })
                 .on_click(event(id.to_owned(), t.id.clone(), key.clone()))
         }));
+        // The + stays in view after the tabs, however many there are.
+        let bar = div().id(gpui::SharedString::from(format!("x-{}-{id}-bar", key.1))).flex().items_end().border_b_1().border_color(rgb(p.border)).child(strip);
         match add {
-            Some(tip) => strip.child(
+            Some(tip) => bar.child(
                 div()
                     .id(gpui::SharedString::from(format!("x-{}-{id}-add", key.1)))
                     .tab_index(0)
+                    .flex_none()
                     .px_3()
                     .py(px(6.))
                     .cursor_pointer()
@@ -2403,7 +2497,7 @@ impl Workspace {
                     .child("+")
                     .on_click(event(format!("{id}-add"), String::new(), key.clone())),
             ),
-            None => strip,
+            None => bar,
         }
     }
 
@@ -3180,6 +3274,13 @@ mod tests {
         assert_eq!(pane_split_min(0.05, 600., 120.), 120.);
         assert_eq!(pane_split_min(0.95, 600., 120.), 480.);
         assert_eq!(pane_split_min(0.5, 200., 120.), 100.);
+    }
+
+    #[test]
+    fn an_aside_keeps_260_and_leaves_the_page_320() {
+        assert_eq!(aside_width(400., 1200.), 400.);
+        assert_eq!(aside_width(100., 1200.), 260.);
+        assert_eq!(aside_width(1100., 1200.), 880.);
     }
 
     #[test]

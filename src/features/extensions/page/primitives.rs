@@ -174,7 +174,8 @@ impl Workspace {
                 });
                 let keys: Vec<Keystroke> = keys.clone();
                 let kk = key.clone();
-                d.when(pressable, |d| d.tab_index(0).cursor_pointer())
+                let d = d
+                    .when(pressable, |d| d.tab_index(0).cursor_pointer())
                     .when_some(tip.clone(), |d, t| d.tooltip(portix_ui::tooltip(t.into())))
                     .when(pressable, |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -208,8 +209,10 @@ impl Workspace {
                                 this.extension_call(kk.clone(), Some((k.event.clone(), String::new())), cx);
                             }
                         }))
-                    })
-                    .into_any_element()
+                    });
+                // Floating over the page, as a dialog does: nothing under it takes the click. Not
+                // deferred, so a select inside it can still open its own list over it.
+                d.when(style.float, |d| d.occlude()).into_any_element()
             }
             Node::Label { text, style, marks } => {
                 let d = styled(div(), style, p);
