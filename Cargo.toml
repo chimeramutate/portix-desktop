@@ -22,7 +22,7 @@ serde_json = "1"
 # Extension manifests are TOML, as in Zed; already in the lock through another crate.
 toml = "0.8"
 # The extension rules, shared with the portix-extension tool so both check the same way.
-portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "74cdcff1e5a197b946a581b3757b8aebf2ffc3ff" }
+portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "382095798bd3e9bc40425f10302c186f03455ca0" }
 # Runs extensions' code: WebAssembly components, sandboxed.
 wasmtime = "=48.0.7"
 wasmtime-wasi = "=48.0.7"
