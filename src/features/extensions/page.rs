@@ -688,13 +688,19 @@ impl Workspace {
                     let sid = this.extensions.pages.scoped(&key, &form);
                     this.extensions.pages.live.insert((key.clone(), sid), l);
                 }
-                // A `variables` node: the page's text boxes mark `{{name}}` against it.
-                let (mut variables, mut variable_change) = (None, None);
+                // `variables` nodes: the page's text boxes mark `{{name}}` against
+                // them, a later node's value over an earlier one's of the same name.
+                let (mut variables, mut variable_change) = (None::<(Vec<(String, String, String)>, String)>, None);
                 if let Ok(t) = &tree {
                     each(t, &mut |n| {
                         if let Node::Variables { values, scope, change } = n {
-                            variables = Some((values.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect::<Vec<_>>(), scope.clone()));
-                            variable_change = change.clone();
+                            // A name with no value is said to be missing from the first.
+                            let all = &mut variables.get_or_insert_with(|| (Vec::new(), scope.clone())).0;
+                            for v in values.iter().filter(|v| v.on) {
+                                all.retain(|(k, ..)| *k != v.key);
+                                all.push((v.key.clone(), v.value.clone(), scope.clone()));
+                            }
+                            variable_change = change.clone().or(variable_change.take());
                         }
                     });
                 }
@@ -823,7 +829,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -833,7 +839,7 @@ impl Workspace {
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
-            return self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
@@ -851,7 +857,7 @@ impl Workspace {
             }
             None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
         };
-        self.header(&label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
+        self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
     }
 
     /// The page's question, if it asks one, in a dialog over the whole page.
@@ -880,7 +886,8 @@ impl Workspace {
         div().id("ext-connect").overflow_y_scroll().flex().items_center().justify_center().p_4().child(card)
     }
 
-    fn header(&self, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    fn header(&self, key: &Key, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let ext = key.0.clone();
         div().children(self.host_key_bar(p, cx)).child(
             div()
                 .p_5()
@@ -889,7 +896,14 @@ impl Workspace {
                 .items_center()
                 .gap_2()
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-                .when(busy, |d| d.child(div().flex().items_center().gap_1p5().text_xs().text_color(rgb(p.muted)).child(crate::features::ssh::connecting::spinner("ext-busy", 12., p.muted)).child("Loading\u{2026}")))
+                .when(busy, |d| d.child(div().flex().items_center().gap_1p5().text_xs().text_color(rgb(p.muted)).child(crate::features::ssh::connecting::spinner("ext-busy", 12., p.muted)).child("Loading\u{2026}").child(
+                    // Gives up the request it waits on, e.g. an HTTP call to a host that does not answer.
+                    div().id("ext-cancel").px_1p5().rounded_sm().cursor_pointer().hover(|d| d.bg(rgb(p.selected_soft)).text_color(rgb(p.text))).child("Cancel").on_click(cx.listener(move |this, _, _, _| {
+                        if let Some(r) = this.extensions.pages.runners.get(&ext) {
+                            r.cancel();
+                        }
+                    })),
+                )))
                 .child(div().flex_1())
                 .children(self.console_button(p, cx)),
         )

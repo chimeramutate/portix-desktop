@@ -88,6 +88,10 @@ pub enum Glyph {
     FilterList,
     Search,
     Close,
+    /// Two arrows passing, as Postman marks a request.
+    SyncAlt,
+    Folder,
+    Layers,
 }
 
 impl Glyph {
@@ -113,6 +117,9 @@ impl Glyph {
             "filter_list" => Glyph::FilterList,
             "search" => Glyph::Search,
             "close" => Glyph::Close,
+            "sync_alt" => Glyph::SyncAlt,
+            "folder" => Glyph::Folder,
+            "layers" => Glyph::Layers,
             _ => return None,
         })
     }
@@ -141,6 +148,9 @@ impl Glyph {
             Glyph::ArrowDropDown => r#"<path d="M7 10l5 5 5-5z"/>"#,
             Glyph::ArrowDropUp => r#"<path d="M7 14l5-5 5 5z"/>"#,
             Glyph::ArrowRight => r#"<path d="M10 17l5-5-5-5v10z"/>"#,
+            Glyph::SyncAlt => r#"<path d="M22 8l-4-4v3H3v2h15v3l4-4zM2 16l4 4v-3h15v-2H6v-3l-4 4z"/>"#,
+            Glyph::Folder => r#"<path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z"/>"#,
+            Glyph::Layers => r#"<path d="M11.99 18.54l-7.37-5.73L3 14.07l9 7 9-7-1.63-1.27-7.38 5.74zM12 16l7.36-5.73L21 9l-9-7-9 7 1.63 1.27L12 16z"/>"#,
             Glyph::Refresh => r#"<path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>"#,
             Glyph::ToTop => r#"<path d="M8 11h3v10h2V11h3l-4-4-4 4zM4 3v2h16V3H4z"/>"#,
             Glyph::ToBottom => r#"<path d="M16 13h-3V3h-2v10H8l4 4 4-4zM4 19v2h16v-2H4z"/>"#,

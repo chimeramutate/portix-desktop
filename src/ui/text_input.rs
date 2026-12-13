@@ -63,10 +63,11 @@ pub struct TextInput {
 /// Saves a variable's value edited in its card: (name, value).
 pub type EditVariable = Rc<dyn Fn(String, String, &mut App)>;
 
-/// What `{{name}}` is checked against: (name, value) pairs and where they live, such as Collection.
+/// What `{{name}}` is checked against: name, value and where it lives, such
+/// as Collection; `scope` is where a name with no value would go.
 #[derive(PartialEq)]
 pub struct Variables {
-    pub values: Vec<(String, String)>,
+    pub values: Vec<(String, String, String)>,
     pub scope: String,
 }
 
@@ -489,7 +490,7 @@ impl TextInput {
         let hover = self.variables.as_ref().filter(|_| over && !self.masked && !self.is_selecting).and_then(|vars| {
             let at = self.index_for_mouse_position(event.position);
             let (_, name) = variable_spans(&self.content).into_iter().find(|(r, _)| r.start <= at && at < r.end)?;
-            Some((name.to_owned(), vars.values.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())))
+            Some((name.to_owned(), vars.values.iter().find(|(k, ..)| k == name).map(|(_, v, _)| v.clone())))
         });
         let Some((name, value)) = hover else {
             // Off the name: the card waits a moment, for the pointer on its way to it.
@@ -826,7 +827,7 @@ impl Element for TextElement {
             let mut runs = Vec::new();
             let mut at_byte = 0;
             for (range, name) in variable_spans(&shown) {
-                let known = vars.values.iter().any(|(k, _)| k == name);
+                let known = vars.values.iter().any(|(k, ..)| k == name);
                 runs.push(TextRun { len: range.start - at_byte, ..run.clone() });
                 runs.push(TextRun { len: range.len(), color: rgb(if known { p.accent } else { p.danger }).into(), ..run.clone() });
                 at_byte = range.end;
@@ -1022,7 +1023,7 @@ impl Render for TextInput {
             .child(TextElement { input: cx.entity() })
             .children(self.hover.as_ref().map(|(name, value, at)| {
                 // As Postman shows a variable: its value in a box, where it lives below.
-                let scope = self.variables.as_ref().map_or("", |v| v.scope.as_str());
+                let scope = self.variables.as_ref().map_or("", |v| v.values.iter().find(|(k, ..)| k == name).map_or(v.scope.as_str(), |(.., s)| s.as_str()));
                 let value_box = match (&self.editor, value) {
                     (Some((editor, _)), _) => div().flex().flex_col().child(editor.clone()),
                     (None, value) => {

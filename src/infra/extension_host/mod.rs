@@ -13,6 +13,7 @@ pub mod ssh_exec;
 
 use std::path::PathBuf;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use portix_extension::manifest::{Capability, may_run, may_run_ssh};
@@ -78,6 +79,8 @@ struct State {
     limits: StoreLimits,
     capabilities: Vec<Capability>,
     log: Arc<Mutex<Console>>,
+    /// Set by Cancel: the HTTP request in flight gives up.
+    stop: Arc<AtomicBool>,
     /// Where its `storage` settings live.
     data: PathBuf,
     /// Which SSH profiles it may use: those that allow this id.
@@ -183,7 +186,7 @@ impl http::Host for State {
         if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
-        http_send::send(request)
+        http_send::send(request, &self.stop)
     }
 }
 
@@ -278,7 +281,7 @@ struct Loaded {
     bindings: Extension,
 }
 
-fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path, profiles: &std::path::Path, log: Arc<Mutex<Console>>) -> Result<Loaded, String> {
+fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path::Path, profiles: &std::path::Path, log: Arc<Mutex<Console>>, stop: Arc<AtomicBool>) -> Result<Loaded, String> {
     let bytes = std::fs::read(wasm).map_err(|e| format!("Could not read {}: {e}", wasm.display()))?;
     let component = Component::new(engine(), &bytes).map_err(|e| format!("extension.wasm is not a Portix extension component: {e}"))?;
     let mut linker = Linker::<State>::new(engine());
@@ -291,6 +294,7 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         limits: StoreLimitsBuilder::new().memory_size(MEMORY).instances(16).build(),
         capabilities: capabilities.to_vec(),
         log,
+        stop,
         data: data.to_path_buf(),
         id: id.to_owned(),
         profiles: profiles.to_path_buf(),
@@ -321,6 +325,7 @@ enum Job {
 pub struct Runner {
     jobs: mpsc::Sender<Job>,
     pub console: Arc<Mutex<Console>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Runner {
@@ -332,11 +337,13 @@ impl Runner {
         let ext = id.to_owned();
         let console = Arc::new(Mutex::new(Console::default()));
         let log = console.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let _ = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
             let mut loaded: Option<Loaded> = None;
             for job in rx {
                 if loaded.is_none() {
-                    match load(&ext, &wasm, &capabilities, &data, &profiles, log.clone()) {
+                    match load(&ext, &wasm, &capabilities, &data, &profiles, log.clone(), stopped.clone()) {
                         Ok(l) => loaded = Some(l),
                         Err(e) => {
                             log.lock().unwrap().push(true, &e);
@@ -350,6 +357,8 @@ impl Runner {
                 }
                 let Some(l) = loaded.as_mut() else { continue };
                 let _ = l.store.set_fuel(FUEL);
+                // A Cancel before this call is not for it.
+                stopped.store(false, Ordering::SeqCst);
                 let failed = match job {
                     Job::Render(view, reply) => {
                         let r = l.bindings.call_render(&mut l.store, &view).map_err(trap);
@@ -371,7 +380,12 @@ impl Runner {
                 }
             }
         });
-        Runner { jobs, console }
+        Runner { jobs, console, stop }
+    }
+
+    /// Gives up the HTTP request the extension is waiting on.
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     pub fn render(&self, view: &str) -> oneshot::Receiver<Result<String, String>> {
