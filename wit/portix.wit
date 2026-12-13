@@ -89,6 +89,40 @@ interface http {
 
     /// The answer, or why there is none (no connection, a timeout after 30 s).
     send: func(request: request) -> result<response, string>;
+
+    /// How `send-with` sends.
+    record settings {
+        /// How long to wait for the whole answer; 0 waits 30 s, and at most 600000 (10 minutes).
+        timeout-ms: u32,
+        /// False hands back a 3xx answer as it is, with its Location and Set-Cookie.
+        follow-redirects: bool,
+        /// False accepts any certificate, for a server with its own; the answer is no safer than plain HTTP.
+        verify-tls: bool,
+        /// An http:// or https:// proxy, host and port; empty sends direct. It needs a
+        /// `network` capability for its address, as the request's url does.
+        proxy: string,
+    }
+
+    /// A field of a multipart/form-data body.
+    record part {
+        name: string,
+        /// The text sent, or with `file` the path of a file.
+        value: string,
+        file: bool,
+    }
+
+    /// A body in place of the request's text one. A file is sent only if the
+    /// user chose it for this extension with a `File` button (without `read`);
+    /// any other path is refused. A file may be at most 100 MB.
+    variant payload {
+        /// multipart/form-data, its boundary in the Content-Type Portix sets.
+        parts(list<part>),
+        /// A file's bytes, as they are.
+        file(string),
+    }
+
+    /// `send` with settings, and a body of form parts or a file.
+    send-with: func(request: request, settings: settings, payload: option<payload>) -> result<response, string>;
 }
 
 /// The user's SSH profiles that the user allowed this extension to use, in

@@ -4,17 +4,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::http::{Header, Request, Response};
+use super::http::{Header, Part, Payload, Request, Response, Settings};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest `send-with` waits.
+const TIMEOUT_MAX: u32 = 600_000;
+/// The largest file sent.
+const FILE_MAX: u64 = 100 << 20;
 /// The most of an answer's body read.
 const BODY_MAX: u64 = 10 << 20;
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
-/// `stop` set while it waits gives up on the answer; the request itself runs out on its own.
-pub fn send(request: Request, stop: &AtomicBool) -> Result<Response, String> {
+/// `send`'s settings: 30 s, redirects followed, certificates checked, no proxy.
+pub fn plain() -> Settings {
+    Settings { timeout_ms: 0, follow_redirects: true, verify_tls: true, proxy: String::new() }
+}
+
+/// `stop` set while it waits gives up on the answer; the request itself runs
+/// out on its own. `allowed` says whether a file may be read for the body.
+pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, stop: &AtomicBool) -> Result<Response, String> {
+    let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || drop(tx.send(send_now(request))));
+    std::thread::spawn(move || drop(tx.send(send_now(request, settings, body))));
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(answer) => return answer,
@@ -25,21 +36,83 @@ pub fn send(request: Request, stop: &AtomicBool) -> Result<Response, String> {
     }
 }
 
-fn send_now(request: Request) -> Result<Response, String> {
+/// The bytes sent, and the Content-Type they need when the request names none.
+type Body = (Vec<u8>, Option<String>);
+
+fn body(request: &Request, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool) -> Result<Body, String> {
+    let read = |path: &str| -> Result<(Vec<u8>, String), String> {
+        let path = std::path::Path::new(path);
+        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        if !allowed(path) {
+            return Err(format!("Choose {name} again: Portix sends only files you chose for this extension."));
+        }
+        let size = std::fs::metadata(path).map_err(|_| format!("{name} is not there any more."))?.len();
+        if size > FILE_MAX {
+            return Err(format!("{name} is larger than {} MB.", FILE_MAX >> 20));
+        }
+        Ok((std::fs::read(path).map_err(|e| format!("Could not read {name}: {e}"))?, name))
+    };
+    match payload {
+        None => Ok((request.body.clone().into_bytes(), None)),
+        Some(Payload::File(path)) => Ok((read(&path)?.0, Some("application/octet-stream".into()))),
+        Some(Payload::Parts(parts)) => {
+            let boundary = format!("----PortixBoundary{:016x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
+            let mut out = Vec::new();
+            for Part { name, value, file } in parts {
+                let name = name.replace(['"', '\r', '\n'], "");
+                out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                if file {
+                    let (bytes, file_name) = read(&value)?;
+                    let file_name = file_name.replace(['"', '\r', '\n'], "");
+                    out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+                    out.extend_from_slice(&bytes);
+                } else {
+                    out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}").as_bytes());
+                }
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            Ok((out, Some(format!("multipart/form-data; boundary={boundary}"))))
+        }
+    }
+}
+
+fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<Response, String> {
     let method = request.method.trim().to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err(format!("{method} is not a method Portix sends."));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(TIMEOUT)).build().into();
+    let timeout = match settings.timeout_ms {
+        0 => TIMEOUT,
+        ms => Duration::from_millis(ms.min(TIMEOUT_MAX).into()),
+    };
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout));
+    if !settings.follow_redirects {
+        config = config.max_redirects(0).max_redirects_will_error(false);
+    }
+    if !settings.verify_tls {
+        config = config.tls_config(ureq::tls::TlsConfig::builder().disable_verification(true).build());
+    }
+    if !settings.proxy.trim().is_empty() {
+        config = config.proxy(Some(ureq::Proxy::new(settings.proxy.trim()).map_err(|_| format!("{} is not a proxy address.", settings.proxy.trim()))?));
+    }
+    let agent: ureq::Agent = config.build().into();
     let mut builder = ureq::http::Request::builder().method(method.as_str()).uri(request.url.trim());
-    for h in &request.headers {
+    // A multipart body's boundary is ours: its Content-Type goes over the request's.
+    let multipart = kind.as_deref().is_some_and(|k| k.starts_with("multipart/"));
+    let named = request.headers.iter().any(|h| h.name.trim().eq_ignore_ascii_case("content-type"));
+    for h in request.headers.iter().filter(|h| !(multipart && h.name.trim().eq_ignore_ascii_case("content-type"))) {
         builder = builder.header(h.name.trim(), h.value.trim());
     }
+    if let Some(kind) = kind.filter(|_| multipart || !named) {
+        builder = builder.header("Content-Type", kind);
+    }
     let started = Instant::now();
-    let answer = if request.body.is_empty() {
+    let said = |e: &ureq::Error| said(e, timeout);
+    let answer = if body.is_empty() {
         builder.body(()).map_err(|e| e.to_string()).and_then(|r| agent.run(r).map_err(|e| said(&e)))
     } else {
-        builder.body(request.body).map_err(|e| e.to_string()).and_then(|r| agent.run(r).map_err(|e| said(&e)))
+        builder.body(body).map_err(|e| e.to_string()).and_then(|r| agent.run(r).map_err(|e| said(&e)))
     };
     let mut answer = answer?;
     let headers = answer.headers().iter().map(|(name, value)| Header { name: name.to_string(), value: String::from_utf8_lossy(value.as_bytes()).into_owned() }).collect();
@@ -50,11 +123,13 @@ fn send_now(request: Request) -> Result<Response, String> {
 }
 
 /// Why there is no answer, in words a person can act on.
-fn said(e: &ureq::Error) -> String {
+fn said(e: &ureq::Error, timeout: Duration) -> String {
     match e {
-        ureq::Error::Timeout(_) => format!("No answer within {} s.", TIMEOUT.as_secs()),
+        ureq::Error::Timeout(_) if timeout.as_millis().is_multiple_of(1000) => format!("No answer within {} s.", timeout.as_secs()),
+        ureq::Error::Timeout(_) => format!("No answer within {} ms.", timeout.as_millis()),
         ureq::Error::HostNotFound => "That host was not found.".into(),
         ureq::Error::ConnectionFailed => "Could not connect to that address.".into(),
+        ureq::Error::ConnectProxyFailed(why) => format!("The proxy would not connect to the address: {why}."),
         ureq::Error::BodyExceedsLimit(_) => format!("The answer is larger than {} MB.", BODY_MAX >> 20),
         e => e.to_string(),
     }
@@ -82,7 +157,8 @@ mod tests {
         });
 
         let headers = vec![Header { name: "X-Token".into(), value: "abc".into() }];
-        let answer = send_now(Request { method: "post".into(), url: format!("http://127.0.0.1:{port}/users?id=1"), headers, body: "{\"a\":1}".into() }).unwrap();
+        let r = Request { method: "post".into(), url: format!("http://127.0.0.1:{port}/users?id=1"), headers, body: "{\"a\":1}".into() };
+        let answer = send_now(r, plain(), (b"{\"a\":1}".to_vec(), None)).unwrap();
 
         let seen = server.join().unwrap().to_ascii_lowercase();
         assert!(seen.starts_with("post /users?id=1 http/1.1"), "{seen}");
@@ -103,7 +179,7 @@ mod tests {
             s.store(true, Ordering::SeqCst);
         });
         let started = Instant::now();
-        let answer = send(Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() }, &stop);
+        let answer = send(Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() }, plain(), None, |_| false, &stop);
         assert_eq!(answer.unwrap_err(), "Cancelled.");
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(listener);
@@ -111,6 +187,45 @@ mod tests {
 
     #[test]
     fn a_method_outside_the_list_is_refused() {
-        assert!(send_now(Request { method: "TRACE".into(), url: "http://127.0.0.1:1/".into(), headers: vec![], body: String::new() }).is_err());
+        assert!(send_now(Request { method: "TRACE".into(), url: "http://127.0.0.1:1/".into(), headers: vec![], body: String::new() }, plain(), (vec![], None)).is_err());
+    }
+
+    #[test]
+    fn parts_carry_text_and_a_chosen_file_and_refuse_any_other() {
+        let dir = std::env::temp_dir().join(format!("portix-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, [0u8, 1, 2]).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let r = Request { method: "POST".into(), url: String::new(), headers: vec![], body: String::new() };
+        let parts = || Some(Payload::Parts(vec![Part { name: "note".into(), value: "hi".into(), file: false }, Part { name: "up".into(), value: path.clone(), file: true }]));
+        let (bytes, kind) = body(&r, parts(), |p| p == file).unwrap();
+        let kind = kind.unwrap();
+        let boundary = kind.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("name=\"note\"\r\n\r\nhi\r\n"), "{text}");
+        assert!(text.contains("name=\"up\"; filename=\"a.bin\""), "{text}");
+        assert!(bytes.windows(3).any(|w| w == [0, 1, 2]));
+        assert!(text.ends_with(&format!("--{boundary}--\r\n")));
+        assert!(body(&r, parts(), |_| false).unwrap_err().starts_with("Choose a.bin again"));
+        assert_eq!(body(&r, Some(Payload::File(path.clone())), |p| p == file).unwrap().0, vec![0, 1, 2]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_redirect_not_followed_is_the_answer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).unwrap();
+            socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: s=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let settings = Settings { follow_redirects: false, timeout_ms: 2000, ..plain() };
+        let r = Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() };
+        let answer = send_now(r, settings, (vec![], None)).unwrap();
+        assert_eq!(answer.status, 302);
+        assert!(answer.headers.iter().any(|h| h.name == "set-cookie" && h.value == "s=1"));
     }
 }
