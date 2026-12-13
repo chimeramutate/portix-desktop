@@ -13,52 +13,69 @@ fn check(id: &str) -> Result<(), String> {
 
 /// Errors never carry the secret; a missing item is `Ok(None)`.
 pub fn read_password(id: &str) -> Result<Option<String>, String> {
-    check(id)?;
-    if crate::infra::ssh::backend::on() {
-        return Ok(crate::infra::ssh::backend::secret(id));
-    }
-    platform::read(id)
+    read(SERVICE, id)
 }
 
 pub fn save_password(id: &str, secret: &str) -> Result<(), String> {
-    check(id)?;
-    if crate::infra::ssh::backend::on() {
-        return Ok(crate::infra::ssh::backend::save_secret(id, secret));
-    }
-    platform::save(id, secret)
+    save(SERVICE, id, secret)
 }
 
 /// A missing item is `Ok`: there is nothing left to remove.
 pub fn delete_password(id: &str) -> Result<(), String> {
+    delete(SERVICE, id)
+}
+
+/// In demo mode a profile's secret goes by its id, anything else by service and id.
+fn demo_id(service: &str, id: &str) -> String {
+    if service == SERVICE { id.to_owned() } else { format!("{service}:{id}") }
+}
+
+/// The secret under `service` and `id`, as [`read_password`] reads a profile's.
+pub fn read(service: &str, id: &str) -> Result<Option<String>, String> {
     check(id)?;
     if crate::infra::ssh::backend::on() {
-        return Ok(crate::infra::ssh::backend::forget_secret(id));
+        return Ok(crate::infra::ssh::backend::secret(&demo_id(service, id)));
     }
-    platform::delete(id)
+    platform::read(service, id)
+}
+
+pub fn save(service: &str, id: &str, secret: &str) -> Result<(), String> {
+    check(id)?;
+    if crate::infra::ssh::backend::on() {
+        return Ok(crate::infra::ssh::backend::save_secret(&demo_id(service, id), secret));
+    }
+    platform::save(service, id, secret)
+}
+
+pub fn delete(service: &str, id: &str) -> Result<(), String> {
+    check(id)?;
+    if crate::infra::ssh::backend::on() {
+        return Ok(crate::infra::ssh::backend::forget_secret(&demo_id(service, id)));
+    }
+    platform::delete(service, id)
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::SERVICE;
     use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
     /// errSecItemNotFound
     const NOT_FOUND: i32 = -25300;
 
-    pub fn read(id: &str) -> Result<Option<String>, String> {
-        match get_generic_password(SERVICE, id) {
+    pub fn read(service: &str, id: &str) -> Result<Option<String>, String> {
+        match get_generic_password(service, id) {
             Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| "saved password is not UTF-8".into()),
             Err(e) if e.code() == NOT_FOUND => Ok(None),
             Err(e) => Err(format!("keychain read failed ({})", e.code())),
         }
     }
 
-    pub fn save(id: &str, secret: &str) -> Result<(), String> {
-        set_generic_password(SERVICE, id, secret.as_bytes()).map_err(|e| format!("keychain write failed ({})", e.code()))
+    pub fn save(service: &str, id: &str, secret: &str) -> Result<(), String> {
+        set_generic_password(service, id, secret.as_bytes()).map_err(|e| format!("keychain write failed ({})", e.code()))
     }
 
-    pub fn delete(id: &str) -> Result<(), String> {
-        match delete_generic_password(SERVICE, id) {
+    pub fn delete(service: &str, id: &str) -> Result<(), String> {
+        match delete_generic_password(service, id) {
             Err(e) if e.code() != NOT_FOUND => Err(format!("keychain delete failed ({})", e.code())),
             _ => Ok(()),
         }
@@ -69,14 +86,13 @@ mod platform {
 /// never argv or the environment.
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
-    use super::SERVICE;
     use std::io::Write;
     use std::process::{Command, Output, Stdio};
 
-    fn secret_tool(args: &[&str], id: &str, input: Option<&str>) -> Result<Output, String> {
+    fn secret_tool(args: &[&str], service: &str, id: &str, input: Option<&str>) -> Result<Output, String> {
         let mut child = Command::new("secret-tool")
             .args(args)
-            .args(["service", SERVICE, "account", id])
+            .args(["service", service, "account", id])
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -91,8 +107,8 @@ mod platform {
         child.wait_with_output().map_err(|e| format!("secret-tool failed ({})", e.kind()))
     }
 
-    pub fn read(id: &str) -> Result<Option<String>, String> {
-        let out = secret_tool(&["lookup"], id, None)?;
+    pub fn read(service: &str, id: &str) -> Result<Option<String>, String> {
+        let out = secret_tool(&["lookup"], service, id, None)?;
         // lookup exits 1 with no output when there is no such item.
         if out.stdout.is_empty() {
             return if out.status.success() || out.status.code() == Some(1) { Ok(None) } else { Err("keychain read failed".into()) };
@@ -100,23 +116,22 @@ mod platform {
         String::from_utf8(out.stdout).map(Some).map_err(|_| "saved password is not UTF-8".into())
     }
 
-    pub fn save(id: &str, secret: &str) -> Result<(), String> {
+    pub fn save(service: &str, id: &str, secret: &str) -> Result<(), String> {
         let label = format!("Portix: {id}");
-        let out = secret_tool(&["store", "--label", &label], id, Some(secret))?;
+        let out = secret_tool(&["store", "--label", &label], service, id, Some(secret))?;
         if out.status.success() { Ok(()) } else { Err("keychain write failed".into()) }
     }
 
-    pub fn delete(id: &str) -> Result<(), String> {
+    pub fn delete(service: &str, id: &str) -> Result<(), String> {
         // clear succeeds, or exits 1 when nothing matched: both leave nothing behind.
-        let out = secret_tool(&["clear"], id, None)?;
+        let out = secret_tool(&["clear"], service, id, None)?;
         if out.status.success() || out.status.code() == Some(1) { Ok(()) } else { Err("keychain delete failed".into()) }
     }
 }
 
-/// Generic credentials named `<SERVICE>:<profile id>`, for this user only.
+/// Generic credentials named `<service>:<id>`, for this user only.
 #[cfg(windows)]
 mod platform {
-    use super::SERVICE;
     use std::io;
     use windows_sys::Win32::Security::Credentials::{
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
@@ -129,16 +144,16 @@ mod platform {
         s.encode_utf16().chain([0]).collect()
     }
 
-    fn target(id: &str) -> Vec<u16> {
-        wide(&format!("{SERVICE}:{id}"))
+    fn target(service: &str, id: &str) -> Vec<u16> {
+        wide(&format!("{service}:{id}"))
     }
 
     fn code() -> i32 {
         io::Error::last_os_error().raw_os_error().unwrap_or(-1)
     }
 
-    pub fn read(id: &str) -> Result<Option<String>, String> {
-        let t = target(id);
+    pub fn read(service: &str, id: &str) -> Result<Option<String>, String> {
+        let t = target(service, id);
         let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: on success `cred` points at one credential, read and then freed.
         unsafe {
@@ -152,8 +167,8 @@ mod platform {
         }
     }
 
-    pub fn save(id: &str, secret: &str) -> Result<(), String> {
-        let mut t = target(id);
+    pub fn save(service: &str, id: &str, secret: &str) -> Result<(), String> {
+        let mut t = target(service, id);
         let mut user = wide(id);
         let mut blob = secret.as_bytes().to_vec();
         // SAFETY: every pointer in `cred` outlives the call, which copies them.
@@ -171,8 +186,8 @@ mod platform {
         }
     }
 
-    pub fn delete(id: &str) -> Result<(), String> {
-        let t = target(id);
+    pub fn delete(service: &str, id: &str) -> Result<(), String> {
+        let t = target(service, id);
         // SAFETY: a NUL-terminated name that outlives the call.
         if unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) } != 0 || code() == NOT_FOUND {
             Ok(())

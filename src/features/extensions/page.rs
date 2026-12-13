@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
+use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Pick, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, CursorStyle, DragMoveEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
@@ -25,6 +25,14 @@ use crate::workspace::{View, Workspace};
 /// A text box a page asks for: its form, its name, secret or not, the text
 /// it starts with, and (multiline, wrap, code, bare, reveal).
 type Wanted = (String, String, bool, String, (bool, bool, bool, bool, bool));
+
+/// What a click on a row of `pairs` changes.
+#[derive(Clone, Copy)]
+enum RowChange {
+    On(usize),
+    Remove(usize),
+    Secret(usize),
+}
 
 /// (extension id, view id).
 pub type Key = (String, String);
@@ -87,7 +95,7 @@ struct LogScroll {
 enum Live {
     Form { event: String, names: Vec<String> },
     /// Whether each row is on; there is one more row, empty, to add one.
-    Pairs { event: String, ons: Vec<bool> },
+    Pairs { event: String, ons: Vec<bool>, secrets: Vec<Option<bool>> },
     /// A primitive `input`: its text alone is the value.
     Text { event: String },
 }
@@ -559,6 +567,11 @@ impl Pages {
         self.runners.remove(id);
         self.pages.retain(|(ext, _), _| ext != id);
         self.inputs.retain(|((ext, _), ..), _| ext != id);
+        // With the boxes gone, so is what they were given: a box made again
+        // takes its value, rather than staying empty and sending that.
+        self.given.retain(|((ext, _), ..), _| ext != id);
+        self.live.retain(|((ext, _), _), _| ext != id);
+        self.live_typed.retain(|((ext, _), _), _| ext != id);
         self.searches.retain(|((ext, _), _), _| ext != id);
         self.scope.retain(|(ext, _), _| ext != id);
         self.found.retain(|(ext, _), _| ext != id);
@@ -664,11 +677,12 @@ impl Workspace {
                             }
                         }
                         Node::Pairs { id, rows, .. } => {
-                            for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true }]).enumerate() {
+                            for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true, secret: None }]).enumerate() {
+                                let secret = r.secret == Some(true);
                                 wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false, false)));
-                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), (false, false, false, false, false)));
+                                wanted.push((id.clone(), format!("{i}:v"), secret, r.value.clone(), (false, false, false, false, secret)));
                             }
-                            live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect() }));
+                            live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect(), secrets: rows.iter().map(|r| r.secret).collect() }));
                         }
                         Node::Table { id, search: Some(_), .. } | Node::Cards { id, search: Some(_), .. } => boxes.push(id.clone()),
                         Node::Log { .. } => boxes.push(LOG.to_owned()),
@@ -758,6 +772,7 @@ impl Workspace {
                     let pages = &mut this.extensions.pages;
                     let input = pages.inputs[&k].clone();
                     input.update(cx, |i, cx| {
+                        i.set_masked(secret, reveal, cx);
                         i.set_variables(variables.clone().map(|(values, scope)| crate::ui::text_input::Variables { values, scope }), cx);
                         i.on_edit_variable(edit_variable.clone());
                     });
@@ -1165,7 +1180,7 @@ impl Workspace {
 
     /// Sends what a live form or `pairs` editor holds now; for `pairs`,
     /// `change` turns a row on or off (`Ok`) or removes it (`Err`) first.
-    fn live_send(&mut self, at: &(Key, String), change: Option<Result<usize, usize>>, cx: &mut Context<Self>) {
+    fn live_send(&mut self, at: &(Key, String), change: Option<RowChange>, cx: &mut Context<Self>) {
         let Some(live) = self.extensions.pages.live.get(at).cloned() else { return };
         // What goes out now comes back drawn; it must not replace keys typed meanwhile.
         let pages = &mut self.extensions.pages;
@@ -1176,20 +1191,27 @@ impl Workspace {
         let (event, value) = match live {
             Live::Form { event, names } => (event, serde_json::Value::Object(names.iter().map(|n| (n.clone(), text(n).into())).collect()).to_string()),
             Live::Text { event } => (event, text("")),
-            Live::Pairs { event, ons } => {
+            Live::Pairs { event, ons, secrets } => {
+                // A new row has a lock when the others do.
+                let lockable = secrets.iter().any(Option::is_some).then_some(false);
                 let mut rows: Vec<Pair> = (0..=ons.len())
-                    .map(|i| Pair { key: text(&format!("{i}:k")), value: text(&format!("{i}:v")), on: ons.get(i).copied().unwrap_or(true) })
+                    .map(|i| Pair { key: text(&format!("{i}:k")), value: text(&format!("{i}:v")), on: ons.get(i).copied().unwrap_or(true), secret: secrets.get(i).copied().unwrap_or(lockable) })
                     .collect();
                 if rows.last().is_some_and(|r| r.key.is_empty() && r.value.is_empty()) {
                     rows.pop();
                 }
                 match change {
-                    Some(Ok(i)) => {
+                    Some(RowChange::On(i)) => {
                         if let Some(r) = rows.get_mut(i) {
                             r.on = !r.on;
                         }
                     }
-                    Some(Err(i)) if i < rows.len() => drop(rows.remove(i)),
+                    Some(RowChange::Secret(i)) => {
+                        if let Some(r) = rows.get_mut(i) {
+                            r.secret = Some(r.secret != Some(true));
+                        }
+                    }
+                    Some(RowChange::Remove(i)) if i < rows.len() => drop(rows.remove(i)),
                     _ => {}
                 }
                 (event, serde_json::to_string(&rows).unwrap_or_default())
@@ -1204,8 +1226,18 @@ impl Workspace {
         let at = (key.clone(), self.extensions.pages.scoped(key, id));
         let cell = |name: String| self.extensions.pages.inputs.get(&(at.0.clone(), at.1.clone(), name)).cloned();
         let head = |text: &str| div().flex_1().min_w_0().text_xs().text_color(rgb(p.muted)).child(text.to_owned());
+        // Locks only when the extension asks for them, so other tables keep their look.
+        let lockable = rows.iter().any(|r| r.secret.is_some());
         let mut list = div().w_full().flex().flex_col().gap_1().child(
-            div().flex().items_center().gap_2().child(div().w(px(20.)).flex_none()).child(head(if key_label.is_empty() { "Key" } else { key_label })).child(head(if value_label.is_empty() { "Value" } else { value_label })).child(div().w(px(28.)).flex_none()),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(20.)).flex_none())
+                .child(head(if key_label.is_empty() { "Key" } else { key_label }))
+                .child(head(if value_label.is_empty() { "Value" } else { value_label }))
+                .when(lockable, |d| d.child(div().w(px(28.)).flex_none()))
+                .child(div().w(px(28.)).flex_none()),
         );
         for i in 0..=rows.len() {
             let (Some(k), Some(v)) = (cell(format!("{i}:k")), cell(format!("{i}:v"))) else { continue };
@@ -1214,7 +1246,7 @@ impl Workspace {
                 let at = at.clone();
                 crate::ui::form_widgets::checkbox(p, &format!("x-{}-{id}-on-{i}", key.1), "", r.on, {
                     let this = cx.entity();
-                    move |_, cx| this.update(cx, |this, cx| this.live_send(&at, Some(Ok(i)), cx))
+                    move |_, cx| this.update(cx, |this, cx| this.live_send(&at, Some(RowChange::On(i)), cx))
                 })
             });
             let remove = row.map(|_| {
@@ -1233,7 +1265,25 @@ impl Workspace {
                     .focus(|d| d.bg(rgb(p.surface_dark)).text_color(rgb(p.text)))
                     .child("\u{00d7}")
                     .tooltip(portix_ui::tooltip("Remove".into()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.live_send(&at, Some(Err(i)), cx)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.live_send(&at, Some(RowChange::Remove(i)), cx)))
+            });
+            let lock = row.filter(|r| r.secret.is_some()).map(|r| {
+                let (at, secret) = (at.clone(), r.secret == Some(true));
+                let color = if secret { p.accent } else { p.muted };
+                div()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-secret-{i}", key.1)))
+                    .tab_index(0)
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(p.surface_dark)))
+                    .focus(|d| d.bg(rgb(p.surface_dark)))
+                    .child(gpui::img(crate::ui::icons::glyph(Glyph::Lock, color)).size(px(16.)))
+                    .tooltip(portix_ui::tooltip(if secret { "Secret: kept in the keychain. Click to make it plain" } else { "Make secret: kept in the keychain, shown as dots" }.into()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.live_send(&at, Some(RowChange::Secret(i)), cx)))
             });
             list = list.child(
                 div()
@@ -1243,6 +1293,7 @@ impl Workspace {
                     .child(div().w(px(20.)).flex_none().children(toggle))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(k))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(v))
+                    .when(lockable, |d| d.child(div().w(px(28.)).flex_none().children(lock)))
                     .child(div().w(px(28.)).flex_none().children(remove)),
             );
         }
@@ -1571,10 +1622,11 @@ impl Workspace {
                     .into_any_element()
             }
             // The system's file dialog; the chosen path goes to the extension as the event value.
-            Node::File { id, label, read } => {
-                let (k, fid, read) = (key.clone(), id.clone(), *read);
+            Node::File { id, label, read, directory } => {
+                let (k, fid) = (key.clone(), id.clone());
+                let pick = if *directory { Pick::Folder } else if *read { Pick::Text } else { Pick::Path };
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), read, cx))))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), pick, cx))))
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
@@ -2514,16 +2566,24 @@ impl Workspace {
 
     /// Opens a log's find bar with the cursor in it.
     /// The system's file dialog; the chosen file's path, or with `read` its text, goes to the extension as `id`'s value.
-    pub(super) fn pick_file(k: Key, id: String, read: bool, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+    pub(super) fn pick_file(k: Key, id: String, pick: Pick, cx: &mut Context<Self>) {
+        let folder = pick == Pick::Folder;
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: !folder, directories: folder, multiple: false, prompt: Some("Choose".into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            // A path the extension gets may then be sent by it, and only such a path.
-            if !read && let Err(e) = extensions::pick_allow(&extensions::data_file(&root(), &k.0), &path) {
+            let Some(mut path) = paths.into_iter().next() else { return };
+            // A path the extension gets may then be sent by it, or worked in when a folder, and only such a path.
+            let data = extensions::data_file(&root(), &k.0);
+            let kept = match pick {
+                Pick::Path => extensions::pick_allow(&data, &path),
+                Pick::Folder => extensions::folder_allow(&data, &path).and_then(|_| std::fs::canonicalize(&path).map(|p| path = p).map_err(|e| e.to_string())),
+                Pick::Text => Ok(()),
+            };
+            if let Err(e) = kept {
                 let _ = this.update(cx, |this, cx| this.toast("Could not keep the file chosen".into(), e, None, cx));
                 return;
             }
+            let read = pick == Pick::Text;
             let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
             let _ = this.update(cx, |this, cx| match value {
                 Ok(value) => this.extension_call(k, Some((id, value)), cx),
@@ -3266,6 +3326,19 @@ mod tests {
             _ => {}
         });
         assert_eq!(ids, ["f", "p"]);
+    }
+
+    #[test]
+    fn stopping_an_extension_forgets_what_its_boxes_were_given() {
+        let key = |ext: &str| (ext.to_owned(), "main".to_owned());
+        let mut pages = Pages::default();
+        for ext in ["api", "other"] {
+            pages.given.insert((key(ext), "tab".into(), "0:k".into()), "page".into());
+            pages.live.insert((key(ext), "params".into()), Live::Text { event: "url".into() });
+        }
+        pages.stop("api");
+        assert!(pages.given.keys().all(|k| k.0.0 == "other") && pages.given.len() == 1);
+        assert!(pages.live.keys().all(|k| k.0.0 == "other") && pages.live.len() == 1);
     }
 
     #[test]

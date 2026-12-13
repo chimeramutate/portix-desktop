@@ -59,6 +59,53 @@ interface files {
     read: func(name: string) -> result<option<string>, string>;
 }
 
+/// Secrets such as passwords and tokens, kept in the system's keychain (the
+/// Keychain on macOS, the Secret Service on Linux, the Credential Manager on
+/// Windows) rather than in the extension's files. Same `storage` capability.
+/// A key is at most 200 characters, with no control characters. Uninstalling
+/// the extension removes its secrets.
+interface secrets {
+    /// The secret kept under `key`; none when there is none.
+    get: func(key: string) -> result<option<string>, string>;
+
+    /// Keeps `value` under `key`, replacing what was there.
+    set: func(key: string, value: string) -> result<_, string>;
+
+    /// Removes the secret under `key`; a missing one is fine.
+    remove: func(key: string) -> result<_, string>;
+
+    /// The keys the extension keeps secrets under.
+    keys: func() -> list<string>;
+}
+
+/// Folders of files the extension keeps, such as collections a team shares
+/// in git: its own folder, and folders the user chose for it with a `file`
+/// node with `directory` (or a `box` that picks a folder). Same `storage`
+/// capability. Paths are absolute and must lie inside one of those folders,
+/// with no `..` and no link leading out; a file is text, at most 8 MB.
+interface folders {
+    record entry {
+        name: string,
+        dir: bool,
+    }
+
+    /// The extension's own folder, made on first use.
+    home: func() -> result<string, string>;
+
+    /// What the folder `path` holds; none when there is no such folder.
+    entries: func(path: string) -> result<option<list<entry>>, string>;
+
+    /// What the file `path` holds; none when there is no such file.
+    read: func(path: string) -> result<option<string>, string>;
+
+    /// Writes the file `path`, making the folders above it.
+    write: func(path: string, content: string) -> result<_, string>;
+
+    /// Removes the file or the folder `path` with what it holds; a missing
+    /// one is fine. A folder the user chose is never removed itself.
+    remove: func(path: string) -> result<_, string>;
+}
+
 /// HTTP requests, for an extension with a `network` capability: to its
 /// origin, or to any address with origin `*`. Redirects are followed; a
 /// status of 400 or more is an answer, not an error.
@@ -162,6 +209,8 @@ world extension {
     import process;
     import storage;
     import files;
+    import secrets;
+    import folders;
     import ssh;
     import http;
 

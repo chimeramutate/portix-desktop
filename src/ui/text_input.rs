@@ -336,6 +336,16 @@ impl TextInput {
         self
     }
 
+    /// Masks the text or stops masking it, as `new` and `revealable` set it;
+    /// newly masked, it shows as bullets until its eye is clicked.
+    pub fn set_masked(&mut self, masked: bool, reveal: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            self.shown = (masked && reveal).then_some(false);
+            cx.notify();
+        }
+    }
+
     /// Drawn as bullets: masked, and not shown by its eye.
     fn hidden(&self) -> bool {
         self.masked && self.shown != Some(true)
