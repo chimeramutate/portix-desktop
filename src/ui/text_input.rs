@@ -33,6 +33,8 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
     masked: bool,
+    /// A masked input with an eye: whether it is showing the text now. None, no eye.
+    shown: Option<bool>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -256,6 +258,7 @@ impl TextInput {
             focus_handle: cx.focus_handle().tab_stop(true),
             content: String::new(),
             masked,
+            shown: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -325,6 +328,17 @@ impl TextInput {
     pub fn multiline(mut self, on: bool) -> Self {
         self.multiline = on && !self.masked;
         self
+    }
+
+    /// Masked, an eye at the right shows and hides the text.
+    pub fn revealable(mut self, on: bool) -> Self {
+        self.shown = (on && self.hidden()).then_some(false);
+        self
+    }
+
+    /// Drawn as bullets: masked, and not shown by its eye.
+    fn hidden(&self) -> bool {
+        self.masked && self.shown != Some(true)
     }
 
     /// With `multiline`: a line wider than the box goes on below.
@@ -520,7 +534,7 @@ impl TextInput {
             return;
         }
         let over = self.last_bounds.is_some_and(|b| b.contains(&event.position));
-        let hover = self.variables.as_ref().filter(|_| over && !self.masked && !self.is_selecting).and_then(|vars| {
+        let hover = self.variables.as_ref().filter(|_| over && !self.hidden() && !self.is_selecting).and_then(|vars| {
             let at = self.index_for_mouse_position(event.position);
             let (_, name) = variable_spans(&self.content).into_iter().find(|(r, _)| r.start <= at && at < r.end)?;
             Some((name.to_owned(), vars.values.iter().find(|(k, ..)| k == name).map(|(_, v, _)| v.clone())))
@@ -562,13 +576,13 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.selected_range.is_empty() {
+        if !self.hidden() && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.selected_range.is_empty() {
+        if !self.hidden() && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -582,7 +596,7 @@ impl TextInput {
 
     /// What the `{{name}}` list holds now, if the cursor is in a name being typed.
     fn suggested(&self) -> Option<(usize, Vec<&Var>)> {
-        let vars = self.variables.as_ref().filter(|_| !self.masked)?;
+        let vars = self.variables.as_ref().filter(|_| !self.hidden())?;
         let (open, typed) = typing_variable(&self.content, self.cursor_offset())?;
         Some((open, suggestions(vars, typed)))
     }
@@ -660,7 +674,7 @@ impl TextInput {
         }
         let row = (((position.y - bounds.top()) / px(LINE)) as usize).min(lines.len().saturating_sub(1));
         let Some((start, line)) = lines.get(row) else { return self.content.len() };
-        from_display(&self.content, self.masked, start + line.closest_index_for_x(position.x - bounds.left()))
+        from_display(&self.content, self.hidden(), start + line.closest_index_for_x(position.x - bounds.left()))
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -730,7 +744,7 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
         // The system text services see bullets, never the secret.
-        Some(display_text(&self.content[range], self.masked))
+        Some(display_text(&self.content[range], self.hidden()))
     }
 
     fn selected_text_range(
@@ -810,9 +824,9 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let lines = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let (row, x) = place(lines, to_display(&self.content, self.masked, range.start));
+        let (row, x) = place(lines, to_display(&self.content, self.hidden(), range.start));
         let top = bounds.top() + px(LINE) * row as f32;
-        let (_, end) = place(lines, to_display(&self.content, self.masked, range.end));
+        let (_, end) = place(lines, to_display(&self.content, self.hidden(), range.end));
         Some(Bounds::from_corners(point(bounds.left() + x, top), point(bounds.left() + end.max(x), top + px(LINE))))
     }
 
@@ -826,7 +840,7 @@ impl EntityInputHandler for TextInput {
         let lines = self.last_layout.as_ref()?;
         let (start, line) = lines.get((local.y / px(LINE)) as usize)?;
         let ix = line.index_for_x(local.x)?;
-        Some(self.offset_to_utf16(from_display(&self.content, self.masked, start + ix)))
+        Some(self.offset_to_utf16(from_display(&self.content, self.hidden(), start + ix)))
     }
 }
 
@@ -877,7 +891,7 @@ impl Element for TextElement {
         // wrapping text, and its text and cursor were then clipped away.
         let style = Style {
             position: Position::Absolute,
-            inset: Edges { top: px(5.).into(), left: px(8. + if self.input.read(cx).code { GUTTER } else { 0. }).into(), right: px(8.).into(), bottom: px(5.).into() },
+            inset: Edges { top: px(5.).into(), left: px(8. + if self.input.read(cx).code { GUTTER } else { 0. }).into(), right: px(if self.input.read(cx).shown.is_some() { 32. } else { 8. }).into(), bottom: px(5.).into() },
             ..Style::default()
         };
         (window.request_layout(style, [], cx), ())
@@ -894,7 +908,7 @@ impl Element for TextElement {
     ) -> Self::PrepaintState {
         let p = ui::palette(window);
         let input = self.input.read(cx);
-        let (content, masked) = (input.content.as_str(), input.masked);
+        let (content, masked) = (input.content.as_str(), input.hidden());
         let at = |offset| to_display(content, masked, offset);
         let selected_range = at(input.selected_range.start)..at(input.selected_range.end);
         let cursor = at(input.cursor_offset());
@@ -1132,6 +1146,28 @@ impl Render for TextInput {
                 }
             }))
             .child(TextElement { input: cx.entity() })
+            .children(self.shown.map(|shown| {
+                let icon = crate::ui::icons::glyph(if shown { crate::ui::icons::Glyph::VisibilityOff } else { crate::ui::icons::Glyph::Visibility }, p.muted);
+                div()
+                    .id("reveal")
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(6.))
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|d| d.bg(rgb(p.surface_card)))
+                    .tooltip(portix_ui::tooltip(if shown { "Hide" } else { "Show" }.into()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shown = this.shown.map(|s| !s);
+                        cx.notify();
+                    }))
+                    .child(gpui::img(icon).size(px(16.)))
+            }))
             .children(self.hover.as_ref().map(|(name, value, at)| {
                 // As Postman shows a variable: its value in a box, where it lives below.
                 let scope = self.variables.as_ref().map_or("", |v| v.values.iter().find(|(k, ..)| k == name).map_or(v.scope.as_str(), |(.., s)| s.as_str()));
@@ -1193,7 +1229,7 @@ impl TextInput {
             return None;
         }
         let (bounds, lines) = (self.last_bounds?, self.last_layout.as_ref()?);
-        let (row, x) = place(lines, to_display(&self.content, self.masked, open));
+        let (row, x) = place(lines, to_display(&self.content, self.hidden(), open));
         let at = point(bounds.left() + x, bounds.top() + px(LINE) * (row + 1) as f32);
         let rows = list.into_iter().enumerate().map(|(i, (name, value, scope))| {
             let letter: String = scope.chars().take(1).collect();

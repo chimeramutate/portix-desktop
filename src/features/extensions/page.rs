@@ -23,8 +23,8 @@ use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
 /// A text box a page asks for: its form, its name, secret or not, the text
-/// it starts with, and (multiline, wrap, code, bare).
-type Wanted = (String, String, bool, String, (bool, bool, bool, bool));
+/// it starts with, and (multiline, wrap, code, bare, reveal).
+type Wanted = (String, String, bool, String, (bool, bool, bool, bool, bool));
 
 /// (extension id, view id).
 pub type Key = (String, String);
@@ -658,15 +658,15 @@ impl Workspace {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, change, .. } => {
-                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false))));
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false, f.reveal))));
                             if let Some(event) = change {
                                 live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
                             }
                         }
                         Node::Pairs { id, rows, .. } => {
                             for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true }]).enumerate() {
-                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false)));
-                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), (false, false, false, false)));
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false, false)));
+                                wanted.push((id.clone(), format!("{i}:v"), false, r.value.clone(), (false, false, false, false, false)));
                             }
                             live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect() }));
                         }
@@ -738,10 +738,10 @@ impl Workspace {
                         let _ = page.update(cx, |this, cx| this.extension_call(at.clone(), Some((event.clone(), value)), cx));
                     }) as crate::ui::text_input::EditVariable
                 });
-                for (form, name, secret, value, (multiline, wrap, code, bare)) in wanted {
+                for (form, name, secret, value, (multiline, wrap, code, bare, reveal)) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).bare(bare));
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).bare(bare).revealable(reveal));
                         // Typing in a live form sends its fields once the typing stops.
                         let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
                         cx.observe(&input, move |this, input, cx| {
