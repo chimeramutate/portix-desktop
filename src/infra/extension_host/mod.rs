@@ -27,7 +27,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, host, http, process, secrets, ssh, storage};
+use self::portix::extension::{files, folders, host, http, process, secrets, ssh, storage};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -205,7 +205,35 @@ impl secrets::Host for State {
     }
 }
 
+impl folders::Host for State {
+    fn home(&mut self) -> Result<String, String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::folders_home(&self.data).map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn entries(&mut self, path: String) -> Result<Option<Vec<folders::Entry>>, String> {
+        self.may_keep_secrets()?;
+        Ok(crate::infra::extensions::folder_list(&self.data, &path)?.map(|l| l.into_iter().map(|(name, dir)| folders::Entry { name, dir }).collect()))
+    }
+
+    fn read(&mut self, path: String) -> Result<Option<String>, String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::folder_read(&self.data, &path)
+    }
+
+    fn write(&mut self, path: String, content: String) -> Result<(), String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::folder_write(&self.data, &path, &content)
+    }
+
+    fn remove(&mut self, path: String) -> Result<(), String> {
+        self.may_keep_secrets()?;
+        crate::infra::extensions::folder_remove(&self.data, &path)
+    }
+}
+
 impl State {
+    /// Secrets and folders, like settings, need the storage capability.
     fn may_keep_secrets(&self) -> Result<(), String> {
         if self.capabilities.contains(&Capability::Storage) {
             Ok(())

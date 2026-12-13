@@ -4,7 +4,7 @@
 
 use super::*;
 use gpui::{KeyDownEvent, ScrollHandle, UniformListScrollHandle};
-use portix_extension::ui::{Direction, Key as Keystroke, Mark, Pick, Place, Style, TextSize, Token, TreeItem};
+use portix_extension::ui::{Direction, Key as Keystroke, Mark, Place, Style, TextSize, Token, TreeItem};
 
 /// A theme colour by its token.
 fn color(p: &Palette, t: Token) -> u32 {
@@ -183,7 +183,7 @@ impl Workspace {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
                             }
                             match (&click, pick) {
-                                (Some(event), Some(pick)) => Self::pick_file(k.clone(), event.clone(), pick == Pick::Text, cx),
+                                (Some(event), Some(pick)) => Self::pick_file(k.clone(), event.clone(), pick, cx),
                                 (Some(event), None) => this.extension_call(k.clone(), Some((event.clone(), value.clone())), cx),
                                 _ => {}
                             }

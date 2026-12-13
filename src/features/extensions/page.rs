@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
+use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Pick, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, CursorStyle, DragMoveEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
@@ -1622,10 +1622,11 @@ impl Workspace {
                     .into_any_element()
             }
             // The system's file dialog; the chosen path goes to the extension as the event value.
-            Node::File { id, label, read } => {
-                let (k, fid, read) = (key.clone(), id.clone(), *read);
+            Node::File { id, label, read, directory } => {
+                let (k, fid) = (key.clone(), id.clone());
+                let pick = if *directory { Pick::Folder } else if *read { Pick::Text } else { Pick::Path };
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), read, cx))))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), pick, cx))))
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
@@ -2565,16 +2566,24 @@ impl Workspace {
 
     /// Opens a log's find bar with the cursor in it.
     /// The system's file dialog; the chosen file's path, or with `read` its text, goes to the extension as `id`'s value.
-    pub(super) fn pick_file(k: Key, id: String, read: bool, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose".into()) });
+    pub(super) fn pick_file(k: Key, id: String, pick: Pick, cx: &mut Context<Self>) {
+        let folder = pick == Pick::Folder;
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: !folder, directories: folder, multiple: false, prompt: Some("Choose".into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            // A path the extension gets may then be sent by it, and only such a path.
-            if !read && let Err(e) = extensions::pick_allow(&extensions::data_file(&root(), &k.0), &path) {
+            let Some(mut path) = paths.into_iter().next() else { return };
+            // A path the extension gets may then be sent by it, or worked in when a folder, and only such a path.
+            let data = extensions::data_file(&root(), &k.0);
+            let kept = match pick {
+                Pick::Path => extensions::pick_allow(&data, &path),
+                Pick::Folder => extensions::folder_allow(&data, &path).and_then(|_| std::fs::canonicalize(&path).map(|p| path = p).map_err(|e| e.to_string())),
+                Pick::Text => Ok(()),
+            };
+            if let Err(e) = kept {
                 let _ = this.update(cx, |this, cx| this.toast("Could not keep the file chosen".into(), e, None, cx));
                 return;
             }
+            let read = pick == Pick::Text;
             let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
             let _ = this.update(cx, |this, cx| match value {
                 Ok(value) => this.extension_call(k, Some((id, value)), cx),

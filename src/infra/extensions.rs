@@ -313,6 +313,118 @@ pub fn file_remove(dir: &Path, name: &str) -> Result<(), String> {
     }
 }
 
+/// Most bytes in one file in a folder.
+pub const FOLDER_FILE_MAX: usize = 8 << 20;
+
+/// The folders the user chose for an extension with a folder button, beside
+/// its settings: with its home, the only places `folders` reaches.
+fn folders_file(data_file: &Path) -> PathBuf {
+    data_file.with_extension("folders.json")
+}
+
+fn chosen_folders(data_file: &Path) -> Vec<PathBuf> {
+    fs::read(folders_file(data_file)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Lets the extension whose settings are `data_file` work in `dir` and below.
+pub fn folder_allow(data_file: &Path, dir: &Path) -> Result<(), String> {
+    let dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let mut list = chosen_folders(data_file);
+    if !list.contains(&dir) {
+        list.push(dir);
+        let over = list.len().saturating_sub(PICKED_MAX);
+        list.drain(..over);
+        if let Some(d) = data_file.parent() {
+            ensure(d)?;
+        }
+        store::write_atomic(&folders_file(data_file), &list)?;
+    }
+    Ok(())
+}
+
+/// The extension's own folder for `folders`, made when missing; removed on uninstall.
+pub fn folders_home(data_file: &Path) -> Result<PathBuf, String> {
+    let home = files_dir(data_file).join("folders");
+    ensure(&home)?;
+    fs::canonicalize(&home).map_err(|e| e.to_string())
+}
+
+/// `path` when it is inside the extension's home or a folder the user chose,
+/// with that folder; links that lead out are refused.
+fn folder_path(data_file: &Path, path: &str) -> Result<(PathBuf, PathBuf), String> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err("A folder path is absolute, without \"..\".".into());
+    }
+    let mut roots = chosen_folders(data_file);
+    roots.push(folders_home(data_file)?);
+    let root = roots.into_iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len()).ok_or("That folder was not chosen for this extension.")?;
+    let mut real = path.as_path();
+    while fs::symlink_metadata(real).is_err() {
+        real = real.parent().ok_or("That folder is gone.")?;
+    }
+    if !fs::canonicalize(real).is_ok_and(|r| r.starts_with(&root)) {
+        return Err("That path leads out of the chosen folder.".into());
+    }
+    Ok((path, root))
+}
+
+/// What is in folder `path`, by name; none when it is missing.
+pub fn folder_list(data_file: &Path, path: &str) -> Result<Option<Vec<(String, bool)>>, String> {
+    let (path, _) = folder_path(data_file, path)?;
+    let entries = match fs::read_dir(&path) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut out: Vec<(String, bool)> = entries.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, e.file_type().ok()?.is_dir()))).collect();
+    out.sort();
+    Ok(Some(out))
+}
+
+pub fn folder_read(data_file: &Path, path: &str) -> Result<Option<String>, String> {
+    let (path, _) = folder_path(data_file, path)?;
+    match fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if m.len() as usize > FOLDER_FILE_MAX => return Err(format!("A file is limited to {} MB.", FOLDER_FILE_MAX >> 20)),
+        Ok(_) => {}
+    }
+    fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
+}
+
+/// Writes `path` whole, making the folders above it.
+pub fn folder_write(data_file: &Path, path: &str, content: &str) -> Result<(), String> {
+    if content.len() > FOLDER_FILE_MAX {
+        return Err(format!("A file is limited to {} MB.", FOLDER_FILE_MAX >> 20));
+    }
+    let (path, root) = folder_path(data_file, path)?;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Err("That is not a file path.".into()) };
+    if path == root {
+        return Err("That is the chosen folder, not a file in it.".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+    fs::write(&tmp, content).and_then(|_| fs::rename(&tmp, &path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Removes a file, or a folder with all in it; never a chosen folder itself.
+pub fn folder_remove(data_file: &Path, path: &str) -> Result<(), String> {
+    let (path, root) = folder_path(data_file, path)?;
+    if path == root {
+        return Err("A chosen folder is never removed.".into());
+    }
+    let gone = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(&path),
+        _ => fs::remove_file(&path),
+    };
+    gone.map_err(|e| e.to_string())
+}
+
 pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
     // A folder name is never trusted to stay inside the root.
     if !id_ok(id) {
@@ -327,6 +439,8 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
         let _ = secret_remove(&data_file(root, id), &key);
     }
     let _ = fs::remove_file(secret_keys_file(&data_file(root, id)));
+    // The user's own folders stay; only the right to them goes.
+    let _ = fs::remove_file(folders_file(&data_file(root, id)));
     let _ = fs::remove_dir_all(files_dir(&data_file(root, id)));
     match fs::remove_dir_all(root.join(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -412,6 +526,41 @@ mod tests {
         uninstall(&root, "api").unwrap();
         assert_eq!(secret_get(&data, "token"), Ok(None));
         assert!(!secret_keys_file(&data).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_reach_only_home_and_chosen_folders_and_outlive_uninstall() {
+        let base = dir("folders");
+        let root = base.join("extensions");
+        fs::create_dir_all(root.join("api")).unwrap();
+        let data = data_file(&root, "api");
+        let (mine, other) = (base.join("mine"), base.join("other"));
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("x.json"), "no").unwrap();
+        std::os::unix::fs::symlink(&other, mine.join("out")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+
+        assert!(folder_read(&data, &s(&mine.join("a.json"))).is_err(), "not chosen yet");
+        folder_allow(&data, &mine).unwrap();
+        let mine = fs::canonicalize(&mine).unwrap();
+        folder_write(&data, &s(&mine.join("Col/sub/a.json")), "{}").unwrap();
+        assert_eq!(folder_read(&data, &s(&mine.join("Col/sub/a.json"))), Ok(Some("{}".into())));
+        assert_eq!(folder_read(&data, &s(&mine.join("none.json"))), Ok(None));
+        assert_eq!(folder_list(&data, &s(&mine)), Ok(Some(vec![("Col".into(), true), ("out".into(), false)])));
+        assert!(folder_read(&data, &s(&mine.join("out/x.json"))).is_err(), "a link out is refused");
+        assert!(folder_write(&data, &s(&mine.join("out/y.json")), "x").is_err());
+        assert!(folder_read(&data, &format!("{}/../other/x.json", s(&mine))).is_err(), "no ..");
+        assert!(folder_remove(&data, &s(&mine)).is_err(), "never the chosen folder");
+        folder_remove(&data, &s(&mine.join("Col"))).unwrap();
+        assert!(!mine.join("Col").exists());
+
+        let home = folders_home(&data).unwrap();
+        folder_write(&data, &s(&home.join("C/collection.json")), "{}").unwrap();
+        uninstall(&root, "api").unwrap();
+        assert!(mine.exists() && other.join("x.json").exists(), "the user's folders stay");
+        assert!(!home.exists() && !folders_file(&data).exists());
     }
 
     fn theme_json(name: &str) -> String {
