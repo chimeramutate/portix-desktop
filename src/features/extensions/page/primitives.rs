@@ -206,6 +206,7 @@ impl Workspace {
                             let typed = e.keystroke.unparse();
                             if let Some(k) = keys.iter().find(|k| k.keys == typed) {
                                 cx.stop_propagation();
+                                this.live_flush(&kk, cx);
                                 this.extension_call(kk.clone(), Some((k.event.clone(), String::new())), cx);
                             }
                         }))

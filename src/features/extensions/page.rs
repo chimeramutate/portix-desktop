@@ -119,8 +119,8 @@ enum Live {
 #[derive(Default)]
 pub struct Pages {
     runners: HashMap<String, Runner>,
-    /// The console under an extension's page is open, for every extension.
-    console_open: bool,
+    /// The extensions whose console is open under their page.
+    console_open: HashSet<String>,
     /// Console lines opened to their whole text: (extension, line id).
     console_opened: HashSet<(String, u64)>,
     console_scroll: gpui::ScrollHandle,
@@ -166,6 +166,8 @@ pub struct Pages {
     live: HashMap<(Key, String), Live>,
     /// Bumped by each keystroke in a live form, so only the last one sends.
     live_typed: HashMap<(Key, String), u64>,
+    /// Live forms typed in whose fields have not gone to the extension yet.
+    live_pending: HashSet<(Key, String)>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
     searches: HashMap<(Key, String), Entity<TextInput>>,
     /// Which hotbar tile, tab and nav item each view shows: its fields and
@@ -287,6 +289,12 @@ fn tree_menu_value(item: &str, action: &str) -> String {
 
 /// A tree menu's action: its label, its icon, and whether it first asks for a folder.
 type MenuAction = (String, Option<Glyph>, bool);
+
+/// A tree's branch and picked line are a touch heavier than the rest; IBM
+/// Plex Sans, Linux's UI font, draws Medium near bold, so there they stay regular.
+const TREE_MEDIUM: FontWeight = if cfg!(target_os = "linux") { FontWeight::NORMAL } else { FontWeight::MEDIUM };
+/// A tree's tags (GET, e.g.) in mono: IBM Plex Mono at 10 reads smaller than Menlo, so 11 on Linux.
+const TREE_TAG: f32 = if cfg!(target_os = "linux") { 11. } else { 10. };
 
 /// An open tree menu: page, tree id, item id, its actions, and where it opens.
 type TreeMenu = (Key, String, String, Vec<MenuAction>, gpui::Point<gpui::Pixels>);
@@ -627,6 +635,7 @@ impl Pages {
         self.given.retain(|((ext, _), ..), _| ext != id);
         self.live.retain(|((ext, _), _), _| ext != id);
         self.live_typed.retain(|((ext, _), _), _| ext != id);
+        self.live_pending.retain(|((ext, _), _)| ext != id);
         self.searches.retain(|((ext, _), _), _| ext != id);
         self.scope.retain(|(ext, _), _| ext != id);
         self.found.retain(|(ext, _), _| ext != id);
@@ -1025,7 +1034,8 @@ impl Workspace {
     fn status_bar(&self, ext: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<Div> {
         let pages = &self.extensions.pages;
         let errors = pages.runners.get(ext)?.console.lock().unwrap().lines.iter().filter(|l| l.error).count();
-        let open = pages.console_open;
+        let open = pages.console_open.contains(ext);
+        let ext_id = ext.to_owned();
         let toggle = div()
             .id("ext-console")
             .h_full()
@@ -1041,8 +1051,11 @@ impl Workspace {
             .child("Console")
             .when(errors > 0, |d| d.child(div().px_1p5().rounded(px(8.)).bg(portix_ui::alpha(p.danger, 0.15)).text_color(rgb(p.danger)).child(if errors == 1 { "1 error".to_owned() } else { format!("{errors} errors") })))
             .child(gpui::img(crate::ui::icons::glyph(if open { Glyph::ArrowDropDown } else { Glyph::ArrowDropUp }, p.muted)).size(px(14.)))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.extensions.pages.console_open ^= true;
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let open = &mut this.extensions.pages.console_open;
+                if !open.remove(&ext_id) {
+                    open.insert(ext_id.clone());
+                }
                 cx.notify();
             }));
         Some(div().flex_none().h(px(24.)).px_3().flex().items_center().justify_end().border_t_1().border_color(rgb(p.border)).bg(rgb(p.surface)).child(toggle))
@@ -1052,10 +1065,11 @@ impl Workspace {
     /// A line shows its time and first line; a click opens the rest under it. Its top edge drags its height.
     fn console_view(&self, ext: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pages = &self.extensions.pages;
-        if !pages.console_open {
+        if !pages.console_open.contains(ext) {
             return None;
         }
         let console = pages.runners.get(ext).map(|r| r.console.clone());
+        let hide = ext.to_owned();
         let mut rows = Vec::new();
         let mut errors = 0;
         if let Some(console) = &console {
@@ -1071,14 +1085,15 @@ impl Workspace {
                 let (first, rest) = line.text.split_once('\n').unwrap_or((&line.text, ""));
                 let key = (ext.to_owned(), line.id);
                 let opened = pages.console_opened.contains(&key);
-                let caret = if rest.is_empty() { "" } else if opened { "\u{25be}" } else { "\u{25b8}" };
+                // Drawn, not typed: Linux's bundled font has no triangles, and a fallback's are the wrong size.
+                let caret = (!rest.is_empty()).then(|| gpui::img(crate::ui::icons::glyph(if opened { Glyph::ArrowDropDown } else { Glyph::ArrowRight }, p.muted)).size(px(14.)));
                 let color = if line.error { p.danger } else { p.text };
                 let head = div()
                     .flex()
                     .gap_2()
                     .px_3()
                     .py(px(3.))
-                    .child(div().flex_none().w(px(10.)).text_color(rgb(p.muted)).child(caret))
+                    .child(div().flex_none().w(px(14.)).flex().items_center().children(caret))
                     .child(div().flex_none().text_color(rgb(p.muted)).child(line.at.format("%H:%M:%S").to_string()))
                     .child(div().min_w_0().text_color(rgb(color)).child(first.to_owned()));
                 rows.push(
@@ -1159,8 +1174,8 @@ impl Workspace {
                             }
                             cx.notify();
                         })))
-                        .child(tool("ext-console-close", Glyph::Close, "Hide").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.extensions.pages.console_open = false;
+                        .child(tool("ext-console-close", Glyph::Close, "Hide").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.extensions.pages.console_open.remove(&hide);
                             cx.notify();
                         }))),
                 )
@@ -1243,6 +1258,7 @@ impl Workspace {
             return self.live_send(&at, None, cx);
         }
         let this_one = *typed;
+        self.extensions.pages.live_pending.insert(at.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(350)).await;
             let _ = this.update(cx, |this, cx| {
@@ -1254,9 +1270,21 @@ impl Workspace {
         .detach();
     }
 
+    /// Sends at once what was typed in `key`'s live forms and not sent yet,
+    /// so a keystroke's event that follows sees it.
+    pub(super) fn live_flush(&mut self, key: &Key, cx: &mut Context<Self>) {
+        let pending: Vec<_> = self.extensions.pages.live_pending.iter().filter(|(k, _)| k == key).cloned().collect();
+        for at in pending {
+            // Its timer finds a newer keystroke and sends nothing.
+            *self.extensions.pages.live_typed.entry(at.clone()).or_default() += 1;
+            self.live_send(&at, None, cx);
+        }
+    }
+
     /// Sends what a live form or `pairs` editor holds now; for `pairs`,
     /// `change` turns a row on or off (`Ok`) or removes it (`Err`) first.
     fn live_send(&mut self, at: &(Key, String), change: Option<RowChange>, cx: &mut Context<Self>) {
+        self.extensions.pages.live_pending.remove(at);
         let Some(live) = self.extensions.pages.live.get(at).cloned() else { return };
         // What goes out now comes back drawn; it must not replace keys typed meanwhile.
         let pages = &mut self.extensions.pages;
@@ -1846,10 +1874,10 @@ impl Workspace {
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
             Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), p, cx).into_any_element(),
             Node::Panes { left, right, below, movable } => self.panes(key, left, right, *below, movable.as_deref(), p, cx).into_any_element(),
-            Node::Aside { id, main, side, open, toggle, tip } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), p, cx).into_any_element(),
+            Node::Aside { id, main, side, open, toggle, tip, icon } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), icon.as_deref().and_then(Glyph::named), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
-            Node::Tabs { id, tabs, selected, closable, add } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), p, cx).into_any_element(),
+            Node::Tabs { id, tabs, selected, closable, add, menu } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), menu, p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Hotbar { id, items, selected, add, main } => {
                 div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
@@ -2150,12 +2178,16 @@ impl Workspace {
                 .cursor_pointer()
                 .text_sm()
                 .text_color(rgb(if on || branch { p.text } else { p.muted }))
-                .when(on, |d| d.bg(rgb(p.selected)).font_weight(FontWeight::MEDIUM))
+                .when(on, |d| d.bg(rgb(p.selected)).font_weight(TREE_MEDIUM))
                 .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
                 // The text size again: a focus style without it draws the focused line larger.
                 .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)).text_sm())
                 .child({
-                    let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch, |d| d.child(crate::ui::icons::caret(open, p.muted)));
+                    let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch && !item.folds, |d| d.child(crate::ui::icons::caret(open, p.muted)))
+                        // A line that folds on a click points its caret as a file tree's does: down when open, right when shut.
+                        .when(branch && item.folds, |d| d.child(gpui::img(crate::ui::icons::glyph(if open { Glyph::ArrowDropDown } else { Glyph::ArrowRight }, p.muted)).size(px(16.)).flex_none()))
+                        // It keeps a whole-height caret, easier to hit for folding alone.
+                        .when(item.folds, |d| d.h_full().w(px(18.)).justify_center().ml(px(-3.)).mr(px(-3.)));
                     // On a branch that opens, the line opens it in a tab and only the caret folds it.
                     let flip = flip.clone();
                     caret.when(branch && item.opens, |d| {
@@ -2170,10 +2202,19 @@ impl Workspace {
                     })
                 })
                 // The tag in a fixed width, so the labels line up.
-                .when(!item.tag.is_empty(), |d| d.child(div().w(px(32.)).flex_none().font_family(crate::ui::MONO).text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.tag.clone())))
+                .when(!item.tag.is_empty(), |d| d.child(div().w(px(32.)).flex_none().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.tag.clone())))
                 .child(match self.tree_rename(key, id, item, cx) {
                     Some(field) => field,
-                    None => div().flex_1().w_0().truncate().when(branch, |d| d.font_weight(FontWeight::MEDIUM)).child(item.label.clone()).into_any_element(),
+                    None => div().flex_1().w_0().truncate().when(branch, |d| d.font_weight(TREE_MEDIUM)).child(item.label.clone()).into_any_element(),
+                })
+                .when(!item.badge.is_empty(), |d| {
+                    let tone = match item.badge_tone {
+                        Some(Status::Ok) => p.accent,
+                        Some(Status::Warning) => p.amber,
+                        Some(Status::Error) => p.danger,
+                        _ => p.muted,
+                    };
+                    d.child(div().flex_none().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.badge.clone()))
                 });
             let row = if branch && !item.opens {
                 row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2185,7 +2226,14 @@ impl Workspace {
                 }))
             } else {
                 let (k, tid, value) = (key.clone(), id.to_owned(), item.id.clone());
+                let folds = (branch && item.folds).then(|| flip.clone());
                 row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(flip) = &folds {
+                        let flipped = &mut this.extensions.pages.tree_flipped;
+                        if !flipped.remove(flip) {
+                            flipped.insert(flip.clone());
+                        }
+                    }
                     this.extensions.pages.nav_pending.insert(k.clone(), value.clone());
                     this.extension_call(k.clone(), Some((tid.clone(), value.clone())), cx)
                 }))
@@ -2241,7 +2289,7 @@ impl Workspace {
                     .when(!shown, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
                     // Not over the menu it opened.
                     .when(!menu_here, |d| d.tooltip(portix_ui::tooltip("More actions".into())))
-                    .child("\u{22ef}")
+                    .child(gpui::img(crate::ui::icons::glyph(Glyph::More, p.muted)).size(px(16.)))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -2352,7 +2400,7 @@ impl Workspace {
                     .text_color(rgb(p.muted))
                     .hover(|h| h.bg(rgb(p.surface_card)).text_color(rgb(p.text)))
                     .tooltip(portix_ui::tooltip(if below { "Drag to the right, or click to move it there" } else { "Drag to the bottom, or click to move it there" }.into()))
-                    .child("\u{283f}")
+                    .child(gpui::img(crate::ui::icons::glyph(Glyph::DragIndicator, p.muted)).size(px(16.)))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, _| this.extensions.pages.docking = Some((down.clone(), None))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.extensions.pages.docking = None;
@@ -2429,7 +2477,7 @@ impl Workspace {
     /// size it. Shut, only a thin edge at the right shows; dragging it left
     /// opens the panel, and dragging the panel's edge to the right shuts it.
     #[allow(clippy::too_many_arguments)]
-    fn aside(&self, key: &Key, id: &str, main: &[Node], side: &[Node], open: bool, toggle: Option<&str>, tip: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn aside(&self, key: &Key, id: &str, main: &[Node], side: &[Node], open: bool, toggle: Option<&str>, tip: Option<&str>, icon: Option<Glyph>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let width = self.extensions.pages.aside_width.get(&(key.clone(), id.to_owned())).copied().unwrap_or(380.);
         let (k, aid, toggle) = (key.clone(), id.to_owned(), toggle.map(str::to_owned));
         let edge = div()
@@ -2440,6 +2488,27 @@ impl Workspace {
             .on_drag(DraggedAside(key.clone(), id.to_owned()), |d, _, _, cx| cx.new(|_| d.clone()));
         let edge = if open {
             edge.w(px(13.)).flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(p.border)))
+        } else if let Some(g) = icon {
+            // Shut, with an icon: a button at the top that opens it, still draggable.
+            let (k, t) = (key.clone(), toggle.clone());
+            let tip = tip.map_or("Open".into(), |t| format!("Show {t}"));
+            edge.ml_2().flex().flex_col().cursor_pointer().tooltip(portix_ui::tooltip(tip.into())).child(
+                div()
+                    .size(px(36.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .hover(|h| h.bg(rgb(p.surface_card)))
+                    .child(gpui::img(crate::ui::icons::glyph(g, p.muted)).size(px(16.))),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(t) = &t {
+                    this.extension_call(k.clone(), Some((t.clone(), "open".into())), cx);
+                }
+            }))
         } else {
             // Shut: a grip at the right edge, brighter under the pointer.
             edge.w(px(10.)).ml_1().flex().items_center().justify_center().group("aside-edge").tooltip(portix_ui::tooltip(tip.map_or("Drag to the left to open".into(), |t| format!("Drag to the left for {t}")).into())).child(
@@ -2602,8 +2671,11 @@ impl Workspace {
 
     /// A strip of tabs: the selected one underlined in the accent, each with
     /// a × when closable, and a + at the end when the extension adds tabs.
+    /// With `menu`, a right click on a tab opens it as a tree line's menu.
     #[allow(clippy::too_many_arguments)]
-    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, menu: &[String], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let actions: Vec<MenuAction> = menu.iter().map(|a| (a.clone(), None, false)).collect();
+        let menu_view = self.tree_menu_view(key, id, p, cx);
         let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
         // More tabs than fit scroll sideways, each keeping its width; a tab
         // newly picked or opened is scrolled into view.
@@ -2653,9 +2725,16 @@ impl Workspace {
                     )
                 })
                 .on_click(event(id.to_owned(), t.id.clone(), key.clone()))
+                .when(!actions.is_empty(), |d| {
+                    let (k, tid, item, actions) = (key.clone(), id.to_owned(), t.id.clone(), actions.clone());
+                    d.on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                        this.extensions.pages.tree_menu = Some((k.clone(), tid.clone(), item.clone(), actions.clone(), e.position));
+                        cx.notify();
+                    }))
+                })
         }));
         // The + stays in view after the tabs, however many there are.
-        let bar = div().id(gpui::SharedString::from(format!("x-{}-{id}-bar", key.1))).flex().items_end().border_b_1().border_color(rgb(p.border)).child(strip);
+        let bar = div().id(gpui::SharedString::from(format!("x-{}-{id}-bar", key.1))).flex().items_end().border_b_1().border_color(rgb(p.border)).child(strip).children(menu_view);
         match add {
             Some(tip) => bar.child(
                 div()
@@ -2915,7 +2994,7 @@ impl Workspace {
                                 this.extensions.pages.found.remove(&k_only);
                                 cx.notify();
                             })))
-                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{2715}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_log_find(&k_close, window, cx))))
+                            .child(tool(format!("x-{}-find-close", key.1), None, "\u{00D7}", "Close (Esc)", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_log_find(&k_close, window, cx))))
                     })
             }))
         } else {
@@ -2964,7 +3043,7 @@ impl Workspace {
                                         .text_color(rgb(p.muted))
                                         .hover(|h| h.bg(rgb(p.selected_soft)).text_color(rgb(p.text)))
                                         .cursor_pointer()
-                                        .child("\u{2715}")
+                                        .child("\u{00D7}")
                                         .on_click(move |_: &ClickEvent, window, cx| {
                                             i.update(cx, |i, cx| {
                                                 i.clear();
@@ -3385,7 +3464,7 @@ fn steps_row(p: &'static Palette, steps: &[Step]) -> Div {
     div().flex().flex_wrap().gap_6().children(steps.iter().map(|s| {
         let (mark, color) = match s.state {
             StepState::Done => ("\u{2713}", p.green),
-            StepState::Failed => ("\u{2715}", p.danger),
+            StepState::Failed => ("\u{00D7}", p.danger),
             StepState::Waiting => ("\u{2022}", p.muted),
         };
         div()
@@ -3518,7 +3597,7 @@ mod tests {
     #[test]
     fn each_tile_and_tab_keeps_its_own_fields() {
         let tree = |tile: &str, tab: &str| {
-            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None };
+            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None, menu: vec![] };
             Node::Hotbar { id: "h".into(), items: vec![], selected: Some(tile.into()), add: true, main: Box::new(Node::Column { children: vec![tabs] }) }
         };
         let a = scope_of(&tree("dev", "1"));
