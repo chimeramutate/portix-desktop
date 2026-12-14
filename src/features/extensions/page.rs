@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Pick, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
 use portix_ui::{Palette, gpui};
@@ -46,8 +46,10 @@ pub struct Page {
     pub tree: Option<Result<Node, String>>,
     /// Calls on their way: a choice made while one runs sends another.
     calls: u32,
-    /// Those of them the user made, not a live log's tick: the page shows it is loading.
+    /// Those of them the user made, not a live log's tick: the page shows it is loading
+    /// once they have taken `BUSY_AFTER`, so a quick answer shows nothing.
     loud: u32,
+    loud_since: Option<Instant>,
     /// The choice being sent: its select shows it at once, not when the answer comes.
     sending: Option<(String, String)>,
     /// Goes up with each new tree, so what was made from the last one is known stale.
@@ -68,6 +70,19 @@ const LOG: &str = "\u{0}log";
 
 /// How often a live log asks for new lines.
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
+/// How long a call runs before the page says it is loading.
+const BUSY_AFTER: Duration = Duration::from_millis(400);
+
+impl Page {
+    fn busy(&self) -> bool {
+        self.loud > 0 && self.loud_since.is_some_and(|t| t.elapsed() >= BUSY_AFTER)
+    }
+}
+
+/// An extension's code, made ready on its own thread.
+fn start_runner(ext: &str, capabilities: Vec<portix_extension::manifest::Capability>) -> Runner {
+    Runner::start(ext, root().join(ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), ext), crate::infra::ssh::backend::home().unwrap_or_default().join(".portix/profiles.json"))
+}
 
 /// A place in a log: (line, byte in its message).
 type LogAt = (usize, usize);
@@ -592,6 +607,19 @@ fn status_color(p: &Palette, s: Status) -> u32 {
 }
 
 impl Workspace {
+    /// Makes the code of every switched-on extension with views ready, running
+    /// none of it, so a view opens at once when first clicked.
+    pub(crate) fn warm_extensions(&mut self) {
+        for i in self.extensions.installed.iter().filter(|i| i.enabled && !i.manifest.views.is_empty()) {
+            let id = &i.manifest.id;
+            if !self.extensions.pages.runners.contains_key(id) {
+                let r = start_runner(id, i.manifest.capabilities.clone());
+                r.warm();
+                self.extensions.pages.runners.insert(id.clone(), r);
+            }
+        }
+    }
+
     /// Opens an extension's view, starting its code the first time.
     pub(crate) fn show_extension_view(&mut self, key: Key, cx: &mut Context<Self>) {
         self.view = View::ExtensionView;
@@ -642,18 +670,27 @@ impl Workspace {
         let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
         let capabilities = installed.manifest.capabilities.clone();
         let pages = &mut self.extensions.pages;
-        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| Runner::start(&ext, root().join(&ext).join("extension.wasm"), capabilities, extensions::data_file(&root(), &ext), crate::infra::ssh::backend::home().unwrap_or_default().join(".portix/profiles.json")));
+        let runner = pages.runners.entry(ext.clone()).or_insert_with(|| start_runner(&ext, capabilities));
         let sending = event.clone().filter(|_| !quiet);
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
         let page = pages.pages.entry(key.clone()).or_default();
         page.calls += 1;
+        if !quiet && page.loud == 0 {
+            page.loud_since = Some(Instant::now());
+        }
         page.loud += u32::from(!quiet);
         if sending.is_some() {
             page.sending = sending;
         }
         if !quiet {
             cx.notify();
+            // Still running then: the page says so.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BUSY_AFTER).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
         }
         cx.spawn(async move |this, cx| {
             let failed = match sent {
@@ -838,6 +875,7 @@ impl Workspace {
                 // An earlier call ended: the later choice still shows until its answer.
                 if page.loud == 0 {
                     page.sending = None;
+                    page.loud_since = None;
                 }
                 if let Some(k) = ssh_exec::take_pending() {
                     this.extensions.pages.host_key = Some(k);
@@ -866,11 +904,11 @@ impl Workspace {
             .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
             .map_or_else(|| key.1.clone(), |v| v.label.clone());
         let page = self.extensions.pages.pages.get(&key);
-        let busy = page.is_some_and(|p| p.loud > 0);
+        let busy = page.is_some_and(Page::busy);
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -880,7 +918,7 @@ impl Workspace {
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
-            return self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
@@ -896,9 +934,10 @@ impl Workspace {
                     .child(div().child(button(p, "ext-retry", "Try again", false).on_click(cx.listener(move |this, _, _, cx| this.extension_call(retry.clone(), None, cx)))))
                     .into_any_element()
             }
-            None => div().text_sm().text_color(rgb(p.muted)).child(format!("Starting {label}\u{2026}")).into_any_element(),
+            // Code made ready at launch answers at once; only a slow start says so.
+            None => div().text_sm().text_color(rgb(p.muted)).when(busy, |d| d.child(format!("Starting {label}\u{2026}"))).into_any_element(),
         };
-        self.header(&key, &label, busy, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
+        self.header(&label, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
     }
 
     /// The page's question, if it asks one, in a dialog over the whole page.
@@ -927,8 +966,7 @@ impl Workspace {
         div().id("ext-connect").overflow_y_scroll().flex().items_center().justify_center().p_4().child(card)
     }
 
-    fn header(&self, key: &Key, label: &str, busy: bool, p: &'static Palette, cx: &mut Context<Self>) -> Div {
-        let ext = key.0.clone();
+    fn header(&self, label: &str, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         div().children(self.host_key_bar(p, cx)).child(
             div()
                 .p_5()
@@ -937,39 +975,37 @@ impl Workspace {
                 .items_center()
                 .gap_2()
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-                .when(busy, |d| d.child(div().flex().items_center().gap_1p5().text_xs().text_color(rgb(p.muted)).child(crate::features::ssh::connecting::spinner("ext-busy", 12., p.muted)).child("Loading\u{2026}").child(
-                    // Gives up the request it waits on, e.g. an HTTP call to a host that does not answer.
-                    div().id("ext-cancel").px_1p5().rounded_sm().cursor_pointer().hover(|d| d.bg(rgb(p.selected_soft)).text_color(rgb(p.text))).child("Cancel").on_click(cx.listener(move |this, _, _, _| {
-                        if let Some(r) = this.extensions.pages.runners.get(&ext) {
-                            r.cancel();
-                        }
-                    })),
-                )))
-                .child(div().flex_1())
-                .children(self.console_button(p, cx)),
+                .child(div().flex_1()),
         )
     }
 
-    /// Opens and closes the console, with how many errors it holds. It shows
-    /// once the extension has logged something, so a page that never logs looks as it did.
-    fn console_button(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    /// A thin bar along the page's foot, as an editor's status bar: the console
+    /// opens from here, just above it, and the bar says how many errors it holds.
+    /// Always there once the extension runs, so the page never shifts when it logs.
+    fn status_bar(&self, ext: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<Div> {
         let pages = &self.extensions.pages;
-        let (lines, errors) = pages.current.as_ref().and_then(|k| pages.runners.get(&k.0)).map_or((0, 0), |r| {
-            let c = r.console.lock().unwrap();
-            (c.lines.len(), c.lines.iter().filter(|l| l.error).count())
-        });
-        if lines == 0 && !pages.console_open {
-            return None;
-        }
-        let label = match errors {
-            0 => "Console".to_owned(),
-            1 => "Console \u{b7} 1 error".to_owned(),
-            n => format!("Console \u{b7} {n} errors"),
-        };
-        Some(button(p, "ext-console", &label, false).h(px(28.)).when(errors > 0, |b| b.text_color(rgb(p.danger))).when(pages.console_open, |b| b.bg(rgb(p.selected))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.extensions.pages.console_open ^= true;
-            cx.notify();
-        })))
+        let errors = pages.runners.get(ext)?.console.lock().unwrap().lines.iter().filter(|l| l.error).count();
+        let open = pages.console_open;
+        let toggle = div()
+            .id("ext-console")
+            .h_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(if open { p.text } else { p.muted }))
+            .hover(|h| h.bg(rgb(p.surface_card)).text_color(rgb(p.text)))
+            .tooltip(portix_ui::tooltip(if open { "Hide the console".into() } else { "Show what the extension logged".into() }))
+            .child("Console")
+            .when(errors > 0, |d| d.child(div().px_1p5().rounded(px(8.)).bg(portix_ui::alpha(p.danger, 0.15)).text_color(rgb(p.danger)).child(if errors == 1 { "1 error".to_owned() } else { format!("{errors} errors") })))
+            .child(gpui::img(crate::ui::icons::glyph(if open { Glyph::ArrowDropDown } else { Glyph::ArrowDropUp }, p.muted)).size(px(14.)))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.extensions.pages.console_open ^= true;
+                cx.notify();
+            }));
+        Some(div().flex_none().h(px(24.)).px_3().flex().items_center().justify_end().border_t_1().border_color(rgb(p.border)).bg(rgb(p.surface)).child(toggle))
     }
 
     /// The console under the page: what the extension logged and how its calls failed, oldest first.
@@ -1301,7 +1337,7 @@ impl Workspace {
     }
 
     fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
-        let busy = self.extensions.pages.pages.get(key).is_some_and(|p| p.loud > 0);
+        let busy = self.extensions.pages.pages.get(key).is_some_and(Page::busy);
         div()
             .flex()
             .gap_5()
@@ -1657,6 +1693,14 @@ impl Workspace {
                     .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), self.extensions.pages.scoped(key, id), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
                     .collect();
                 let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
+                // Its own call still running after a moment: the button stops it, where the user just pressed, as Postman's Send does.
+                let waiting = self.extensions.pages.pages.get(key).is_some_and(|pg| pg.busy() && pg.sending.as_ref().is_some_and(|(e, _)| e == id));
+                let ext = key.0.clone();
+                let stop = button(p, gpui::SharedString::from(format!("x-{}-{id}-cancel", key.1)), "Cancel", false).absolute().inset_0().px_0().bg(rgb(p.bg)).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                    if let Some(r) = this.extensions.pages.runners.get(&ext) {
+                        r.cancel();
+                    }
+                }));
                 let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let mut values = serde_json::Map::new();
                     for (name, secret, input) in &send {
@@ -1676,7 +1720,7 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .children(inputs.into_iter().map(|(_, _, input)| div().flex_1().min_w_0().flex().flex_col().child(input)))
-                        .when(!submit.is_empty(), |d| d.child(send_button))
+                        .when(!submit.is_empty(), |d| d.child(div().relative().flex_none().child(send_button.when(waiting, |b| b.invisible())).when(waiting, |d| d.child(stop))))
                         .into_any_element();
                 }
                 // A form with a body to write takes the page's width.
@@ -1691,7 +1735,7 @@ impl Workspace {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
                         field(p, &shown, input.into_any_element())
                     }))
-                    .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
+                    .when(!submit.is_empty(), |d| d.child(div().flex().child(div().relative().flex_none().child(send_button.when(waiting, |b| b.invisible())).when(waiting, |d| d.child(stop)))))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), false, p, cx),
@@ -3326,6 +3370,16 @@ mod tests {
             _ => {}
         });
         assert_eq!(ids, ["f", "p"]);
+    }
+
+    #[test]
+    fn a_quick_answer_shows_no_loading() {
+        let mut page = Page { loud: 1, loud_since: Some(Instant::now()), ..Page::default() };
+        assert!(!page.busy(), "a call just sent is not shown as loading");
+        page.loud_since = Instant::now().checked_sub(BUSY_AFTER);
+        assert!(page.busy(), "one still running after a moment is");
+        page.loud = 0;
+        assert!(!page.busy());
     }
 
     #[test]

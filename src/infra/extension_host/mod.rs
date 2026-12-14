@@ -392,6 +392,8 @@ fn trap(e: wasmtime::Error) -> String {
 }
 
 enum Job {
+    /// Compiles the code and makes the instance, running none of it, so the first view opens at once.
+    Warm,
     Render(String, oneshot::Sender<Result<String, String>>),
     Event(String, String, String, oneshot::Sender<Result<(), String>>),
 }
@@ -423,6 +425,7 @@ impl Runner {
                         Err(e) => {
                             log.lock().unwrap().push(true, &e);
                             match job {
+                                Job::Warm => {}
                                 Job::Render(_, reply) => drop(reply.send(Err(e))),
                                 Job::Event(.., reply) => drop(reply.send(Err(e))),
                             }
@@ -435,6 +438,7 @@ impl Runner {
                 // A Cancel before this call is not for it.
                 stopped.store(false, Ordering::SeqCst);
                 let failed = match job {
+                    Job::Warm => None,
                     Job::Render(view, reply) => {
                         let r = l.bindings.call_render(&mut l.store, &view).map_err(trap);
                         let failed = r.as_ref().err().cloned();
@@ -461,6 +465,10 @@ impl Runner {
     /// Gives up the HTTP request the extension is waiting on.
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn warm(&self) {
+        let _ = self.jobs.send(Job::Warm);
     }
 
     pub fn render(&self, view: &str) -> oneshot::Receiver<Result<String, String>> {
