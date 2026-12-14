@@ -183,7 +183,7 @@ impl Workspace {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
                             }
                             match (&click, pick) {
-                                (Some(event), Some(pick)) => Self::pick_file(k.clone(), event.clone(), pick, cx),
+                                (Some(event), Some(pick)) => Self::pick_file(k.clone(), event.clone(), pick, None, cx),
                                 (Some(event), None) => this.extension_call(k.clone(), Some((event.clone(), value.clone())), cx),
                                 _ => {}
                             }

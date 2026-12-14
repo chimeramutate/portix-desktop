@@ -248,8 +248,11 @@ fn tree_menu_value(item: &str, action: &str) -> String {
     serde_json::json!({ "item": item, "action": action }).to_string()
 }
 
+/// A tree menu's action: its label, its icon, and whether it first asks for a folder.
+type MenuAction = (String, Option<Glyph>, bool);
+
 /// An open tree menu: page, tree id, item id, its actions, and where it opens.
-type TreeMenu = (Key, String, String, Vec<String>, gpui::Point<gpui::Pixels>);
+type TreeMenu = (Key, String, String, Vec<MenuAction>, gpui::Point<gpui::Pixels>);
 
 /// The divider of a view's `panes`, while it is dragged.
 #[derive(Clone)]
@@ -1662,7 +1665,7 @@ impl Workspace {
                 let (k, fid) = (key.clone(), id.clone());
                 let pick = if *directory { Pick::Folder } else if *read { Pick::Text } else { Pick::Path };
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), pick, cx))))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), pick, None, cx))))
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
@@ -2142,7 +2145,13 @@ impl Workspace {
                 row
             } else {
                 let open_menu = || {
-                    let (k, tid, iid, actions) = (key.clone(), id.to_owned(), item.id.clone(), item.menu.clone());
+                    let actions: Vec<MenuAction> = item
+                        .menu
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| (a.clone(), item.menu_icons.get(i).and_then(|n| Glyph::named(n)), item.menu_folder.contains(a)))
+                        .collect();
+                    let (k, tid, iid) = (key.clone(), id.to_owned(), item.id.clone());
                     move |this: &mut Self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>| {
                         this.extensions.pages.tree_menu = Some((k.clone(), tid.clone(), iid.clone(), actions.clone(), at));
                         cx.notify();
@@ -2197,8 +2206,9 @@ impl Workspace {
     /// The menu a right click on a tree line opens.
     fn tree_menu_view(&self, key: &Key, id: &str, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (k, tree, item, actions, at) = self.extensions.pages.tree_menu.clone().filter(|(k, t, ..)| k == key && t == id)?;
-        let rows = actions.into_iter().enumerate().map(|(i, action)| {
+        let rows = actions.into_iter().enumerate().map(|(i, (action, icon, folder))| {
             let (k, tree, item) = (k.clone(), tree.clone(), item.clone());
+            let color = if action == "Delete" { p.danger } else { p.text };
             div()
                 .id(gpui::SharedString::from(format!("tree-menu-{i}")))
                 .px_2()
@@ -2208,12 +2218,19 @@ impl Workspace {
                 .rounded(px(4.))
                 .cursor_pointer()
                 .text_sm()
-                .text_color(rgb(if action == "Delete" { p.danger } else { p.text }))
+                .gap_2()
+                .text_color(rgb(color))
                 .hover(|h| h.bg(rgb(p.selected_soft)))
+                .when_some(icon, |d, g| d.child(gpui::img(crate::ui::icons::glyph(g, if action == "Delete" { p.danger } else { p.muted })).size(px(16.))))
                 .child(action.clone())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.extensions.pages.tree_menu = None;
-                    this.extension_call(k.clone(), Some((format!("{tree}-menu"), tree_menu_value(&item, &action))), cx)
+                    if folder {
+                        Self::pick_file(k.clone(), format!("{tree}-menu"), Pick::Folder, Some((item.clone(), action.clone())), cx);
+                        cx.notify();
+                    } else {
+                        this.extension_call(k.clone(), Some((format!("{tree}-menu"), tree_menu_value(&item, &action))), cx)
+                    }
                 }))
         });
         let menu = div()
@@ -2610,7 +2627,8 @@ impl Workspace {
 
     /// Opens a log's find bar with the cursor in it.
     /// The system's file dialog; the chosen file's path, or with `read` its text, goes to the extension as `id`'s value.
-    pub(super) fn pick_file(k: Key, id: String, pick: Pick, cx: &mut Context<Self>) {
+    /// From a tree menu's `(item, action)`, the folder goes as that menu's `"path"`.
+    pub(super) fn pick_file(k: Key, id: String, pick: Pick, menu: Option<(String, String)>, cx: &mut Context<Self>) {
         let folder = pick == Pick::Folder;
         let picked = cx.prompt_for_paths(PathPromptOptions { files: !folder, directories: folder, multiple: false, prompt: Some("Choose".into()) });
         cx.spawn(async move |this, cx| {
@@ -2629,6 +2647,10 @@ impl Workspace {
             }
             let read = pick == Pick::Text;
             let value = if read { runtime().spawn_blocking(move || read_text(&path)).await.unwrap_or_else(|e| Err(e.to_string())) } else { Ok(path.to_string_lossy().into_owned()) };
+            let value = value.map(|v| match &menu {
+                Some((item, action)) => serde_json::json!({ "item": item, "action": action, "path": v }).to_string(),
+                None => v,
+            });
             let _ = this.update(cx, |this, cx| match value {
                 Ok(value) => this.extension_call(k, Some((id, value)), cx),
                 Err(e) => this.toast("Could not read the file".into(), e, None, cx),
