@@ -221,6 +221,7 @@ impl Workspace {
                 }
                 (e.installed, e.broken) = (installed, broken);
                 e.themes = terminal_themes(found);
+                this.warm_extensions();
                 let wanted = this.wanted_theme.clone();
                 if let Some(t) = this.extensions.themes.iter().find(|t| t.name == wanted).copied() {
                     if this.theme.name != t.name {
