@@ -1,0 +1,238 @@
+//! `stream` for extensions: a WebSocket or server-sent events, each read on
+//! its own thread into a channel that `take` empties.
+
+use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::http::Header;
+use super::streams::Message;
+
+/// The most streams one extension has open.
+pub const MAX: usize = 8;
+/// The longest `take` waits.
+const WAIT_MAX: u32 = 1000;
+/// The largest message kept whole.
+const TEXT_MAX: usize = 1 << 20;
+
+pub struct Stream {
+    rx: Receiver<Message>,
+    /// Text to send, for a WebSocket.
+    tx: Option<Sender<String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Stream {
+    pub fn open(url: &str, headers: Vec<Header>) -> Result<Stream, String> {
+        let url = url.trim().to_owned();
+        let lower = url.to_ascii_lowercase();
+        let ws = lower.starts_with("ws://") || lower.starts_with("wss://");
+        if !ws && !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(format!("{url} is not a ws://, wss://, http:// or https:// address."));
+        }
+        let (out, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let started = Instant::now();
+        let say = move |kind: &str, text: String| {
+            let at = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            out.send(Message { kind: kind.into(), text: clip(text), at }).is_ok()
+        };
+        let tx = if ws {
+            let (tx, texts) = mpsc::channel();
+            std::thread::spawn(move || {
+                if let Err(why) = websocket(&url, &headers, &texts, &quit, &say) {
+                    say("error", why);
+                }
+            });
+            Some(tx)
+        } else {
+            std::thread::spawn(move || {
+                if let Err(why) = events(&url, &headers, &quit, &say) {
+                    say("error", why);
+                }
+            });
+            None
+        };
+        Ok(Stream { rx, tx, stop })
+    }
+
+    pub fn send(&self, text: String) -> Result<(), String> {
+        let tx = self.tx.as_ref().ok_or("Only a WebSocket takes messages.")?;
+        tx.send(text).map_err(|_| "The connection is closed.".into())
+    }
+
+    pub fn take(&self, wait_ms: u32) -> Vec<Message> {
+        let mut got: Vec<Message> = self.rx.try_iter().collect();
+        if got.is_empty()
+            && let Ok(m) = self.rx.recv_timeout(Duration::from_millis(wait_ms.min(WAIT_MAX).into()))
+        {
+            got.push(m);
+            got.extend(self.rx.try_iter());
+        }
+        got
+    }
+}
+
+fn clip(mut text: String) -> String {
+    if text.len() > TEXT_MAX {
+        let mut end = TEXT_MAX;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(" …");
+    }
+    text
+}
+
+fn websocket(url: &str, headers: &[Header], texts: &Receiver<String>, stop: &AtomicBool, say: &impl Fn(&str, String) -> bool) -> Result<(), String> {
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::stream::MaybeTlsStream;
+    use tungstenite::Message as Ws;
+
+    let mut request = url.into_client_request().map_err(|e| format!("{url} is not a WebSocket address: {e}"))?;
+    for h in headers {
+        let name = tungstenite::http::HeaderName::try_from(h.name.trim()).map_err(|_| format!("{} is not a header name.", h.name.trim()))?;
+        let value = tungstenite::http::HeaderValue::try_from(h.value.trim()).map_err(|_| format!("The value of {} is not a header value.", h.name.trim()))?;
+        request.headers_mut().insert(name, value);
+    }
+    let (mut socket, answer) = tungstenite::connect(request).map_err(|e| match e {
+        tungstenite::Error::Url(tungstenite::error::UrlError::UnableToConnect(_)) => "Could not connect to that address.".into(),
+        tungstenite::Error::Http(r) => format!("The server answered {} and did not open a WebSocket.", r.status()),
+        e => e.to_string(),
+    })?;
+    // Reads give up after a moment, so sends and Stop are seen.
+    let tick = Some(Duration::from_millis(100));
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(tick),
+        MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(tick),
+        _ => Ok(()),
+    }
+    .map_err(|e| e.to_string())?;
+    say("open", answer.status().to_string());
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            drop(socket.close(None));
+            drop(socket.flush());
+            return Ok(());
+        }
+        for text in texts.try_iter() {
+            socket.send(Ws::text(text)).map_err(|e| e.to_string())?;
+        }
+        match socket.read() {
+            Ok(Ws::Text(t)) => drop(say("text", t.to_string())),
+            Ok(Ws::Binary(b)) => drop(say("binary", format!("{} bytes", b.len()))),
+            Ok(Ws::Close(frame)) => {
+                say("close", frame.map_or(String::new(), |f| format!("{} {}", f.code, f.reason)).trim().to_owned());
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                say("close", String::new());
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn events(url: &str, headers: &[Header], stop: &AtomicBool, say: &impl Fn(&str, String) -> bool) -> Result<(), String> {
+    let mut builder = ureq::http::Request::builder().method("GET").uri(url).header("Accept", "text/event-stream");
+    for h in headers {
+        builder = builder.header(h.name.trim(), h.value.trim());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let answer = agent.run(builder.body(()).map_err(|e| e.to_string())?).map_err(|e| match e {
+        ureq::Error::HostNotFound => "That host was not found.".into(),
+        ureq::Error::ConnectionFailed | ureq::Error::Io(_) => "Could not connect to that address.".into(),
+        e => e.to_string(),
+    })?;
+    let status = answer.status();
+    if !status.is_success() {
+        return Err(format!("The server answered {status}."));
+    }
+    say("open", status.to_string());
+    let reader = std::io::BufReader::new(answer.into_body().into_reader());
+    let (mut name, mut data) = (String::new(), Vec::<String>::new());
+    // ponytail: a quiet server holds this read; Stop is seen at the next line,
+    // the thread ends with the connection.
+    for line in reader.lines() {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let line = line.map_err(|e| e.to_string())?;
+        if line.is_empty() {
+            if !data.is_empty() {
+                let text = data.join("\n");
+                let text = if name.is_empty() || name == "message" { text } else { format!("{name}: {text}") };
+                if !say("event", text) {
+                    return Ok(());
+                }
+            }
+            (name, data) = (String::new(), Vec::new());
+        } else if let Some(v) = line.strip_prefix("data:") {
+            data.push(v.strip_prefix(' ').unwrap_or(v).to_owned());
+        } else if let Some(v) = line.strip_prefix("event:") {
+            name = v.trim().to_owned();
+        }
+    }
+    say("close", String::new());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn reads_server_sent_events() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            drop(std::io::Read::read(&mut s, &mut buf));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: one\n\nevent: tick\ndata: a\ndata: b\n\n").unwrap();
+        });
+        let s = Stream::open(&format!("http://127.0.0.1:{port}/"), vec![]).unwrap();
+        let mut got = Vec::new();
+        while !got.iter().any(|m: &Message| m.kind == "close" || m.kind == "error") {
+            got.extend(s.take(1000));
+        }
+        let seen: Vec<_> = got.iter().map(|m| (m.kind.as_str(), m.text.as_str())).collect();
+        assert_eq!(seen, [("open", "200 OK"), ("event", "one"), ("event", "tick: a\nb"), ("close", "")]);
+    }
+
+    #[test]
+    fn echoes_on_a_websocket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            while let Ok(m) = ws.read() {
+                if m.is_text() {
+                    ws.send(m).unwrap();
+                }
+            }
+        });
+        let s = Stream::open(&format!("ws://127.0.0.1:{port}/"), vec![]).unwrap();
+        s.send("hi".into()).unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            got.extend(s.take(1000));
+        }
+        assert_eq!((got[0].kind.as_str(), got[1].kind.as_str(), got[1].text.as_str()), ("open", "text", "hi"));
+        assert!(Stream::open("ftp://x", vec![]).is_err());
+    }
+}

@@ -184,6 +184,37 @@ interface http {
     send-bytes: func(request: request, settings: settings, payload: option<payload>) -> result<response-bytes, string>;
 }
 
+/// Connections that stay open: a WebSocket, or server-sent events. Each needs
+/// a `network` capability for its address, as `http` does (ws:// as http://,
+/// wss:// as https://). An extension has at most 8 open at once.
+interface streams {
+    use http.{header};
+
+    /// Something a stream brought or did.
+    record message {
+        /// "open", "text", "binary", "event", "close" or "error".
+        kind: string,
+        /// A text message or an event's data; for "binary" its size; for
+        /// "event" with a name other than message, `name: data`; for "close"
+        /// and "error", why.
+        text: string,
+        /// Milliseconds since `open`.
+        at: u32,
+    }
+
+    /// Opens a WebSocket for ws:// and wss://, or for http:// and https:// a
+    /// GET whose answer is read as server-sent events. Gives its id; "open"
+    /// or "error" comes first in `take`.
+    open: func(url: string, headers: list<header>) -> result<u32, string>;
+    /// Sends a text message on an open WebSocket.
+    send: func(id: u32, text: string) -> result<_, string>;
+    /// What came since the last call, oldest first: waits up to `wait-ms`
+    /// (at most 1000) for the first when nothing is there yet.
+    take: func(id: u32, wait-ms: u32) -> list<message>;
+    /// Closes it; nothing more comes.
+    close: func(id: u32);
+}
+
 /// The user's SSH profiles that the user allowed this extension to use, in
 /// the profile's settings, and commands on them over Portix's SSH. A call
 /// runs only if one of the extension's `ssh:exec` capabilities allows that
@@ -225,6 +256,7 @@ world extension {
     import folders;
     import ssh;
     import http;
+    import streams;
 
     /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
     /// JSON in the layout of the `ui` module of the portix-extension crate.

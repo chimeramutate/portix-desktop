@@ -9,6 +9,7 @@
 
 mod http_send;
 mod process_run;
+mod stream_run;
 pub mod ssh_exec;
 
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, folders, host, http, process, secrets, ssh, storage};
+use self::portix::extension::{files, folders, host, http, process, secrets, ssh, storage, streams};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -90,6 +91,9 @@ struct State {
     /// Passwords read from the keychain, by profile id: read once, so macOS
     /// asks once and not for every command. Kept only while the extension runs.
     passwords: std::collections::HashMap<String, String>,
+    /// Its open WebSockets and event streams, by id.
+    streams: std::collections::HashMap<u32, stream_run::Stream>,
+    next_stream: u32,
 }
 
 impl WasiView for State {
@@ -269,6 +273,32 @@ impl http::Host for State {
     }
 }
 
+impl streams::Host for State {
+    fn open(&mut self, url: String, headers: Vec<http::Header>) -> Result<u32, String> {
+        if !portix_extension::manifest::may_connect(&self.capabilities, &url) {
+            return Err(format!("This extension may not connect to {url}."));
+        }
+        if self.streams.len() >= stream_run::MAX {
+            return Err(format!("At most {} connections are open at once: close one first.", stream_run::MAX));
+        }
+        self.next_stream += 1;
+        self.streams.insert(self.next_stream, stream_run::Stream::open(&url, headers)?);
+        Ok(self.next_stream)
+    }
+
+    fn send(&mut self, id: u32, text: String) -> Result<(), String> {
+        self.streams.get(&id).ok_or("That connection is closed.")?.send(text)
+    }
+
+    fn take(&mut self, id: u32, wait_ms: u32) -> Vec<streams::Message> {
+        self.streams.get(&id).map_or_else(Vec::new, |s| s.take(wait_ms))
+    }
+
+    fn close(&mut self, id: u32) {
+        self.streams.remove(&id);
+    }
+}
+
 /// Saved profile passwords: the keychain, or a map in tests, which never
 /// touch the real keychain.
 mod keychain {
@@ -378,6 +408,8 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         id: id.to_owned(),
         profiles: profiles.to_path_buf(),
         passwords: Default::default(),
+        streams: Default::default(),
+        next_stream: 0,
     };
     let mut store = Store::new(engine(), state);
     store.limiter(|s| &mut s.limits);
