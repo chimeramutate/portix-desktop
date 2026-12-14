@@ -158,7 +158,7 @@ impl Workspace {
                 .text_xs()
                 .text_color(rgb(if active { p.text } else { p.muted }))
                 .cursor(CursorStyle::OpenHand)
-                .child("\u{2807}")
+                .child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::DragIndicator, if active { p.text } else { p.muted })).size(px(14.)))
                 .child(div().flex_1().min_w_0().truncate().child(s.name.clone()))
                 .child(
                     div()

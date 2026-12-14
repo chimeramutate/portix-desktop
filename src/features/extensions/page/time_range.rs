@@ -278,7 +278,7 @@ impl Workspace {
             .gap_3()
             .child(div().size(px(34.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).bg(gpui::rgba((p.accent << 8) | 0x1f)).child(gpui::img(crate::ui::icons::glyph(Glyph::Calendar, p.accent)).size(px(18.))))
             .child(div().flex_1().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child("Absolute time range")).child(div().text_xs().text_color(rgb(p.muted)).child(zone())))
-            .child(small("range-close", "\u{2715}").text_color(rgb(p.muted)).on_click(close));
+            .child(small("range-close", "\u{00D7}").text_color(rgb(p.muted)).on_click(close));
         let card = |sid: &'static str, label: &'static str, at: NaiveDateTime, on: bool, end: bool| {
             div()
                 .id(sid)

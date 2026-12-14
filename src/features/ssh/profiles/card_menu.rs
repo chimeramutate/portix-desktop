@@ -35,7 +35,7 @@ enum Item {
 type Row = (Item, Glyph, &'static str, &'static str);
 
 const CARD: [Row; 3] = [
-    (Item::Edit, Glyph::Edit, "Edit", "\u{2318}E"),
+    (Item::Edit, Glyph::Edit, "Edit", if cfg!(target_os = "macos") { "\u{2318}E" } else { "Ctrl+E" }),
     (Item::Duplicate, Glyph::Copy, "Duplicate", ""),
     (Item::Delete, Glyph::Delete, "Delete", ""),
 ];

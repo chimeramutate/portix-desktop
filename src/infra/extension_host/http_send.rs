@@ -83,10 +83,12 @@ fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<
         return Err(format!("{method} is not a method Portix sends."));
     }
     let timeout = match settings.timeout_ms {
-        0 => TIMEOUT,
-        ms => Duration::from_millis(ms.min(TIMEOUT_MAX).into()),
+        0 => Some(TIMEOUT),
+        // The largest asks for no limit: it waits until answered or cancelled.
+        u32::MAX => None,
+        ms => Some(Duration::from_millis(ms.min(TIMEOUT_MAX).into())),
     };
-    let mut config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout));
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(timeout);
     if !settings.follow_redirects {
         config = config.max_redirects(0).max_redirects_will_error(false);
     }
@@ -108,7 +110,7 @@ fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<
         builder = builder.header("Content-Type", kind);
     }
     let started = Instant::now();
-    let said = |e: &ureq::Error| said(e, timeout);
+    let said = |e: &ureq::Error| said(e, timeout.unwrap_or_default());
     let answer = if body.is_empty() {
         builder.body(()).map_err(|e| e.to_string()).and_then(|r| agent.run(r).map_err(|e| said(&e)))
     } else {

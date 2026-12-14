@@ -201,7 +201,7 @@ impl Workspace {
                     .hover(|h| h.bg(rgb(p.surface_dark)))
                     .focus(|f| f.bg(rgb(p.surface_dark)))
                     .tooltip(ui::tooltip("Duplicate".into()))
-                    .child("\u{29c9}")
+                    .child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::Copy, p.muted)).size(px(14.)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // A tab to the left may have closed since this rendered.
                         let Some(s) = this.sessions.get(ix) else { return };

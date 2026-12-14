@@ -140,6 +140,7 @@ interface http {
     /// How `send-with` sends.
     record settings {
         /// How long to wait for the whole answer; 0 waits 30 s, and at most 600000 (10 minutes).
+        /// 4294967295, the largest, waits with no limit (Portix 0.1.15 and later).
         timeout-ms: u32,
         /// False hands back a 3xx answer as it is, with its Location and Set-Cookie.
         follow-redirects: bool,

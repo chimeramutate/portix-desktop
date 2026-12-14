@@ -41,6 +41,13 @@ pub struct TextInput {
     /// Each line as drawn, with the offset it starts at in the display text.
     last_layout: Option<Vec<(usize, ShapedLine)>>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// A multiline box's first row in view, as the wheel or the cursor left
+    /// it; the cursor where it was when last drawn, and how many rows show.
+    scroll_row: usize,
+    cursor_seen: Option<usize>,
+    rows_shown: usize,
+    /// Wheel movement not yet a whole row.
+    wheel_rest: f32,
     multiline: bool,
     /// Long lines go on below instead of sliding sideways.
     wrap: bool,
@@ -264,6 +271,10 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_row: 0,
+            cursor_seen: None,
+            rows_shown: 0,
+            wheel_rest: 0.,
             is_selecting: false,
             allow: |c| !c.is_control(),
             multiline: false,
@@ -519,6 +530,26 @@ impl TextInput {
             self.select_to(self.next_boundary(self.cursor_offset()), cx)
         }
         self.replace_text_in_range(None, "", window, cx)
+    }
+
+    /// The wheel over a multiline box moves its rows; at either end it goes on to the page.
+    fn on_scroll_wheel(&mut self, event: &gpui::ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let total = self.last_layout.as_ref().map_or(0, Vec::len);
+        let last = total.saturating_sub(self.rows_shown);
+        if last == 0 {
+            return;
+        }
+        let rows = self.wheel_rest - f32::from(event.delta.pixel_delta(px(LINE)).y) / LINE;
+        let whole = rows.trunc();
+        let to = (self.scroll_row as f32 + whole).clamp(0., last as f32) as usize;
+        if to == self.scroll_row && whole != 0. {
+            self.wheel_rest = 0.;
+            return;
+        }
+        self.wheel_rest = rows - whole;
+        self.scroll_row = to;
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -867,6 +898,8 @@ struct PrepaintState {
     /// In a code box: each line's number, by row, and the band behind the cursor's row.
     numbers: Vec<(usize, ShapedLine)>,
     lit: Option<PaintQuad>,
+    /// The first row in view and how many show.
+    rows: (usize, usize),
 }
 
 impl IntoElement for TextElement {
@@ -994,10 +1027,17 @@ impl Element for TextElement {
             start = end + 1;
         }
 
-        // Text wider or taller than the box slides just enough to keep the cursor in view.
+        // Text wider or taller than the box slides just enough to keep the cursor in view;
+        // the wheel moves the rows too, until the cursor moves again.
         let (row, x) = place(&lines, cursor);
         let scroll_x = if wrap { px(0.) } else { (x + px(2.) - bounds.size.width).max(px(0.)) };
-        let scroll_y = (px(LINE) * (row + 1) as f32 - bounds.size.height).max(px(0.));
+        let shown_rows = ((f32::from(bounds.size.height) / LINE).floor() as usize).max(1);
+        let mut first = input.scroll_row;
+        if input.cursor_seen != Some(cursor) {
+            first = first.min(row).max((row + 1).saturating_sub(shown_rows));
+        }
+        let first = first.min(lines.len().saturating_sub(shown_rows));
+        let scroll_y = px(LINE) * first as f32;
         let (left, top) = (bounds.left() - scroll_x, bounds.top() - scroll_y);
         let (selection, cursor) = if selected_range.is_empty() {
             let quad = fill(Bounds::new(point(left + x, top + px(LINE) * row as f32), size(px(2.), px(LINE))), rgb(p.accent));
@@ -1037,7 +1077,7 @@ impl Element for TextElement {
         } else {
             (Vec::new(), None)
         };
-        PrepaintState { lines: Some(lines), cursor, selection, origin: point(left, top), numbers, lit }
+        PrepaintState { lines: Some(lines), cursor, selection, origin: point(left, top), numbers, lit, rows: (first, shown_rows) }
     }
 
     fn paint(
@@ -1087,6 +1127,8 @@ impl Element for TextElement {
             // Wrapped rows set the box's height, known only now.
             let regrow = input.wrap && input.last_layout.as_ref().map(Vec::len) != Some(lines.len());
             input.last_layout = Some(lines);
+            (input.scroll_row, input.rows_shown) = prepaint.rows;
+            input.cursor_seen = Some(to_display(&input.content, input.hidden(), input.cursor_offset()));
             input.last_bounds = Some(Bounds::from_corners(origin, bounds.bottom_right()));
             regrow
         });
@@ -1137,6 +1179,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .when(self.multiline, |d| d.on_scroll_wheel(cx.listener(Self::on_scroll_wheel)))
             .w_full()
             .relative()
             // 32 tall, like a button beside it; the text sits 5 from the top.
