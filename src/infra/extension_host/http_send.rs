@@ -1,10 +1,10 @@
-//! `http::send` for extensions: one request, its whole answer as text.
+//! `http::send` for extensions: one request, its whole answer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::http::{Header, Part, Payload, Request, Response, Settings};
+use super::http::{Header, Part, Payload, Request, Response, ResponseBytes, Settings};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest `send-with` waits.
@@ -22,7 +22,7 @@ pub fn plain() -> Settings {
 
 /// `stop` set while it waits gives up on the answer; the request itself runs
 /// out on its own. `allowed` says whether a file may be read for the body.
-pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, stop: &AtomicBool) -> Result<Response, String> {
+pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, stop: &AtomicBool) -> Result<ResponseBytes, String> {
     let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || drop(tx.send(send_now(request, settings, body))));
@@ -77,7 +77,7 @@ fn body(request: &Request, payload: Option<Payload>, allowed: impl Fn(&std::path
     }
 }
 
-fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<Response, String> {
+fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<ResponseBytes, String> {
     let method = request.method.trim().to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err(format!("{method} is not a method Portix sends."));
@@ -119,7 +119,12 @@ fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<
     let status = answer.status().as_u16();
     let body = answer.body_mut().with_config().limit(BODY_MAX).read_to_vec().map_err(|e| said(&e))?;
     let millis = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-    Ok(Response { status, headers, body: String::from_utf8_lossy(&body).into_owned(), millis })
+    Ok(ResponseBytes { status, headers, body, millis })
+}
+
+/// The answer with its body as text, as `send` and `send-with` give it.
+pub fn text(r: ResponseBytes) -> Response {
+    Response { status: r.status, headers: r.headers, body: String::from_utf8_lossy(&r.body).into_owned(), millis: r.millis }
 }
 
 /// Why there is no answer, in words a person can act on.
@@ -164,7 +169,8 @@ mod tests {
         assert!(seen.starts_with("post /users?id=1 http/1.1"), "{seen}");
         assert!(seen.contains("x-token: abc"), "{seen}");
         assert_eq!(answer.status, 404);
-        assert_eq!(answer.body, "{\"err\":\"no\"}\n");
+        assert_eq!(answer.body, b"{\"err\":\"no\"}\n");
+        assert_eq!(text(answer.clone()).body, "{\"err\":\"no\"}\n");
         assert!(answer.headers.iter().any(|h| h.name == "content-type" && h.value == "application/json"));
     }
 
