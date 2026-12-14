@@ -170,6 +170,18 @@ interface http {
 
     /// `send` with settings, and a body of form parts or a file.
     send-with: func(request: request, settings: settings, payload: option<payload>) -> result<response, string>;
+
+    /// An answer with its body as it came, for an image or a file to keep.
+    record response-bytes {
+        status: u16,
+        headers: list<header>,
+        /// At most 10 MB is read.
+        body: list<u8>,
+        millis: u32,
+    }
+
+    /// `send-with`, with the answer's body as bytes rather than text.
+    send-bytes: func(request: request, settings: settings, payload: option<payload>) -> result<response-bytes, string>;
 }
 
 /// The user's SSH profiles that the user allowed this extension to use, in

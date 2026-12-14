@@ -248,10 +248,14 @@ impl http::Host for State {
         if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
-        http_send::send(request, http_send::plain(), None, |_| false, &self.stop)
+        http_send::send(request, http_send::plain(), None, |_| false, &self.stop).map(http_send::text)
     }
 
     fn send_with(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::Response, String> {
+        self.send_bytes(request, settings, payload).map(http_send::text)
+    }
+
+    fn send_bytes(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::ResponseBytes, String> {
         let may = |url: &str| portix_extension::manifest::may_connect(&self.capabilities, url);
         if !may(&request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));

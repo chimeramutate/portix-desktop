@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Pick, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
@@ -241,6 +242,42 @@ fn pane_split_min(ratio: f32, width: f32, min: f32) -> f32 {
         return width / 2.;
     }
     (ratio * width).clamp(min, width - min)
+}
+
+/// Bytes an extension gave in base64.
+fn b64(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(text.trim()).ok()
+}
+
+/// An image from base64, kept for the next frames: decoding is not redone on every draw.
+fn image_of(data: &str) -> Option<Arc<gpui::Image>> {
+    use std::hash::{Hash, Hasher};
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, Arc<gpui::Image>>>> = std::sync::OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    let id = h.finish();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(img) = cache.get(&id) {
+        return Some(img.clone());
+    }
+    let bytes = b64(data)?;
+    let format = match bytes.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => gpui::ImageFormat::Png,
+        [0xFF, 0xD8, ..] => gpui::ImageFormat::Jpeg,
+        [b'G', b'I', b'F', ..] => gpui::ImageFormat::Gif,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => gpui::ImageFormat::Webp,
+        [b'B', b'M', ..] => gpui::ImageFormat::Bmp,
+        b if String::from_utf8_lossy(&b[..b.len().min(512)]).contains("<svg") => gpui::ImageFormat::Svg,
+        _ => return None,
+    };
+    // ponytail: a few images at once; a response pane shows one.
+    if cache.len() >= 8 {
+        cache.clear();
+    }
+    let img = Arc::new(gpui::Image::from_bytes(format, bytes));
+    cache.insert(id, img.clone());
+    Some(img)
 }
 
 /// What a tree's menu sends when `action` is picked on `item`.
@@ -1669,8 +1706,8 @@ impl Workspace {
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
-            Node::Save { id, label, name, content } => {
-                let (k, sid, name, content) = (key.clone(), id.clone(), name.clone(), content.clone());
+            Node::Save { id, label, name, content, base64 } => {
+                let (k, sid, name, content, base64) = (key.clone(), id.clone(), name.clone(), content.clone(), *base64);
                 div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let dir = crate::infra::ssh::backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(crate::infra::ssh::backend::home).unwrap_or_default();
@@ -1679,13 +1716,38 @@ impl Workspace {
                         cx.spawn(async move |this, cx| {
                             let Ok(Ok(Some(path))) = picked.await else { return };
                             let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let wrote = runtime().spawn_blocking(move || std::fs::write(&path, content).map_err(|e| e.to_string())).await.unwrap_or_else(|e| Err(e.to_string()));
+                            let wrote = runtime()
+                                .spawn_blocking(move || {
+                                    let bytes = if base64 { b64(&content).ok_or("The file's bytes are not valid base64.")? } else { content.into_bytes() };
+                                    std::fs::write(&path, bytes).map_err(|e| e.to_string())
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string()));
                             let _ = this.update(cx, |this, cx| match wrote {
                                 Ok(()) => this.extension_call(k, Some((sid, file)), cx),
                                 Err(e) => this.toast("Could not save the file".into(), e, None, cx),
                             });
                         })
                         .detach();
+                    })))
+                    .into_any_element()
+            }
+            // An image from its bytes; one that cannot be read says so.
+            Node::Image { data, height } => match image_of(data) {
+                Some(img) => div().flex().child(gpui::img(img).max_w_full().max_h(px(height.unwrap_or(360.).clamp(16., 4096.))).object_fit(gpui::ObjectFit::Contain)).into_any_element(),
+                None => div().text_sm().text_color(rgb(p.muted)).child("This image cannot be shown.").into_any_element(),
+            },
+            // A page of Portix's own in the system's browser.
+            Node::Open { label, name, content } => {
+                let (k, name, content) = (key.clone(), name.clone(), content.clone());
+                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-open-{name}", key.1)), label, false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let dir = std::env::temp_dir().join("portix-pages").join(&k.0);
+                        let path = dir.join(&name);
+                        let opened = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &content)).and_then(|_| crate::infra::sftp::apps::open_url(&path.to_string_lossy()));
+                        if let Err(e) = opened {
+                            this.toast("Could not open the page".into(), e.to_string(), None, cx);
+                        }
                     })))
                     .into_any_element()
             }
