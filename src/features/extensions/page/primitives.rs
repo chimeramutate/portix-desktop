@@ -7,7 +7,7 @@ use gpui::{KeyDownEvent, ScrollHandle, UniformListScrollHandle};
 use portix_extension::ui::{Direction, Key as Keystroke, Mark, Place, Style, TextSize, Token, TreeItem};
 
 /// A theme colour by its token.
-fn color(p: &Palette, t: Token) -> u32 {
+pub(super) fn color(p: &Palette, t: Token) -> u32 {
     match t {
         Token::Bg => p.bg,
         Token::Surface => p.surface,
@@ -20,6 +20,10 @@ fn color(p: &Palette, t: Token) -> u32 {
         Token::Amber => p.amber,
         Token::Danger => p.danger,
         Token::Selected => p.selected,
+        Token::Cyan => p.cyan,
+        // ponytail: the kit's palette has no purple yet; move it there when a second use comes.
+        Token::Purple if p.bg == portix_ui::DARK.bg => 0xC084FC,
+        Token::Purple => 0x7E22CE,
     }
 }
 
@@ -219,10 +223,17 @@ impl Workspace {
                 let d = styled(div(), style, p);
                 if marks.is_empty() { d.child(text.clone()) } else { d.child(marked(text.clone(), marks, p)) }.into_any_element()
             }
-            Node::Icon { name, color: tint, size: px_size } => match Glyph::named(name) {
-                Some(g) => gpui::img(crate::ui::icons::glyph(g, tint.map_or(p.text, |t| color(p, t)))).size(px(px_size.unwrap_or(16.).clamp(8., 64.))).flex_none().into_any_element(),
-                None => div().into_any_element(),
-            },
+            Node::Icon { name, color: tint, size: px_size } => {
+                // "file:python" is a file icon of Portix's own, in its own colours, as a language's logo.
+                let image = match name.strip_prefix("file:") {
+                    Some(file) => crate::ui::icons::bundled(file),
+                    None => Glyph::named(name).map(|g| crate::ui::icons::glyph(g, tint.map_or(p.text, |t| color(p, t)))),
+                };
+                match image {
+                    Some(image) => gpui::img(image).size(px(px_size.unwrap_or(16.).clamp(8., 64.))).flex_none().into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
             Node::Input { id, placeholder, style, submit, multiline, .. } => {
                 let pages = &self.extensions.pages;
                 let Some(input) = pages.inputs.get(&(key.clone(), pages.scoped(key, id), String::new())).cloned() else { return div().into_any_element() };

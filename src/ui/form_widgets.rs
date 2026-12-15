@@ -5,7 +5,7 @@ use portix_ui::{self as ui, Palette, gpui};
 
 use crate::ui::icons::{Glyph, glyph};
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, deferred, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, Window, anchored, canvas, deferred, div, prelude::*, px,
     rgb, transparent_black,
 };
 
@@ -296,7 +296,7 @@ pub fn dropdown(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false, false)
+    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false, false, &[])
 }
 
 /// A floating dropdown with a search box at the top of its list, for a
@@ -313,8 +313,15 @@ pub fn floating_dropdown_search(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     compact: bool,
+    colors: &[u32],
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true, compact)
+    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true, compact, colors)
+}
+
+/// Each floating dropdown's button width, from its last paint, by id.
+fn widths() -> &'static std::sync::Mutex<std::collections::HashMap<SharedString, gpui::Pixels>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<SharedString, gpui::Pixels>>> = std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
 }
 
 /// The options holding `query`, any case, with their index in `options`.
@@ -336,7 +343,11 @@ fn dropdown_in(
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     floating: bool,
     compact: bool,
+    colors: &[u32],
 ) -> Stateful<Div> {
+    // An option's own colour, if it has one, as HTTP methods each do.
+    let tint = |ix: usize| colors.get(ix).copied();
+    let current_tint = options.iter().position(|o| o == current).and_then(tint);
     let on_pick = std::rc::Rc::new(on_pick);
     let on_toggle = std::rc::Rc::new(on_toggle);
     let id = SharedString::from(id.to_owned());
@@ -344,6 +355,7 @@ fn dropdown_in(
         Some((input, query)) => (Some(input), query),
         None => (None, String::new()),
     };
+    let width = widths().lock().unwrap().get(&id).copied().unwrap_or(px(120.));
     let shown = matching_options(&options, &query);
     let none = shown.is_empty();
     let list = shown.into_iter().map(|(ix, label)| {
@@ -357,15 +369,16 @@ fn dropdown_in(
             .justify_between()
             .gap_2()
             .px_3()
-            .py(px(5.))
-            .mx_1()
+            .py(px(if compact { 4. } else { 5. }))
+            .w_full()
             .rounded(px(4.))
             .cursor_pointer()
             .text_sm()
-            .text_color(rgb(if on { p.accent } else { p.text }))
+            .when(compact, |d| d.text_size(px(13.)))
+            .text_color(rgb(tint(ix).unwrap_or(if on { p.accent } else { p.text })))
             .hover(|h| h.bg(rgb(p.selected)))
             .focus(|f| f.bg(rgb(p.selected)))
-            .child(div().min_w_0().truncate().child(label))
+            .child(div().flex_1().w_0().truncate().child(label))
             .when(on, |d| d.child(div().flex_none().child("\u{2713}")))
             .on_click(move |_: &ClickEvent, w, cx| on_pick(ix, w, cx))
     });
@@ -393,11 +406,16 @@ fn dropdown_in(
                 .cursor_pointer()
                 .text_sm()
                 .when(compact, |d| d.text_size(px(13.)))
-                .text_color(rgb(p.text))
+                .text_color(rgb(current_tint.unwrap_or(p.text)))
                 .focus(|f| f.border_color(rgb(p.accent)))
                 // A long choice is cut with an ellipsis inside the box; the arrow stays.
                 .child(div().flex_1().min_w_0().truncate().child(current.to_owned()))
                 .child(crate::ui::icons::caret(open, p.muted))
+                // Its width, for the list's: the list is laid out apart from it, to stay in the window.
+                .when(floating, |d| {
+                    let id = id.clone();
+                    d.child(canvas(move |b, _, _| widths().lock().unwrap().insert(id.clone(), b.size.width), |_, _, _, _| {}).absolute().size_full())
+                })
                 .on_click({
                     let on_toggle = on_toggle.clone();
                     move |_: &ClickEvent, w, cx| on_toggle(w, cx)
@@ -405,7 +423,7 @@ fn dropdown_in(
         )
         .when(open, |d| {
             // A long list scrolls inside the panel instead of running off the window.
-            let items = div().id(SharedString::from(format!("{id}-list"))).flex().flex_col().py_1().max_h(px(280.)).overflow_y_scroll().children(list).when(none, |d| d.child(div().px_3().py(px(6.)).text_sm().text_color(rgb(p.muted)).child("No match")));
+            let items = div().id(SharedString::from(format!("{id}-list"))).w_full().flex().flex_col().p_1().max_h(px(280.)).overflow_y_scroll().children(list).when(none, |d| d.child(div().px_3().py(px(6.)).text_sm().text_color(rgb(p.muted)).child("No match")));
             let panel = div()
                 .flex()
                 .flex_col()
@@ -414,7 +432,7 @@ fn dropdown_in(
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
                 .overflow_hidden()
-                .when_some(search, |d, input| d.child(div().p_2().flex().flex_col().border_b_1().border_color(rgb(p.border)).child(input)))
+                .when_some(search, |d, input| d.child(div().when(compact, |d| d.p_1p5()).when(!compact, |d| d.p_2()).flex().flex_col().border_b_1().border_color(rgb(p.border)).child(input)))
                 .child(items);
             if floating {
                 // Drawn after everything else, so it covers what is below and takes its clicks.
@@ -426,12 +444,14 @@ fn dropdown_in(
                     .top(px(-10_000.))
                     .left(px(-10_000.))
                     .size(px(30_000.))
-                    .occlude()
+                    // Clicks stop here; the wheel still scrolls what is under it, as a sidebar.
+                    .block_mouse_except_scroll()
                     .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, w, cx| on_toggle(w, cx));
                 d.relative()
                     .child(deferred(cover).with_priority(1))
-                    // As wide as the button at least, wider for long options, so a long name reads whole.
-                    .child(deferred(panel.absolute().top_full().left_0().min_w_full().max_w(px(560.)).mt_1().occlude().shadow_lg()).with_priority(2))
+                    // As wide as the button at least, wider for long options, so a long name reads whole;
+                    // moved left as far as needed to stay in the window, as a select at its right edge is.
+                    .child(div().absolute().top_full().left_0().child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel.when(compact, |d| d.w(width.max(px(240.)))).when(!compact, |d| d.min_w(width).max_w(px(560.))).mt_1().occlude().shadow_lg())).with_priority(2)))
             } else {
                 d.child(panel)
             }
