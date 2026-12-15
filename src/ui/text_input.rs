@@ -55,6 +55,8 @@ pub struct TextInput {
     code: bool,
     /// No border or background: a box around it draws them.
     bare: bool,
+    /// A single line 28 tall in 13 px text, for a compact view.
+    pub dense: bool,
     is_selecting: bool,
     /// The characters typing or pasting may add; the rest are dropped.
     allow: fn(char) -> bool,
@@ -281,6 +283,7 @@ impl TextInput {
             wrap: false,
             code: false,
             bare: false,
+            dense: false,
             variables: None,
             hover: None,
             edit: None,
@@ -410,6 +413,12 @@ impl TextInput {
         self.last_layout = None;
         self.last_bounds = None;
         self.is_selecting = false;
+    }
+
+    /// Puts the cursor at the start, so the first lines are the ones in view.
+    pub fn move_to_start(&mut self) {
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
     }
 
     /// Selects the whole content, so typing replaces it.
@@ -934,7 +943,7 @@ impl Element for TextElement {
         // wrapping text, and its text and cursor were then clipped away.
         let style = Style {
             position: Position::Absolute,
-            inset: Edges { top: px(5.).into(), left: px(8. + if self.input.read(cx).code { GUTTER } else { 0. }).into(), right: px(if self.input.read(cx).shown.is_some() { 32. } else { 8. }).into(), bottom: px(5.).into() },
+            inset: Edges { top: px(if self.input.read(cx).dense { 3. } else { 5. }).into(), left: px(8. + if self.input.read(cx).code { GUTTER } else { 0. }).into(), right: px(if self.input.read(cx).shown.is_some() { 32. } else { 8. }).into(), bottom: px(if self.input.read(cx).dense { 3. } else { 5. }).into() },
             ..Style::default()
         };
         (window.request_layout(style, [], cx), ())
@@ -1183,12 +1192,13 @@ impl Render for TextInput {
             .w_full()
             .relative()
             // 32 tall, like a button beside it; the text sits 5 from the top.
-            .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, MAX_LINES) as f32 + 12. } else { 32. }))
+            .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, MAX_LINES) as f32 + 12. } else if self.dense { 28. } else { 32. }))
             // Bare keeps the border's width, unseen, so its text sits where a framed one's does.
             .border_1()
             .when(self.bare, |d| d.border_color(gpui::transparent_black()))
             .when(!self.bare, |d| d.rounded(px(6.)).border_color(rgb(if focused { p.accent } else { crate::ui::form_widgets::INPUT_BORDER })).bg(rgb(p.surface_dark)))
             .text_sm()
+            .when(self.dense, |d| d.text_size(px(13.)))
             .when(self.code && self.multiline, |d| d.font_family(crate::ui::MONO))
             .line_height(px(20.))
             .text_color(rgb(p.text))
