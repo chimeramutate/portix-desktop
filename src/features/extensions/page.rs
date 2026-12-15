@@ -189,6 +189,8 @@ pub struct Pages {
     copied_cell: Option<(Key, String, usize, usize)>,
     /// The search box of the open select's list, when it is long.
     select_search: Option<Entity<TextInput>>,
+    /// The tab finder whose list is open: (view, tabs id), with its search box.
+    tab_find: Option<(Key, String, Entity<TextInput>)>,
     /// A form's text fields: (view, form id, field name).
     inputs: HashMap<(Key, String, String), Entity<TextInput>>,
     /// The `value` each field was last given, so only a new one replaces what was typed.
@@ -245,11 +247,39 @@ pub struct Pages {
 fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     f(node);
     match node {
-        Node::Column { children } | Node::Row { children } | Node::Box { children, .. } | Node::Scroll { children, .. } => children.iter().for_each(|c| each(c, f)),
+        Node::Column { children } | Node::Row { children } | Node::Box { children, .. } | Node::Scroll { children, .. } | Node::Dialog { children, .. } => children.iter().for_each(|c| each(c, f)),
         Node::Split { side: a, main: b } | Node::Panes { left: a, right: b, .. } | Node::Aside { main: a, side: b, .. } => a.iter().chain(b).for_each(|c| each(c, f)),
         Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
+}
+
+/// The sizes a view draws its built-in nodes at.
+struct Sizes {
+    text: f32,
+    small: f32,
+    control: f32,
+    row: f32,
+}
+
+/// Whether a tab's label holds what was typed in the tab finder, in any case; nothing typed keeps all.
+fn tab_matches(label: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || label.to_lowercase().contains(&q)
+}
+
+/// Main's sizes, or the smaller ones of a compact view.
+fn sizes(compact: bool) -> Sizes {
+    if compact {
+        Sizes { text: 13., small: 12., control: 28., row: 28. }
+    } else {
+        Sizes { text: 14., small: 12., control: 32., row: 28. }
+    }
+}
+
+/// A button, 28 tall in 13 px text when the view is compact; otherwise as it came.
+fn fit(b: gpui::Stateful<Div>, compact: bool, z: &Sizes) -> gpui::Stateful<Div> {
+    b.when(compact, |b| b.h(px(z.control)).text_size(px(z.text)))
 }
 
 /// The tile, tab and nav item `tree` has chosen, as one string.
@@ -660,6 +690,7 @@ impl Pages {
     /// Stops an extension that was switched off, removed or updated.
     pub fn stop(&mut self, id: &str) {
         self.runners.remove(id);
+        self.tab_find.take_if(|(k, ..)| k.0 == id);
         self.pages.retain(|(ext, _), _| ext != id);
         self.inputs.retain(|((ext, _), ..), _| ext != id);
         // With the boxes gone, so is what they were given: a box made again
@@ -862,6 +893,7 @@ impl Workspace {
                         let _ = page.update(cx, |this, cx| this.extension_call(at.clone(), Some((event.clone(), value)), cx));
                     }) as crate::ui::text_input::EditVariable
                 });
+                let compact = this.compact(&key);
                 for (form, name, secret, value, (multiline, wrap, code, bare, reveal)) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
@@ -882,6 +914,7 @@ impl Workspace {
                     let pages = &mut this.extensions.pages;
                     let input = pages.inputs[&k].clone();
                     input.update(cx, |i, cx| {
+                        i.dense = compact && !bare && !multiline;
                         i.set_masked(secret, reveal, cx);
                         i.set_variables(variables.clone().map(|(values, scope)| crate::ui::text_input::Variables { values, scope }), cx);
                         i.on_edit_variable(edit_variable.clone());
@@ -889,7 +922,13 @@ impl Workspace {
                     // A new value replaces the text; the same text, sent back after a change, leaves the cursor be.
                     if pages.given.get(&k) != Some(&value) {
                         if input.read(cx).text() != value {
-                            input.update(cx, |i, _| i.set_text(&value));
+                            input.update(cx, |i, _| {
+                                i.set_text(&value);
+                                // Code given anew reads from its first line, as a file opened does.
+                                if multiline && code {
+                                    i.move_to_start();
+                                }
+                            });
                         }
                         pages.given.insert(k, value);
                     }
@@ -961,6 +1000,11 @@ impl Workspace {
         .detach();
     }
 
+    /// Whether the view is drawn at the smaller sizes, by its manifest.
+    fn compact(&self, key: &Key) -> bool {
+        self.extensions.installed.iter().find(|i| i.manifest.id == key.0).and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1)).is_some_and(|v| v.compact)
+    }
+
     pub(crate) fn extension_page_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = self.extensions.pages.current.clone() else { return div().into_any_element() };
         let label = self
@@ -970,12 +1014,14 @@ impl Workspace {
             .find(|i| i.manifest.id == key.0)
             .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
             .map_or_else(|| key.1.clone(), |v| v.label.clone());
+        let c = self.compact(&key);
+        let z = sizes(c);
         let page = self.extensions.pages.pages.get(&key);
         let busy = page.is_some_and(Page::busy);
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -985,7 +1031,7 @@ impl Workspace {
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
-            return self.header(&label, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
@@ -1004,12 +1050,38 @@ impl Workspace {
             // Code made ready at launch answers at once; only a slow start says so.
             None => div().text_sm().text_color(rgb(p.muted)).when(busy, |d| d.child(format!("Starting {label}\u{2026}"))).into_any_element(),
         };
-        self.header(&label, p, cx).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
+        self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
     }
 
     /// The page's question, if it asks one, in a dialog over the whole page.
     fn confirm_view(&self, key: &Key, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(Ok(tree)) = self.extensions.pages.pages.get(key).and_then(|p| p.tree.as_ref()) else { return None };
+        // A dialog: its nodes in Portix's own dialog card, Close or Escape sending its id.
+        let mut dialog = None;
+        each(tree, &mut |n| {
+            if let Node::Dialog { id, title, children, width } = n {
+                dialog.get_or_insert((id.clone(), title.clone(), children, *width));
+            }
+        });
+        if let Some((id, title, children, width)) = dialog {
+            let shut = |k: Key, id: String| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((id.clone(), String::new())), cx));
+            let close = button(p, "ext-dialog-close", "Close", false).on_click(shut(key.clone(), id.clone()));
+            let body: Vec<AnyElement> = children.iter().map(|c| self.ext_node(key, c, p, cx)).collect();
+            let (k, id) = (key.clone(), id.clone());
+            let card = crate::ui::dialogs::overlay_wide(p, width.unwrap_or(640.).clamp(240., 1200.), title, body, [close]);
+            return Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_key_down(cx.listener(move |this, e: &gpui::KeyDownEvent, _, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.extension_call(k.clone(), Some((id.clone(), String::new())), cx);
+                        }
+                    }))
+                    .child(card)
+                    .into_any_element(),
+            );
+        }
         let mut found = None;
         each(tree, &mut |n| {
             if let Node::Confirm { id, title, text, confirm } = n {
@@ -1672,6 +1744,7 @@ impl Workspace {
                 }
             })
             .into_arg(),
+            self.compact(key),
         );
         if inline && label.is_empty() {
             // No label, like a method before an address: as small as its words.
@@ -1706,10 +1779,13 @@ impl Workspace {
     }
 
     fn ext_node(&self, key: &Key, node: &Node, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.compact(key);
+        let z = sizes(c);
         match node {
             // Nothing to draw, and no gap taken: it only keeps the page refreshing.
             // Drawn over the page by `confirm_view`.
-            Node::Refresh { .. } | Node::Confirm { .. } => div().hidden().into_any_element(),
+            // Drawn over the view by `confirm_view`, not where they sit.
+            Node::Refresh { .. } | Node::Confirm { .. } | Node::Dialog { .. } => div().hidden().into_any_element(),
             Node::Column { children } => div().flex().flex_col().gap_3().children(children.iter().map(|c| self.ext_node(key, c, p, cx))).into_any_element(),
             Node::Row { children } => div()
                 .flex()
@@ -1733,6 +1809,8 @@ impl Workspace {
                     TextStyle::Mono => t.text_xs().font_family(crate::ui::MONO),
                     TextStyle::Error => t.text_sm().text_color(rgb(p.danger)),
                 }
+                .when(c && matches!(style, TextStyle::Body | TextStyle::Title | TextStyle::Error), |t| t.text_size(px(z.text)))
+                .when(c && matches!(style, TextStyle::Muted | TextStyle::Mono), |t| t.text_size(px(z.small)))
                 .into_any_element()
             }
             Node::Button { id, label, primary } => {
@@ -1740,21 +1818,21 @@ impl Workspace {
                 // Wrapped, so a column does not stretch the button across.
                 div()
                     .flex()
-                    .child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx))))
+                    .child(fit(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, *primary), c, &z).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((bid.clone(), String::new())), cx))))
                     .into_any_element()
             }
             // The system's file dialog; the chosen path goes to the extension as the event value.
             Node::File { id, label, read, directory } => {
                 let (k, fid) = (key.clone(), id.clone());
                 let pick = if *directory { Pick::Folder } else if *read { Pick::Text } else { Pick::Path };
-                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                div().flex().child(fit(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false), c, &z)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| Self::pick_file(k.clone(), fid.clone(), pick, None, cx))))
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
             Node::Save { id, label, name, content, base64 } => {
                 let (k, sid, name, content, base64) = (key.clone(), id.clone(), name.clone(), content.clone(), *base64);
-                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false)
+                div().flex().child(fit(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false), c, &z)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let dir = crate::infra::ssh::backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(crate::infra::ssh::backend::home).unwrap_or_default();
                         let picked = cx.prompt_for_new_path(&dir, Some(&name));
@@ -1786,7 +1864,7 @@ impl Workspace {
             // A page of Portix's own in the system's browser.
             Node::Open { label, name, content } => {
                 let (k, name, content) = (key.clone(), name.clone(), content.clone());
-                div().flex().child(button(p, gpui::SharedString::from(format!("x-{}-open-{name}", key.1)), label, false)
+                div().flex().child(fit(button(p, gpui::SharedString::from(format!("x-{}-open-{name}", key.1)), label, false), c, &z)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let dir = std::env::temp_dir().join("portix-pages").join(&k.0);
                         let path = dir.join(&name);
@@ -1807,12 +1885,12 @@ impl Workspace {
                 // Its own call still running after a moment: the button stops it, where the user just pressed, as Postman's Send does.
                 let waiting = self.extensions.pages.pages.get(key).is_some_and(|pg| pg.waits_on(id));
                 let ext = key.0.clone();
-                let stop = button(p, gpui::SharedString::from(format!("x-{}-{id}-cancel", key.1)), "Cancel", false).absolute().inset_0().px_0().bg(rgb(p.bg)).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                let stop = fit(button(p, gpui::SharedString::from(format!("x-{}-{id}-cancel", key.1)), "Cancel", false), c, &z).absolute().inset_0().px_0().bg(rgb(p.bg)).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                     if let Some(r) = this.extensions.pages.runners.get(&ext) {
                         r.cancel();
                     }
                 }));
-                let send_button = button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let send_button = fit(button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true), c, &z).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let mut values = serde_json::Map::new();
                     for (name, secret, input) in &send {
                         values.insert(name.clone(), input.read(cx).text().into());
@@ -1864,16 +1942,17 @@ impl Workspace {
                         div()
                             .id(gpui::SharedString::from(format!("x-{}-{id}-{o}", key.1)))
                             .tab_index(0)
-                            .h(px(32.))
+                            .h(px(z.control))
                             .flex()
                             .items_center()
                             .gap_2()
                             .cursor_pointer()
                             .text_sm()
+                            .when(c, |d| d.text_size(px(z.text)))
                             .text_color(rgb(if picked { p.text } else { p.muted }))
                             .hover(|h| h.text_color(rgb(p.text)))
                             // The size again: a focus style without one draws the label larger.
-                            .focus(|f| f.text_color(rgb(p.text)).text_sm())
+                            .focus(move |f| f.text_color(rgb(p.text)).text_size(if c { gpui::AbsoluteLength::from(px(z.text)) } else { gpui::rems(0.875).into() }))
                             .child(div().size(px(16.)).flex_none().rounded_full().border_2().border_color(rgb(ring)).flex().items_center().justify_center().when(picked, |d| d.child(div().size(px(6.)).rounded_full().bg(rgb(ring)))))
                             .child(o.clone())
                             .on_click({
@@ -1895,7 +1974,7 @@ impl Workspace {
             Node::Aside { id, main, side, open, toggle, tip, icon } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), icon.as_deref().and_then(Glyph::named), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
-            Node::Tabs { id, tabs, selected, closable, add, menu } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), menu, p, cx).into_any_element(),
+            Node::Tabs { id, tabs, selected, closable, add, menu, find, closed } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), menu, (*find, closed), p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Hotbar { id, items, selected, add, main } => {
                 div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
@@ -2171,6 +2250,8 @@ impl Workspace {
 
     #[allow(clippy::too_many_arguments)]
     fn tree_rows(&self, key: &Key, id: &str, items: &[TreeItem], level: usize, selected: Option<&str>, rows: &mut Vec<AnyElement>, p: &'static Palette, cx: &mut Context<Self>) {
+        let c = self.compact(key);
+        let z = sizes(c);
         for item in items {
             let branch = !item.children.is_empty();
             let flip = (key.clone(), format!("{id}\u{1f}{}", item.id));
@@ -2191,15 +2272,16 @@ impl Workspace {
                 .gap_2()
                 .pl(px(6. + 14. * level as f32))
                 .pr_2()
-                .h(px(28.))
+                .h(px(z.row))
                 .rounded(px(6.))
                 .cursor_pointer()
                 .text_sm()
+                .when(c, |d| d.text_size(px(z.text)))
                 .text_color(rgb(if on || branch { p.text } else { p.muted }))
                 .when(on, |d| d.bg(rgb(p.selected)).font_weight(TREE_MEDIUM))
                 .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
                 // The text size again: a focus style without it draws the focused line larger.
-                .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)).text_sm())
+                .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)).text_size(if c { gpui::AbsoluteLength::from(px(z.text)) } else { gpui::rems(0.875).into() }))
                 .child({
                     let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch && !item.folds, |d| d.child(crate::ui::icons::caret(open, p.muted)))
                         // A line that folds on a click points its caret as a file tree's does: down when open, right when shut.
@@ -2691,7 +2773,7 @@ impl Workspace {
     /// a × when closable, and a + at the end when the extension adds tabs.
     /// With `menu`, a right click on a tab opens it as a tree line's menu.
     #[allow(clippy::too_many_arguments)]
-    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, menu: &[String], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, menu: &[String], finder: (bool, &[ExtTab]), p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let actions: Vec<MenuAction> = menu.iter().map(|a| (a.clone(), None, false)).collect();
         let menu_view = self.tree_menu_view(key, id, p, cx);
         let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
@@ -2708,6 +2790,8 @@ impl Workspace {
             }
             handle.clone()
         };
+        let c = self.compact(key);
+        let z = sizes(c);
         let strip = div().id(gpui::SharedString::from(format!("x-{}-{id}-strip", key.1))).min_w_0().overflow_x_scroll().track_scroll(&handle).flex().items_end().children(tabs.iter().enumerate().map(|(ix, t)| {
             let on = selected == Some(t.id.as_str());
             let text = p.text;
@@ -2725,6 +2809,7 @@ impl Workspace {
                 .border_b_2()
                 .border_color(rgb(if on { p.accent } else { p.surface }))
                 .text_sm()
+                .when(c, |d| d.text_size(px(z.text)))
                 .text_color(rgb(if on { p.text } else { p.muted }))
                 .hover(move |h| h.text_color(rgb(text)))
                 .child(div().min_w_0().truncate().child(t.label.clone()))
@@ -2753,7 +2838,7 @@ impl Workspace {
         }));
         // The + stays in view after the tabs, however many there are.
         let bar = div().id(gpui::SharedString::from(format!("x-{}-{id}-bar", key.1))).flex().items_end().border_b_1().border_color(rgb(p.border)).child(strip).children(menu_view);
-        match add {
+        let bar = match add {
             Some(tip) => bar.child(
                 div()
                     .id(gpui::SharedString::from(format!("x-{}-{id}-add", key.1)))
@@ -2770,7 +2855,144 @@ impl Workspace {
                     .on_click(event(format!("{id}-add"), String::new(), key.clone())),
             ),
             None => bar,
+        };
+        match finder {
+            (true, closed) => bar.child(self.tab_finder(key, id, tabs, closed, selected, p, cx)),
+            _ => bar,
         }
+    }
+
+    /// The chevron after a tab strip and its dropdown: a search box, the open
+    /// tabs, then the recently closed ones. A pick sends what a tab click
+    /// sends, or `<id>-reopen` for a closed tab.
+    #[allow(clippy::too_many_arguments)]
+    fn tab_finder(&self, key: &Key, id: &str, tabs: &[ExtTab], closed: &[ExtTab], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+        let z = sizes(self.compact(key));
+        let (k, tid) = (key.clone(), id.to_owned());
+        let input = self.extensions.pages.tab_find.as_ref().filter(|(fk, fid, _)| fk == key && fid == id).map(|(_, _, i)| i.clone());
+        let open = input.is_some();
+        let (k1, id1, dense) = (k.clone(), tid.clone(), self.compact(key));
+        let chevron = div()
+            .id(gpui::SharedString::from(format!("x-{}-{id}-find", key.1)))
+            .tab_index(0)
+            .flex_none()
+            .size(px(28.))
+            .mt(px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|h| h.bg(rgb(p.selected)))
+            .when(!open, |d| d.tooltip(portix_ui::tooltip("Find a tab".into())))
+            .child(crate::ui::icons::caret(open, p.muted))
+            .on_click(cx.listener(move |this: &mut Workspace, _: &ClickEvent, window, cx| {
+                let pages = &mut this.extensions.pages;
+                if pages.tab_find.is_some() {
+                    pages.tab_find = None;
+                } else {
+                    let input = cx.new(|cx| TextInput::new(false, cx));
+                    input.update(cx, |i, _| i.dense = dense);
+                    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                    window.focus(&input.focus_handle(cx));
+                    this.extensions.pages.tab_find = Some((k1.clone(), id1.clone(), input));
+                }
+                cx.notify();
+            }));
+        let Some(input) = input else { return div().relative().flex_none().child(chevron) };
+        let query = input.read(cx).text();
+        // (event name, tab) for every tab the query keeps: open ones first.
+        let pick = |c: &[ExtTab], name: String| c.iter().filter(|t| tab_matches(&t.label, &query)).map(|t| (name.clone(), t.clone())).collect::<Vec<_>>();
+        let open_rows = pick(tabs, tid.clone());
+        let closed_rows = pick(closed, format!("{tid}-reopen"));
+        // Enter with nothing typed stays on the tab in front.
+        let on_front = query.is_empty().then(|| open_rows.iter().find(|(_, t)| Some(t.id.as_str()) == selected)).flatten();
+        let first = on_front.or(open_rows.first()).or(closed_rows.first()).cloned();
+        let row = |ix: String, name: String, t: ExtTab, on: bool| {
+            let (k, v) = (k.clone(), t.id.clone());
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-find-{ix}", key.1)))
+                .tab_index(0)
+                .h(px(z.row))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px_3()
+                .mx_1()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(z.text))
+                .text_color(rgb(if on { p.accent } else { p.text }))
+                .hover(|h| h.bg(rgb(p.selected)))
+                .focus(|f| f.bg(rgb(p.selected)))
+                .child(div().min_w_0().truncate().child(t.label))
+                .on_click(cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| {
+                    this.extensions.pages.tab_find = None;
+                    this.extension_call(k.clone(), Some((name.clone(), v.clone())), cx);
+                }))
+        };
+        let empty = open_rows.is_empty() && closed_rows.is_empty();
+        let header = div().px_3().pt_2().pb_1().text_size(px(z.small)).text_color(rgb(p.muted)).child("Recently closed");
+        let list = div()
+            .id(gpui::SharedString::from(format!("x-{}-{id}-find-list", key.1)))
+            .flex()
+            .flex_col()
+            .py_1()
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .children(open_rows.into_iter().enumerate().map(|(i, (n, t))| {
+                let on = selected == Some(t.id.as_str());
+                row(format!("o{i}"), n, t, on)
+            }))
+            .when(!closed_rows.is_empty(), |d| d.child(header))
+            .children(closed_rows.into_iter().enumerate().map(|(i, (n, t))| row(format!("c{i}"), n, t, false)))
+            .when(empty, |d| {
+                let none = if query.trim().is_empty() { "No tabs open" } else { "No match" };
+                d.child(div().px_3().py(px(6.)).text_size(px(z.text)).text_color(rgb(p.muted)).child(none))
+            });
+        let k2 = k.clone();
+        let search = div()
+            .p_2()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .key_context("FindBox")
+            .on_action(cx.listener(move |this, _: &PathGo, _, cx| {
+                this.extensions.pages.tab_find = None;
+                match &first {
+                    Some((name, t)) => this.extension_call(k2.clone(), Some((name.clone(), t.id.clone())), cx),
+                    None => cx.notify(),
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindClose, _, cx| {
+                this.extensions.pages.tab_find = None;
+                cx.notify();
+            }))
+            // TextInput has no placeholder, so the hint is drawn over it while it is empty.
+            .child(div().relative().child(input).when(query.is_empty(), |d| d.child(div().absolute().top_0().left(px(9.)).h_full().flex().items_center().text_size(px(z.text)).text_color(rgb(p.muted)).child("Search tabs"))));
+        let panel = div().w(px(320.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface)).overflow_hidden().occlude().shadow_lg()
+            // Escape from a row too, not only from the search box.
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| if e.keystroke.key == "escape" { this.extensions.pages.tab_find = None; cx.notify(); }))
+            .child(search).child(list);
+        // A cover over the window under the list: a press anywhere else closes it.
+        let cover = div()
+            .id(gpui::SharedString::from(format!("x-{}-{id}-find-cover", key.1)))
+            .absolute()
+            .top(px(-10_000.))
+            .left(px(-10_000.))
+            .size(px(30_000.))
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this: &mut Workspace, _: &gpui::MouseDownEvent, _, cx| {
+                this.extensions.pages.tab_find = None;
+                cx.notify();
+            }));
+        div()
+            .relative()
+            .flex_none()
+            .child(chevron)
+            .child(gpui::deferred(cover).with_priority(1))
+            .child(gpui::deferred(gpui::anchored().offset(gpui::point(px(0.), px(32.))).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2))
     }
 
     /// Moves a log's find bar to the next or previous match.
@@ -3538,6 +3760,14 @@ mod tests {
     use portix_ui as ui;
 
     #[test]
+    fn tab_finder_matches_any_case_and_empty_matches_all() {
+        assert!(tab_matches("Query 1", "QUE"));
+        assert!(tab_matches("Query 1", "y 1"));
+        assert!(tab_matches("Query 1", ""));
+        assert!(!tab_matches("Query 1", "orders"));
+    }
+
+    #[test]
     fn forms_and_pairs_inside_panes_are_found() {
         let tree = Node::Panes {
             left: vec![Node::Form { id: "f".into(), fields: vec![], submit: String::new(), inline: false, change: Some("f".into()) }],
@@ -3626,9 +3856,16 @@ mod tests {
     }
 
     #[test]
+    fn a_compact_view_is_drawn_smaller() {
+        let (big, small) = (sizes(false), sizes(true));
+        assert_eq!((big.text, big.small, big.control, big.row), (14., 12., 32., 28.));
+        assert_eq!((small.text, small.small, small.control, small.row), (13., 12., 28., 28.));
+    }
+
+    #[test]
     fn each_tile_and_tab_keeps_its_own_fields() {
         let tree = |tile: &str, tab: &str| {
-            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None, menu: vec![] };
+            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] };
             Node::Hotbar { id: "h".into(), items: vec![], selected: Some(tile.into()), add: true, main: Box::new(Node::Column { children: vec![tabs] }) }
         };
         let a = scope_of(&tree("dev", "1"));

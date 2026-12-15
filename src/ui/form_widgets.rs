@@ -296,7 +296,7 @@ pub fn dropdown(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false)
+    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false, false)
 }
 
 /// A floating dropdown with a search box at the top of its list, for a
@@ -312,8 +312,9 @@ pub fn floating_dropdown_search(
     search: Option<(AnyElement, String)>,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    compact: bool,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true)
+    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true, compact)
 }
 
 /// The options holding `query`, any case, with their index in `options`.
@@ -334,6 +335,7 @@ fn dropdown_in(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     floating: bool,
+    compact: bool,
 ) -> Stateful<Div> {
     let on_pick = std::rc::Rc::new(on_pick);
     let on_toggle = std::rc::Rc::new(on_toggle);
@@ -378,7 +380,7 @@ fn dropdown_in(
                 .tab_index(0)
                 .min_w_0()
                 .overflow_hidden()
-                .h(px(32.))
+                .h(px(if compact { 28. } else { 32. }))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -390,6 +392,7 @@ fn dropdown_in(
                 .bg(rgb(p.surface_dark))
                 .cursor_pointer()
                 .text_sm()
+                .when(compact, |d| d.text_size(px(13.)))
                 .text_color(rgb(p.text))
                 .focus(|f| f.border_color(rgb(p.accent)))
                 // A long choice is cut with an ellipsis inside the box; the arrow stays.
