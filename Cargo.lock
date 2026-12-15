@@ -4887,9 +4887,12 @@ version = "0.1.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "cocoa 0.26.0",
  "embed-resource",
+ "h2",
+ "http",
  "libc",
  "objc",
  "portix-extension",
@@ -4901,18 +4904,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "toml 0.8.23",
  "tungstenite",
  "ureq",
  "wasmtime",
  "wasmtime-wasi",
+ "webpki-roots 1.0.12",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "portix-extension"
 version = "0.1.3"
-source = "git+https://github.com/chimeramutate/portix-extension?rev=ce949cd11d18c513006986586d517f282518c42a#ce949cd11d18c513006986586d517f282518c42a"
+source = "git+https://github.com/chimeramutate/portix-extension?rev=0560c180c1fb4891debcdac3e4039a118eee6078#ce949cd11d18c513006986586d517f282518c42a"
 dependencies = [
  "flate2",
  "serde",

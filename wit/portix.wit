@@ -216,6 +216,47 @@ interface streams {
     close: func(id: u32);
 }
 
+/// gRPC calls over HTTP/2 to an address the extension may connect to: h2c
+/// for http://, TLS for https://. Messages go and come as protobuf bytes;
+/// the extension encodes and decodes them (Portix 0.1.16 and later).
+interface grpc {
+    use http.{header};
+
+    record request {
+        /// http://host:port or https://host:port.
+        url: string,
+        /// The method's path, as /package.Service/Method.
+        method: string,
+        /// Sent as the call's headers, such as authorization.
+        metadata: list<header>,
+        /// Each message sent, in order, before the call is closed: one for
+        /// a unary call.
+        messages: list<list<u8>>,
+        /// How long to wait for the whole answer; 0 waits with no limit.
+        /// Sent as grpc-timeout: the server ends a stream there with status
+        /// 4 and the messages it sent.
+        timeout-ms: u32,
+        /// False accepts any certificate.
+        verify-tls: bool,
+    }
+
+    record answer {
+        /// grpc-status: 0 is OK.
+        status: u32,
+        /// grpc-message, when the server said why.
+        message: string,
+        headers: list<header>,
+        trailers: list<header>,
+        /// Each message the server sent, in order.
+        messages: list<list<u8>>,
+        millis: u32,
+    }
+
+    /// Sends the call and waits until the server ends it, or why there is
+    /// no answer (no connection, not HTTP/2, a timeout, Cancel).
+    call: func(request: request) -> result<answer, string>;
+}
+
 /// The user's SSH profiles that the user allowed this extension to use, in
 /// the profile's settings, and commands on them over Portix's SSH. A call
 /// runs only if one of the extension's `ssh:exec` capabilities allows that
@@ -258,6 +299,7 @@ world extension {
     import ssh;
     import http;
     import streams;
+    import grpc;
 
     /// View `view` (an id from `[views.*]` in extension.toml) as a UI tree,
     /// JSON in the layout of the `ui` module of the portix-extension crate.

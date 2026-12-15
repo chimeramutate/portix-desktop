@@ -22,14 +22,20 @@ serde_json = "1"
 # Extension manifests are TOML, as in Zed; already in the lock through another crate.
 toml = "0.8"
 # The extension rules, shared with the portix-extension tool so both check the same way.
-portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "ce949cd11d18c513006986586d517f282518c42a" }
+portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "0560c180c1fb4891debcdac3e4039a118eee6078" }
 # Runs extensions' code: WebAssembly components, sandboxed.
 wasmtime = "=48.0.7"
 wasmtime-wasi = "=48.0.7"
 # Downloads the Store's list and packages (rustls, no OpenSSL).
 ureq = "3"
 portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "9ad5d047fff19083097f9381556745814a6e34ea" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+# gRPC for extensions: HTTP/2 over TCP or TLS.
+h2 = "0.4"
+http = "1"
+bytes = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 # ponytail: below 0.2.191, which dropped ENOATTR on Linux that gpui's xattr 0.2.3 needs; lift once gpui moves to xattr 1.
 libc = ">=0.2, <0.2.191"
 anyhow = "1"

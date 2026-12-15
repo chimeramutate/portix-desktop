@@ -7,6 +7,7 @@
 //! reach is the host interfaces below, each checked against the capabilities
 //! the user accepted at install.
 
+mod grpc_call;
 mod http_send;
 mod process_run;
 mod stream_run;
@@ -28,7 +29,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({ path: "wit", world: "extension" });
 
-use self::portix::extension::{files, folders, host, http, process, secrets, ssh, storage, streams};
+use self::portix::extension::{files, folders, grpc, host, http, process, secrets, ssh, storage, streams};
 
 /// Per call: plenty for building a view from a few thousand rows, and a hard
 /// stop for a loop that never ends.
@@ -270,6 +271,15 @@ impl http::Host for State {
         }
         let data = self.data.clone();
         http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), &self.stop)
+    }
+}
+
+impl grpc::Host for State {
+    fn call(&mut self, request: grpc::Request) -> Result<grpc::Answer, String> {
+        if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
+            return Err(format!("This extension may not connect to {}.", request.url));
+        }
+        grpc_call::call(request, &self.stop)
     }
 }
 
