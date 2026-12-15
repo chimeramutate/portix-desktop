@@ -1684,11 +1684,12 @@ impl Workspace {
 
     /// A dropdown with its label: above it, or beside it in a row of controls.
     #[allow(clippy::too_many_arguments)]
-    fn select(&self, key: &Key, id: &str, label: &str, options: &[String], selected: Option<&str>, inline: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn select(&self, key: &Key, id: &str, label: &str, options: &[String], selected: Option<&str>, colors: &[portix_extension::ui::Token], search: bool, inline: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.to_owned()));
-        // More than a screenful gets a search box; Enter picks the first match.
-        let many = options.len() > 8;
+        // More than a screenful gets a search box, as does one that asks; Enter picks the first match.
+        let many = search || options.len() > 8;
         let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.to_owned(), id.to_owned(), options.to_vec());
+        let dense = self.compact(key);
         let search = self.extensions.pages.select_search.clone().filter(|_| open && many).map(|input| {
             let query = input.read(cx).text();
             let first = matching_options(options, &query).first().map(|(i, _)| *i);
@@ -1729,6 +1730,7 @@ impl Workspace {
                 pages.select_search = None;
                 if opening && many {
                     let input = cx.new(|cx| TextInput::new(false, cx));
+                    input.update(cx, |i, _| i.dense = dense);
                     cx.observe(&input, |_, _, cx| cx.notify()).detach();
                     window.focus(&input.focus_handle(cx));
                     this.extensions.pages.select_search = Some(input);
@@ -1745,6 +1747,7 @@ impl Workspace {
             })
             .into_arg(),
             self.compact(key),
+            &colors.iter().map(|t| primitives::color(p, *t)).collect::<Vec<_>>(),
         );
         if inline && label.is_empty() {
             // No label, like a method before an address: as small as its words.
@@ -1796,7 +1799,7 @@ impl Workspace {
                 .gap_x_4()
                 .gap_y_3()
                 .children(children.iter().map(|c| match c {
-                    Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), true, p, cx),
+                    Node::Select { id, label, options, selected, colors, search } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, true, p, cx),
                     c => self.ext_node(key, c, p, cx),
                 }))
                 .into_any_element(),
@@ -1927,7 +1930,7 @@ impl Workspace {
                     .when(!submit.is_empty(), |d| d.child(div().flex().child(div().relative().flex_none().child(send_button.when(waiting, |b| b.invisible())).when(waiting, |d| d.child(stop)))))
                     .into_any_element()
             }
-            Node::Select { id, label, options, selected } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), false, p, cx),
+            Node::Select { id, label, options, selected, colors, search } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, false, p, cx),
             Node::Choice { id, options, selected } => {
                 let on = self.shown(key, id, options, selected.as_deref()).map(str::to_owned);
                 div()
@@ -2302,7 +2305,7 @@ impl Workspace {
                     })
                 })
                 // The tag in a fixed width, so the labels line up.
-                .when(!item.tag.is_empty(), |d| d.child(div().w(px(32.)).flex_none().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.tag.clone())))
+                .when(!item.tag.is_empty(), |d| d.child(div().w(px(32.)).flex_none().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(item.tag_color.map_or(tone, |t| primitives::color(p, t)))).child(item.tag.clone())))
                 .child(match self.tree_rename(key, id, item, cx) {
                     Some(field) => field,
                     None => div().flex_1().w_0().truncate().when(branch, |d| d.font_weight(TREE_MEDIUM)).child(item.label.clone()).into_any_element(),
@@ -2314,7 +2317,8 @@ impl Workspace {
                         Some(Status::Error) => p.danger,
                         _ => p.muted,
                     };
-                    d.child(div().flex_none().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.badge.clone()))
+                    // A little more room than the gap: a cut label otherwise runs into it on Linux.
+                    d.child(div().flex_none().ml_1().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.badge.clone()))
                 });
             let row = if branch && !item.opens {
                 row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

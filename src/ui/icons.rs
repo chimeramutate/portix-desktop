@@ -283,18 +283,15 @@ fn icon_name(name: &str, folder: bool) -> &'static str {
 
 /// The icon for a file or folder row, built once per icon.
 pub fn file_icon(name: &str, folder: bool) -> Arc<Image> {
+    bundled(icon_name(name, folder)).unwrap_or_else(|| bundled("file").expect("file.svg is bundled"))
+}
+
+/// A bundled file icon by its own name, such as "python"; built once.
+pub fn bundled(icon: &str) -> Option<Arc<Image>> {
     static CACHE: OnceLock<Mutex<HashMap<&'static str, Arc<Image>>>> = OnceLock::new();
-    let icon = icon_name(name, folder);
+    let (name, bytes) = FILE_ICONS[FILE_ICONS.binary_search_by_key(&icon, |(n, _)| n).ok()?];
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    cache
-        .entry(icon)
-        .or_insert_with(|| {
-            let ix = FILE_ICONS.binary_search_by_key(&icon, |(n, _)| n).unwrap_or_else(|_| {
-                FILE_ICONS.binary_search_by_key(&"file", |(n, _)| n).expect("file.svg is bundled")
-            });
-            svg(FILE_ICONS[ix].1)
-        })
-        .clone()
+    Some(cache.entry(name).or_insert_with(|| svg(bytes)).clone())
 }
 
 #[cfg(test)]
