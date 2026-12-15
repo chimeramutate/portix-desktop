@@ -29,7 +29,13 @@ wasmtime-wasi = "=48.0.7"
 # Downloads the Store's list and packages (rustls, no OpenSSL).
 ureq = "3"
 portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "9ad5d047fff19083097f9381556745814a6e34ea" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+# gRPC for extensions: HTTP/2 over TCP or TLS.
+h2 = "0.4"
+http = "1"
+bytes = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 # ponytail: below 0.2.191, which dropped ENOATTR on Linux that gpui's xattr 0.2.3 needs; lift once gpui moves to xattr 1.
 libc = ">=0.2, <0.2.191"
 anyhow = "1"

@@ -4887,9 +4887,12 @@ version = "0.1.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "cocoa 0.26.0",
  "embed-resource",
+ "h2",
+ "http",
  "libc",
  "objc",
  "portix-extension",
@@ -4901,11 +4904,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "toml 0.8.23",
  "tungstenite",
  "ureq",
  "wasmtime",
  "wasmtime-wasi",
+ "webpki-roots 1.0.12",
  "windows-sys 0.59.0",
 ]
 
