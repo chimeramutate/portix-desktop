@@ -218,7 +218,7 @@ interface streams {
 
 /// gRPC calls over HTTP/2 to an address the extension may connect to: h2c
 /// for http://, TLS for https://. Messages go and come as protobuf bytes;
-/// the extension encodes and decodes them (Portix 0.1.16 and later).
+/// the extension encodes and decodes them (Portix 0.1.15 and later).
 interface grpc {
     use http.{header};
 
