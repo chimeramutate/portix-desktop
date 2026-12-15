@@ -15,7 +15,7 @@ pub mod ssh_exec;
 
 use std::path::PathBuf;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use portix_extension::manifest::{Capability, may_run, may_run_ssh};
@@ -441,7 +441,8 @@ enum Job {
     /// Compiles the code and makes the instance, running none of it, so the first view opens at once.
     Warm,
     Render(String, oneshot::Sender<Result<String, String>>),
-    Event(String, String, String, oneshot::Sender<Result<(), String>>),
+    /// The last field is how many Cancels came before it was asked.
+    Event(String, String, String, oneshot::Sender<Result<(), String>>, u64),
 }
 
 /// A running extension: calls go to its thread, answers come back.
@@ -449,6 +450,8 @@ pub struct Runner {
     jobs: mpsc::Sender<Job>,
     pub console: Arc<Mutex<Console>>,
     stop: Arc<AtomicBool>,
+    /// Cancels so far: an event asked before the last one is dropped, not run late.
+    cancels: Arc<AtomicU64>,
 }
 
 impl Runner {
@@ -462,6 +465,8 @@ impl Runner {
         let log = console.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let cancels = Arc::new(AtomicU64::new(0));
+        let cancelled = cancels.clone();
         let _ = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
             let mut loaded: Option<Loaded> = None;
             for job in rx {
@@ -473,12 +478,20 @@ impl Runner {
                             match job {
                                 Job::Warm => {}
                                 Job::Render(_, reply) => drop(reply.send(Err(e))),
-                                Job::Event(.., reply) => drop(reply.send(Err(e))),
+                                Job::Event(_, _, _, reply, _) => drop(reply.send(Err(e))),
                             }
                             continue;
                         }
                     }
                 }
+                // A click made while a call ran that was then cancelled.
+                let job = match job {
+                    Job::Event(.., reply, asked) if asked < cancelled.load(Ordering::SeqCst) => {
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    job => job,
+                };
                 let Some(l) = loaded.as_mut() else { continue };
                 let _ = l.store.set_fuel(FUEL);
                 // A Cancel before this call is not for it.
@@ -491,7 +504,7 @@ impl Runner {
                         let _ = reply.send(r);
                         failed
                     }
-                    Job::Event(view, id, value, reply) => {
+                    Job::Event(view, id, value, reply, _) => {
                         let r = l.bindings.call_event(&mut l.store, &view, &id, &value).map_err(trap);
                         let failed = r.as_ref().err().cloned();
                         let _ = reply.send(r);
@@ -505,11 +518,13 @@ impl Runner {
                 }
             }
         });
-        Runner { jobs, console, stop }
+        Runner { jobs, console, stop, cancels }
     }
 
     /// Gives up the HTTP request the extension is waiting on.
+    /// Clicks made meanwhile, still waiting their turn, are dropped.
     pub fn cancel(&self) {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
     }
 
@@ -525,7 +540,7 @@ impl Runner {
 
     pub fn event(&self, view: &str, id: &str, value: &str) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.jobs.send(Job::Event(view.to_owned(), id.to_owned(), value.to_owned(), tx));
+        let _ = self.jobs.send(Job::Event(view.to_owned(), id.to_owned(), value.to_owned(), tx, self.cancels.load(Ordering::SeqCst)));
         rx
     }
 }
