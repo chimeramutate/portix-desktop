@@ -53,6 +53,9 @@ pub struct Page {
     loud_since: Option<Instant>,
     /// The choice being sent: its select shows it at once, not when the answer comes.
     sending: Option<(String, String)>,
+    /// The element whose call started the loading: its Send stays Cancel
+    /// while clicks made meanwhile wait behind it.
+    first: Option<String>,
     /// Goes up with each new tree, so what was made from the last one is known stale.
     drawn: u64,
 }
@@ -77,6 +80,35 @@ const BUSY_AFTER: Duration = Duration::from_millis(400);
 impl Page {
     fn busy(&self) -> bool {
         self.loud > 0 && self.loud_since.is_some_and(|t| t.elapsed() >= BUSY_AFTER)
+    }
+
+    /// A call went out; `sending` is the user's event, none for a redraw.
+    fn started(&mut self, sending: Option<(String, String)>, quiet: bool) {
+        self.calls += 1;
+        if !quiet && self.loud == 0 {
+            self.loud_since = Some(Instant::now());
+            self.first = sending.as_ref().map(|(id, _)| id.clone());
+        }
+        self.loud += u32::from(!quiet);
+        if sending.is_some() {
+            self.sending = sending;
+        }
+    }
+
+    fn ended(&mut self, quiet: bool) {
+        self.calls = self.calls.saturating_sub(1);
+        self.loud = self.loud.saturating_sub(u32::from(!quiet));
+        // An earlier call ended: the later choice still shows until its answer.
+        if self.loud == 0 {
+            self.sending = None;
+            self.first = None;
+            self.loud_since = None;
+        }
+    }
+
+    /// Whether `id`'s call is the one still loading.
+    fn waits_on(&self, id: &str) -> bool {
+        self.busy() && self.first.as_deref() == Some(id)
     }
 }
 
@@ -723,15 +755,7 @@ impl Workspace {
         let sending = event.clone().filter(|_| !quiet);
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
         let drawn_after = runner.render(&view);
-        let page = pages.pages.entry(key.clone()).or_default();
-        page.calls += 1;
-        if !quiet && page.loud == 0 {
-            page.loud_since = Some(Instant::now());
-        }
-        page.loud += u32::from(!quiet);
-        if sending.is_some() {
-            page.sending = sending;
-        }
+        pages.pages.entry(key.clone()).or_default().started(sending, quiet);
         if !quiet {
             cx.notify();
             // Still running then: the page says so.
@@ -919,13 +943,7 @@ impl Workspace {
                 }
                 let again = key.clone();
                 let page = this.extensions.pages.pages.entry(key).or_default();
-                page.calls = page.calls.saturating_sub(1);
-                page.loud = page.loud.saturating_sub(u32::from(!quiet));
-                // An earlier call ended: the later choice still shows until its answer.
-                if page.loud == 0 {
-                    page.sending = None;
-                    page.loud_since = None;
-                }
+                page.ended(quiet);
                 if let Some(k) = ssh_exec::take_pending() {
                     this.extensions.pages.host_key = Some(k);
                 }
@@ -1787,7 +1805,7 @@ impl Workspace {
                     .collect();
                 let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
                 // Its own call still running after a moment: the button stops it, where the user just pressed, as Postman's Send does.
-                let waiting = self.extensions.pages.pages.get(key).is_some_and(|pg| pg.busy() && pg.sending.as_ref().is_some_and(|(e, _)| e == id));
+                let waiting = self.extensions.pages.pages.get(key).is_some_and(|pg| pg.waits_on(id));
                 let ext = key.0.clone();
                 let stop = button(p, gpui::SharedString::from(format!("x-{}-{id}-cancel", key.1)), "Cancel", false).absolute().inset_0().px_0().bg(rgb(p.bg)).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                     if let Some(r) = this.extensions.pages.runners.get(&ext) {
@@ -3533,6 +3551,19 @@ mod tests {
             _ => {}
         });
         assert_eq!(ids, ["f", "p"]);
+    }
+
+    #[test]
+    fn a_click_while_sending_keeps_the_cancel_button() {
+        let mut page = Page::default();
+        page.started(Some(("send".into(), "{}".into())), false);
+        page.started(Some(("code-panel".into(), String::new())), false);
+        page.loud_since = Instant::now().checked_sub(BUSY_AFTER);
+        assert!(page.waits_on("send"), "the send still runs: its button is Cancel");
+        assert!(!page.waits_on("code-panel"));
+        page.ended(false);
+        page.ended(false);
+        assert!(!page.waits_on("send"));
     }
 
     #[test]
