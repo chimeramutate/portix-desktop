@@ -229,6 +229,9 @@ pub struct Pages {
     /// is, each as (line, byte in its message), and the view whose log is
     /// being dragged across.
     picked: HashMap<Key, (LogAt, LogAt)>,
+    /// How many lines a log had when older ones were last asked for because
+    /// it did not fill its box: asked again only once that changes.
+    older_asked: RefCell<HashMap<Key, usize>>,
     dragging: Option<Key>,
     /// The time field whose picker is open.
     /// The time range whose quick ranges are open: (view, id).
@@ -3381,7 +3384,25 @@ impl Workspace {
                 }
             });
         });
+        // Too few lines to fill the box, there is nothing to scroll up to the top with:
+        // older ones are asked for at once, until it is full or there are none.
+        let shown = state.viewport_bounds().size.height;
+        if let Some(event) = top_older.2.clone().filter(|_| shown > px(0.) && state.max_offset_for_scrollbar().height <= px(0.) && !rows.is_empty())
+            && self.extensions.pages.older_asked.borrow_mut().insert(key.clone(), rows.len()) != Some(rows.len())
+        {
+            let (this, k) = (cx.entity().downgrade(), key.clone());
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.extensions.pages.pages.get(&k).is_some_and(|p| p.calls == 0) {
+                        this.call(k, Some((event, String::new())), true, cx);
+                    }
+                });
+            });
+        }
         let (aim, aim_list, track) = (scroll.map(|s| s.aim.clone()), state.clone(), state.clone());
+        // The list's width from the last frame: a line measured without it wraps less than
+        // it draws, so a few lines came out taller than counted and the first was cut off.
+        let row_w = Some(track.viewport_bounds().size.width).filter(|w| *w > px(0.));
         let list = list(state, move |ix, _, _| {
             let Some(line) = list_rows.get(ix) else {
                 return div().h(px(room_h)).into_any_element();
@@ -3425,7 +3446,10 @@ impl Workspace {
             let hover = p.selected_soft;
             div()
                 .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
-                .w_full()
+                .map(|d| match row_w {
+                    Some(w) => d.w(w),
+                    None => d.w_full(),
+                })
                 .flex()
                 .items_start()
                 .gap_3()
