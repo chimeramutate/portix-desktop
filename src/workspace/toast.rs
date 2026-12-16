@@ -33,6 +33,9 @@ impl Workspace {
         self.updating = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            // The one found at start may be old by now: a Portix left open for days
+            // would otherwise step through each release in turn.
+            let release = runtime().spawn_blocking(crate::infra::app_update::check).await.ok().and_then(Result::ok).flatten().unwrap_or(release);
             let version = release.version().to_owned();
             let done = runtime().spawn_blocking(move || crate::infra::app_update::install(&release)).await.unwrap_or_else(|e| Err(e.to_string()));
             let watch = this.update(cx, |this, cx| {
