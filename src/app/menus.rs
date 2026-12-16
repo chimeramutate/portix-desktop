@@ -5,7 +5,7 @@ use portix_ui::gpui::{App, Menu, MenuItem, OsAction};
 
 use super::actions::{
     About, CheckForUpdates, Hide, ShowAppearance, ShowTour, HideOthers, Minimize, NewProfile, OpenRepository, Quit, ReleaseNotes, ReportIssue, ShowAll, ToggleFullScreen,
-    UiZoomIn, UiZoomOut, UiZoomReset, Zoom,
+    UiZoomIn, UiZoomOut, UiZoomReset, Zoom, ShowSettings,
 };
 use crate::infra::sftp::apps;
 use crate::ui::text_input;
@@ -68,6 +68,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Actual Size", UiZoomReset),
                 MenuItem::separator(),
                 MenuItem::action("Appearance\u{2026}", ShowAppearance),
+                MenuItem::action("Settings\u{2026}", ShowSettings),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Full Screen", ToggleFullScreen),
             ],

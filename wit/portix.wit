@@ -183,6 +183,16 @@ interface http {
 
     /// `send-with`, with the answer's body as bytes rather than text.
     send-bytes: func(request: request, settings: settings, payload: option<payload>) -> result<response-bytes, string>;
+
+    /// `send-bytes` without waiting for the answer: Portix sends it while the
+    /// extension goes on drawing and taking clicks, and gives its id
+    /// (Portix 0.1.18 and later). An extension has at most 8 going at once.
+    start: func(request: request, settings: settings, payload: option<payload>) -> result<u32, string>;
+    /// The answer to a request `start` sent, once it has come: waits up to
+    /// `wait-ms` (at most 1000) for it. Once given, the id is gone.
+    answer: func(id: u32, wait-ms: u32) -> option<result<response-bytes, string>>;
+    /// Stops a request `start` sent; no answer comes for it.
+    cancel: func(id: u32);
 }
 
 /// Connections that stay open: a WebSocket, or server-sent events. Each needs

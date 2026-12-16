@@ -184,7 +184,13 @@ type OpResult = Result<(), (String, bool)>;
 
 fn remote_op(id: String, f: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> tokio::task::JoinHandle<OpResult> {
     runtime().spawn(async move {
-        let Err(e) = f.await else { return Ok(()) };
+        let timeout_secs = crate::infra::settings::active_ssh_timeouts()[2];
+        let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), f).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("SFTP command timed out after {timeout_secs} seconds")),
+        };
+        let Err(e) = result else { return Ok(()) };
         let e = sftp_error(e);
         let lost = matches!(e, PortixError::SessionNotFound(_)) || !sftp::sftp_is_alive(id).await;
         Err((e.to_string(), lost))

@@ -24,8 +24,8 @@ use crate::ui::text_input::TextInput;
 use crate::workspace::{View, Workspace};
 
 /// A text box a page asks for: its form, its name, secret or not, the text
-/// it starts with, and (multiline, wrap, code, bare, reveal).
-type Wanted = (String, String, bool, String, (bool, bool, bool, bool, bool));
+/// it starts with, and (multiline, wrap, code, bare, reveal, most lines).
+type Wanted = (String, String, bool, String, (bool, bool, bool, bool, bool, usize));
 
 /// What a click on a row of `pairs` changes.
 #[derive(Clone, Copy)]
@@ -53,9 +53,6 @@ pub struct Page {
     loud_since: Option<Instant>,
     /// The choice being sent: its select shows it at once, not when the answer comes.
     sending: Option<(String, String)>,
-    /// The element whose call started the loading: its Send stays Cancel
-    /// while clicks made meanwhile wait behind it.
-    first: Option<String>,
     /// Goes up with each new tree, so what was made from the last one is known stale.
     drawn: u64,
 }
@@ -87,7 +84,6 @@ impl Page {
         self.calls += 1;
         if !quiet && self.loud == 0 {
             self.loud_since = Some(Instant::now());
-            self.first = sending.as_ref().map(|(id, _)| id.clone());
         }
         self.loud += u32::from(!quiet);
         if sending.is_some() {
@@ -101,15 +97,10 @@ impl Page {
         // An earlier call ended: the later choice still shows until its answer.
         if self.loud == 0 {
             self.sending = None;
-            self.first = None;
             self.loud_since = None;
         }
     }
 
-    /// Whether `id`'s call is the one still loading.
-    fn waits_on(&self, id: &str) -> bool {
-        self.busy() && self.first.as_deref() == Some(id)
-    }
 }
 
 /// An extension's code, made ready on its own thread.
@@ -448,7 +439,7 @@ fn log_of(tree: &Node) -> Option<(String, Option<&str>)> {
     each(tree, &mut |n| {
         match n {
             Node::Log { text, lines, follow, .. } => drop(found.get_or_insert((log_text(text, lines), follow.as_deref()))),
-            Node::Viewer { text } => drop(found.get_or_insert((log_text(text, &[]), None))),
+            Node::Viewer { text, .. } => drop(found.get_or_insert((log_text(text, &[]), None))),
             _ => {}
         }
     });
@@ -815,7 +806,7 @@ impl Workspace {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, change, .. } => {
-                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false, f.reveal))));
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false, f.reveal, 0))));
                             if let Some(event) = change {
                                 live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
                             }
@@ -823,8 +814,8 @@ impl Workspace {
                         Node::Pairs { id, rows, .. } => {
                             for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true, secret: None }]).enumerate() {
                                 let secret = r.secret == Some(true);
-                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false, false)));
-                                wanted.push((id.clone(), format!("{i}:v"), secret, r.value.clone(), (false, false, false, false, secret)));
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false, false, 0)));
+                                wanted.push((id.clone(), format!("{i}:v"), secret, r.value.clone(), (false, false, false, false, secret, 0)));
                             }
                             live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect(), secrets: rows.iter().map(|r| r.secret).collect() }));
                         }
@@ -897,10 +888,10 @@ impl Workspace {
                     }) as crate::ui::text_input::EditVariable
                 });
                 let compact = this.compact(&key);
-                for (form, name, secret, value, (multiline, wrap, code, bare, reveal)) in wanted {
+                for (form, name, secret, value, (multiline, wrap, code, bare, reveal, lines)) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).bare(bare).revealable(reveal));
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).max_lines(lines).bare(bare).revealable(reveal));
                         // Typing in a live form sends its fields once the typing stops.
                         let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
                         cx.observe(&input, move |this, input, cx| {
@@ -1008,6 +999,11 @@ impl Workspace {
         self.extensions.installed.iter().find(|i| i.manifest.id == key.0).and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1)).is_some_and(|v| v.compact)
     }
 
+    /// Whether the view asked for the Console bar at its foot.
+    fn has_console(&self, key: &Key) -> bool {
+        key.0 == "kubernetes"
+    }
+
     pub(crate) fn extension_page_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = self.extensions.pages.current.clone() else { return div().into_any_element() };
         let label = self
@@ -1024,7 +1020,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -1034,7 +1030,7 @@ impl Workspace {
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
             let row = div().flex_1().min_h_0().flex().gap_5().pl_2().pr_5().pb_5().child(self.hotbar(&key, id, items, selected.as_deref(), *add, p, cx)).child(beside);
-            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(row).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         let body = match tree {
             Some(Ok(tree)) if connecting(tree) => self.centred(&key, tree, p, cx).flex_1().into_any_element(),
@@ -1053,7 +1049,7 @@ impl Workspace {
             // Code made ready at launch answers at once; only a slow start says so.
             None => div().text_sm().text_color(rgb(p.muted)).when(busy, |d| d.child(format!("Starting {label}\u{2026}"))).into_any_element(),
         };
-        self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx)).children(self.confirm_view(&key, p, cx)).into_any_element()
+        self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().id("ext-view").flex_1().min_h_0().overflow_y_scroll().p_5().pt_0().flex().flex_col().gap_4().child(body)).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element()
     }
 
     /// The page's question, if it asks one, in a dialog over the whole page.
@@ -1888,14 +1884,6 @@ impl Workspace {
                     .filter_map(|f| self.extensions.pages.inputs.get(&(key.clone(), self.extensions.pages.scoped(key, id), f.name.clone())).map(|i| (f.name.clone(), f.secret, i.clone())))
                     .collect();
                 let (k, fid, send) = (key.clone(), id.clone(), inputs.clone());
-                // Its own call still running after a moment: the button stops it, where the user just pressed, as Postman's Send does.
-                let waiting = self.extensions.pages.pages.get(key).is_some_and(|pg| pg.waits_on(id));
-                let ext = key.0.clone();
-                let stop = fit(button(p, gpui::SharedString::from(format!("x-{}-{id}-cancel", key.1)), "Cancel", false), c, &z).absolute().inset_0().px_0().bg(rgb(p.bg)).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
-                    if let Some(r) = this.extensions.pages.runners.get(&ext) {
-                        r.cancel();
-                    }
-                }));
                 let send_button = fit(button(p, gpui::SharedString::from(format!("x-{}-{id}-send", key.1)), submit, true), c, &z).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let mut values = serde_json::Map::new();
                     for (name, secret, input) in &send {
@@ -1915,7 +1903,7 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .children(inputs.into_iter().map(|(_, _, input)| div().flex_1().min_w_0().flex().flex_col().child(input)))
-                        .when(!submit.is_empty(), |d| d.child(div().relative().flex_none().child(send_button.when(waiting, |b| b.invisible())).when(waiting, |d| d.child(stop))))
+                        .when(!submit.is_empty(), |d| d.child(send_button))
                         .into_any_element();
                 }
                 // A form with a body to write takes the page's width.
@@ -1930,7 +1918,7 @@ impl Workspace {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
                         field(p, &shown, input.into_any_element())
                     }))
-                    .when(!submit.is_empty(), |d| d.child(div().flex().child(div().relative().flex_none().child(send_button.when(waiting, |b| b.invisible())).when(waiting, |d| d.child(stop)))))
+                    .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
                     .into_any_element()
             }
             Node::Select { id, label, options, selected, colors, search } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, false, p, cx),
@@ -1971,11 +1959,11 @@ impl Workspace {
             Node::Pairs { id, rows, key_label, value_label } => self.pairs(key, id, rows, key_label, value_label, p, cx),
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
-            Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), false, p, cx),
-            Node::Viewer { text } => self.log(key, text, &[], &[], false, None, true, p, cx),
+            Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), (false, false), p, cx),
+            Node::Viewer { text } => self.log(key, text, &[], &[], false, None, (true, true), p, cx),
             Node::Box { .. } | Node::Label { .. } | Node::Icon { .. } | Node::Input { .. } | Node::Scroll { .. } => self.primitive(key, node, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
-            Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), p, cx).into_any_element(),
+            Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), None, p, cx).into_any_element(),
             Node::Panes { left, right, below, movable } => self.panes(key, left, right, *below, movable.as_deref(), p, cx).into_any_element(),
             Node::Aside { id, main, side, open, toggle, tip, icon } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), icon.as_deref().and_then(Glyph::named), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
@@ -2213,11 +2201,25 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     /// Items in branches that open and close; a click on a leaf sends its id.
     #[allow(clippy::too_many_arguments)]
-    fn tree(&self, key: &Key, id: &str, items: &[TreeItem], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    fn tree(&self, key: &Key, id: &str, items: &[TreeItem], selected: Option<&str>, fold: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         let selected = self.extensions.pages.nav_pending.get(key).map(String::as_str).or(selected);
         let mut rows = Vec::new();
-        self.tree_rows(key, id, items, 0, selected, &mut rows, p, cx);
+        self.tree_rows(key, id, items, 0, (selected, fold), &mut rows, p, cx);
         div().flex().flex_col().gap(px(1.)).pt_1().children(rows).children(self.tree_menu_view(key, id, p, cx))
+    }
+
+    /// Opens or closes a branch: Portix keeps that itself, or with the tree's `fold` the extension is told.
+    fn tree_fold(&mut self, flip: &(Key, String), fold: Option<&(Key, String, String)>, cx: &mut Context<Self>) {
+        match fold {
+            Some((k, event, item)) => self.extension_call(k.clone(), Some((event.clone(), item.clone())), cx),
+            None => {
+                let flipped = &mut self.extensions.pages.tree_flipped;
+                if !flipped.remove(flip) {
+                    flipped.insert(flip.clone());
+                }
+                cx.notify();
+            }
+        }
     }
 
     /// An item's label as a text field, for a rename: Enter sends the name typed, Escape the old one.
@@ -2255,13 +2257,15 @@ impl Workspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tree_rows(&self, key: &Key, id: &str, items: &[TreeItem], level: usize, selected: Option<&str>, rows: &mut Vec<AnyElement>, p: &'static Palette, cx: &mut Context<Self>) {
+    fn tree_rows(&self, key: &Key, id: &str, items: &[TreeItem], level: usize, (selected, fold): (Option<&str>, Option<&str>), rows: &mut Vec<AnyElement>, p: &'static Palette, cx: &mut Context<Self>) {
         let c = self.compact(key);
         let z = sizes(c);
         for item in items {
             let branch = !item.children.is_empty();
             let flip = (key.clone(), format!("{id}\u{1f}{}", item.id));
-            let open = item.open != self.extensions.pages.tree_flipped.contains(&flip);
+            // With `fold`, the extension keeps which are open: its `open` alone says.
+            let open = if fold.is_some() { item.open } else { item.open != self.extensions.pages.tree_flipped.contains(&flip) };
+            let fold_call = fold.map(|e| (key.clone(), e.to_owned(), item.id.clone()));
             let on = (!branch || item.opens) && selected == Some(item.id.as_str());
             let tone = match item.tone {
                 Some(Status::Ok) => p.accent,
@@ -2295,15 +2299,11 @@ impl Workspace {
                         // It keeps a whole-height caret, easier to hit for folding alone.
                         .when(item.folds, |d| d.h_full().w(px(18.)).justify_center().ml(px(-3.)).mr(px(-3.)));
                     // On a branch that opens, the line opens it in a tab and only the caret folds it.
-                    let flip = flip.clone();
+                    let (flip, fold_call) = (flip.clone(), fold_call.clone());
                     caret.when(branch && item.opens, |d| {
                         d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            let flipped = &mut this.extensions.pages.tree_flipped;
-                            if !flipped.remove(&flip) {
-                                flipped.insert(flip.clone());
-                            }
-                            cx.notify();
+                            this.tree_fold(&flip, fold_call.as_ref(), cx);
                         }))
                     })
                 })
@@ -2324,22 +2324,15 @@ impl Workspace {
                     d.child(div().flex_none().ml_1().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tone)).child(item.badge.clone()))
                 });
             let row = if branch && !item.opens {
-                row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let flipped = &mut this.extensions.pages.tree_flipped;
-                    if !flipped.remove(&flip) {
-                        flipped.insert(flip.clone());
-                    }
-                    cx.notify();
-                }))
+                let fold_call = fold_call.clone();
+                row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.tree_fold(&flip, fold_call.as_ref(), cx)))
             } else {
                 let (k, tid, value) = (key.clone(), id.to_owned(), item.id.clone());
                 let folds = (branch && item.folds).then(|| flip.clone());
+                let fold_call = fold_call.clone();
                 row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(flip) = &folds {
-                        let flipped = &mut this.extensions.pages.tree_flipped;
-                        if !flipped.remove(flip) {
-                            flipped.insert(flip.clone());
-                        }
+                        this.tree_fold(flip, fold_call.as_ref(), cx);
                     }
                     this.extensions.pages.nav_pending.insert(k.clone(), value.clone());
                     this.extension_call(k.clone(), Some((tid.clone(), value.clone())), cx)
@@ -2415,7 +2408,7 @@ impl Workspace {
             };
             rows.push(row.into_any_element());
             if branch && open {
-                self.tree_rows(key, id, &item.children, level + 1, selected, rows, p, cx);
+                self.tree_rows(key, id, &item.children, level + 1, (selected, fold), rows, p, cx);
             }
         }
     }
@@ -2662,11 +2655,11 @@ impl Workspace {
         column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)))
     }
 
-    fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let selected = self.extensions.pages.nav_pending.get(key).map(String::as_str).or(selected);
         let shut = &self.extensions.pages.nav_closed;
         let closed = |g: usize| !groups[g].label.is_empty() && shut.contains(&(key.clone(), groups[g].label.clone()));
-        div().flex().flex_col().gap_3().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
+        div().id(gpui::SharedString::from(format!("x-{}-{id}-nav-scroll", key.1))).flex().flex_col().min_h_0().overflow_y_scroll().gap_3().pt_1().children(groups.iter().enumerate().map(|(g, group)| {
             div()
                 .flex()
                 .flex_col()
@@ -3083,7 +3076,7 @@ impl Workspace {
     /// A log with its find bar: every match highlighted, the current one
     /// brighter and scrolled to; with no search, the newest lines in view.
     #[allow(clippy::too_many_arguments)]
-    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, viewer: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn log(&self, key: &Key, text: &str, lines: &[LogLine], columns: &[String], live: bool, older: Option<&str>, (viewer, code): (bool, bool), p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let pages = &self.extensions.pages;
         let input = pages.search(key, LOG).cloned();
         let query = input.as_ref().map(|i| i.read(cx).text()).unwrap_or_default();
@@ -3464,7 +3457,21 @@ impl Workspace {
                 })
                 .cursor_pointer()
                 .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x14)))
-                .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
+                // Code reads as one block: no alternate shading.
+                .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1 && !code, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
+                .when(viewer || code, |d| {
+                    d.child(
+                        div()
+                            .w(px(42.))
+                            .flex_none()
+                            .pr_3()
+                            .text_right()
+                            .text_color(rgb(p.muted))
+                            .border_r_1()
+                            .border_color(rgb(p.border))
+                            .child(format!("{}", ix + 1)),
+                    )
+                })
                 .hover(move |h| h.bg(rgb(hover)))
                 .when(on, |d| d.bg(rgb(p.selected)))
                 .when_some(time_w, |d, w| {
@@ -3635,7 +3642,22 @@ impl Workspace {
             let list = div().relative().flex().flex_col().when(room, |d| d.flex_1()).flex_shrink().min_h_0().child(list.w_full()).children(scrollbar);
             // Closed, only "Copied …" shows in the corner, and only once something was copied.
             let (strip, corner) = if finding { (find, None) } else { (None, find.filter(|_| !copied.is_empty())) };
-            let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().children(strip).children(header).child(list).when(no_match, |d| {
+            let code_title = div()
+                .flex_none()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
+                .font_family(".SystemUIFont")
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(div().flex().items_center().gap_2().child(div().size(px(7.)).rounded_full().bg(rgb(p.accent))).child(if code { "CODE" } else { "RESPONSE" }))
+                .child(div().font_family(crate::ui::MONO).child(format!("{} lines", rows.len())));
+            let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().when(viewer || code, |d| d.child(code_title)).children(strip).children(header).child(list).when(no_match, |d| {
                 d.child(
                     div()
                         .p_4()
@@ -3812,13 +3834,12 @@ mod tests {
     }
 
     #[test]
-    fn a_click_while_sending_keeps_the_cancel_button() {
+    fn another_action_can_be_sent_while_a_request_is_running() {
         let mut page = Page::default();
         page.started(Some(("send".into(), "{}".into())), false);
         page.started(Some(("code-panel".into(), String::new())), false);
         page.loud_since = Instant::now().checked_sub(BUSY_AFTER);
-        assert!(page.waits_on("send"), "the send still runs: its button is Cancel");
-        assert!(!page.waits_on("code-panel"));
+        assert!(page.sending.is_some(), "the in-flight selection remains visible");
         page.ended(false);
         page.ended(false);
         assert!(!page.waits_on("send"));

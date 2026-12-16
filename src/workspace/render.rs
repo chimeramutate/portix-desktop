@@ -5,7 +5,7 @@ use gpui::{ClickEvent, Context, Focusable, MouseButton, Render, Window, WindowCo
 
 use super::{View, Workspace, title};
 use super::zoom;
-use crate::app::actions::{About, CheckForUpdates, ShowAppearance, ShowMenu, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
+use crate::app::actions::{About, CheckForUpdates, ShowAppearance, ShowMenu, ShowSettings, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::{button, icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
@@ -84,6 +84,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
             .on_action(cx.listener(|this, _: &ShowTour, window, cx| this.show_tours_again(window, cx)))
             .on_action(cx.listener(|this, _: &ShowAppearance, window, cx| this.open_appearance(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
+                this.view = View::Settings;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ShowMenu, window, cx| this.open_app_menu(0, window, cx)))
             // Edit's Copy and Paste reach a terminal, which takes its keys itself.
             .on_action(cx.listener(|this, _: &crate::ui::text_input::Copy, window, cx| {
@@ -201,6 +205,7 @@ impl Render for Workspace {
                                 Some(_) if terminals => self.terminals_view(p, cx),
                                 _ if self.view == View::Extensions => self.extensions_view(p, cx),
                                 _ if self.view == View::ExtensionView => self.extension_page_view(p, cx),
+                                _ if self.view == View::Settings => self.settings_view(p, cx),
                                 _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
                                     self.files_view(&self.files[self.active_files], p, cx)
                                 }

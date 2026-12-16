@@ -53,6 +53,8 @@ pub struct TextInput {
     wrap: bool,
     /// Drawn as code: a fixed-width font, line numbers, the cursor's line lit.
     code: bool,
+    /// With `multiline`: the most lines it grows to before it scrolls.
+    max_lines: usize,
     /// No border or background: a box around it draws them.
     bare: bool,
     /// A single line 28 tall in 13 px text, for a compact view.
@@ -282,6 +284,7 @@ impl TextInput {
             multiline: false,
             wrap: false,
             code: false,
+            max_lines: MAX_LINES,
             bare: false,
             dense: false,
             variables: None,
@@ -374,6 +377,14 @@ impl TextInput {
     /// With `multiline`: a fixed-width font, line numbers and the cursor's line lit.
     pub fn code(mut self, on: bool) -> Self {
         self.code = on;
+        self
+    }
+
+    /// With `multiline`: grows to `n` lines before it scrolls; 0 keeps [`MAX_LINES`].
+    pub fn max_lines(mut self, n: usize) -> Self {
+        if n > 0 {
+            self.max_lines = n.max(MIN_LINES);
+        }
         self
     }
 
@@ -1192,7 +1203,7 @@ impl Render for TextInput {
             .w_full()
             .relative()
             // 32 tall, like a button beside it; the text sits 5 from the top.
-            .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, MAX_LINES) as f32 + 12. } else if self.dense { 28. } else { 32. }))
+            .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, self.max_lines) as f32 + 12. } else if self.dense { 28. } else { 32. }))
             // Bare keeps the border's width, unseen, so its text sits where a framed one's does.
             .border_1()
             .when(self.bare, |d| d.border_color(gpui::transparent_black()))

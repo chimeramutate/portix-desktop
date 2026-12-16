@@ -107,7 +107,7 @@ impl Workspace {
     pub(super) fn primitive_parts(tree: &Node, wanted: &mut Vec<Wanted>, live: &mut Vec<(String, Live)>, scrolls: &mut Vec<String>) {
         each(tree, &mut |n| match n {
             Node::Input { id, value, change, multiline, bare, .. } => {
-                wanted.push((id.clone(), String::new(), false, value.clone(), (*multiline, false, false, *bare, false)));
+                wanted.push((id.clone(), String::new(), false, value.clone(), (*multiline, false, false, *bare, false, 0)));
                 if let Some(event) = change {
                     live.push((id.clone(), Live::Text { event: event.clone() }));
                 }
@@ -125,7 +125,7 @@ impl Workspace {
                 let mut found = None;
                 editing(items, &mut found);
                 if let Some(item) = found {
-                    wanted.push((format!("{id}-rename"), String::new(), false, item.label.clone(), (false, false, false, false, false)));
+                    wanted.push((format!("{id}-rename"), String::new(), false, item.label.clone(), (false, false, false, false, false, 0)));
                 }
             }
             _ => {}

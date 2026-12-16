@@ -95,7 +95,13 @@ struct State {
     /// Its open WebSockets and event streams, by id.
     streams: std::collections::HashMap<u32, stream_run::Stream>,
     next_stream: u32,
+    /// Requests `http::start` sent whose answers are not taken yet, by id.
+    sending: std::collections::HashMap<u32, std::sync::mpsc::Receiver<Result<http::ResponseBytes, String>>>,
+    next_sending: u32,
 }
+
+/// Most requests one extension has going at once with `http::start`.
+const SENDING_MAX: usize = 8;
 
 impl WasiView for State {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -261,6 +267,42 @@ impl http::Host for State {
     }
 
     fn send_bytes(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::ResponseBytes, String> {
+        self.may_send(&request, &settings)?;
+        let data = self.data.clone();
+        http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), &self.stop)
+    }
+
+    fn start(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<u32, String> {
+        self.may_send(&request, &settings)?;
+        if self.sending.len() >= SENDING_MAX {
+            return Err(format!("At most {SENDING_MAX} requests go at once: wait for one, or cancel it."));
+        }
+        let data = self.data.clone();
+        let answer = http_send::start(request, settings, payload, |p| crate::infra::extensions::picked(&data, p))?;
+        self.next_sending += 1;
+        self.sending.insert(self.next_sending, answer);
+        Ok(self.next_sending)
+    }
+
+    fn answer(&mut self, id: u32, wait_ms: u32) -> Option<Result<http::ResponseBytes, String>> {
+        let Some(answer) = self.sending.get(&id) else { return Some(Err("That request is gone.".into())) };
+        let got = match answer.recv_timeout(std::time::Duration::from_millis(wait_ms.min(1000).into())) {
+            Ok(got) => got,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("The request stopped.".into()),
+        };
+        self.sending.remove(&id);
+        Some(got)
+    }
+
+    fn cancel(&mut self, id: u32) {
+        self.sending.remove(&id);
+    }
+}
+
+impl State {
+    /// Whether it may send `request`, through the proxy its settings name.
+    fn may_send(&self, request: &http::Request, settings: &http::Settings) -> Result<(), String> {
         let may = |url: &str| portix_extension::manifest::may_connect(&self.capabilities, url);
         if !may(&request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
@@ -269,8 +311,7 @@ impl http::Host for State {
         if !proxy.is_empty() && !may(proxy) {
             return Err(format!("This extension may not connect to the proxy {proxy}."));
         }
-        let data = self.data.clone();
-        http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), &self.stop)
+        Ok(())
     }
 }
 
@@ -420,6 +461,8 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         passwords: Default::default(),
         streams: Default::default(),
         next_stream: 0,
+        sending: std::collections::HashMap::new(),
+        next_sending: 0,
     };
     let mut store = Store::new(engine(), state);
     store.limiter(|s| &mut s.limits);

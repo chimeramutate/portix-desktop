@@ -36,6 +36,15 @@ pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allo
     }
 }
 
+/// Sends in the background: the answer comes on the receiver. Dropping it
+/// gives up on the answer; the request itself runs out on its own.
+pub fn start(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool) -> Result<mpsc::Receiver<Result<ResponseBytes, String>>, String> {
+    let body = body(&request, payload, allowed)?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || drop(tx.send(send_now(request, settings, body))));
+    Ok(rx)
+}
+
 /// The bytes sent, and the Content-Type they need when the request names none.
 type Body = (Vec<u8>, Option<String>);
 
