@@ -1001,7 +1001,12 @@ impl Workspace {
 
     /// Whether the view asked for the Console bar at its foot.
     fn has_console(&self, key: &Key) -> bool {
-        key.0 == "kubernetes"
+        self.extensions
+            .installed
+            .iter()
+            .find(|i| i.manifest.id == key.0)
+            .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
+            .is_some_and(|v| v.console)
     }
 
     pub(crate) fn extension_page_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1960,10 +1965,10 @@ impl Workspace {
             Node::Table { id, columns, rows, copy: true, .. } => self.copy_table(key, id, columns, rows, p, cx).into_any_element(),
             Node::Table { id, columns, rows, selected, search, checked, .. } => self.table(key, id, columns, rows, selected.as_deref(), search.as_deref(), checked.as_deref(), p, cx).into_any_element(),
             Node::Log { text, lines, columns, follow, older } => self.log(key, text, lines, columns, follow.is_some(), older.as_deref(), (false, false), p, cx),
-            Node::Viewer { text } => self.log(key, text, &[], &[], false, None, (true, true), p, cx),
+            Node::Viewer { text, code } => self.log(key, text, &[], &[], false, None, (true, *code), p, cx),
             Node::Box { .. } | Node::Label { .. } | Node::Icon { .. } | Node::Input { .. } | Node::Scroll { .. } => self.primitive(key, node, p, cx),
             Node::Nav { id, groups, selected } => self.nav(key, id, groups, selected.as_deref(), p, cx).into_any_element(),
-            Node::Tree { id, items, selected } => self.tree(key, id, items, selected.as_deref(), None, p, cx).into_any_element(),
+            Node::Tree { id, items, selected, fold } => self.tree(key, id, items, selected.as_deref(), fold.as_deref(), p, cx).into_any_element(),
             Node::Panes { left, right, below, movable } => self.panes(key, left, right, *below, movable.as_deref(), p, cx).into_any_element(),
             Node::Aside { id, main, side, open, toggle, tip, icon } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), icon.as_deref().and_then(Glyph::named), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
