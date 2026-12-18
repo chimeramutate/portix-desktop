@@ -10,7 +10,7 @@ actions!(
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
         PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
         FindNext, FindPrev, FindClose, PathGo, PathComplete, Broadcast, UiZoomIn, UiZoomOut, UiZoomReset,
-        OpenRepository, ReleaseNotes, ReportIssue, About, CheckForUpdates, ShowMenu, ShowTour, ShowAppearance
+        OpenRepository, ReleaseNotes, ReportIssue, About, CheckForUpdates, ShowMenu, ShowTour, ShowAppearance, ShowSettings
     ]
 );
 
@@ -113,6 +113,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", text_input::SuggestUp, Some("Suggest")),
         KeyBinding::new("down", text_input::SuggestDown, Some("Suggest")),
         KeyBinding::new("enter", text_input::SuggestAccept, Some("Suggest")),
+        // Before the list's Tab, which wins while the list shows.
+        KeyBinding::new("tab", text_input::Indent, Some("Code")),
+        KeyBinding::new("shift-tab", text_input::Outdent, Some("Code")),
+        KeyBinding::new("secondary-/", text_input::ToggleComment, Some("Code")),
         KeyBinding::new("tab", text_input::SuggestAccept, Some("Suggest")),
         KeyBinding::new("escape", text_input::SuggestClose, Some("Suggest")),
     ]);

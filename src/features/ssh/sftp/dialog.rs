@@ -59,6 +59,7 @@ impl Workspace {
         let muted = |s: String| div().text_sm().text_color(rgb(p.muted)).child(s).into_any_element();
         let error = |e: &Option<String>| e.clone().map(|e| div().text_sm().text_color(rgb(p.danger)).child(e).into_any_element());
         let mut cancel = "Cancel";
+        let mut discard = None;
         let (title, body, primary): (String, Vec<gpui::AnyElement>, Option<&str>) = match self.file_dialogs.first()? {
             FileDialog::Replace { direction, pending, .. } => {
                 let e = pending.first()?;
@@ -170,14 +171,25 @@ impl Workspace {
                 let action = if *overwrite { "Overwrite" } else { "Upload" };
                 ("Upload changes?".into(), [Some(muted(text)), Some(diff_view(diff, p)), error(e)].into_iter().flatten().collect(), Some(action))
             }
+            FileDialog::Unsaved { names, error: e, overwrite, .. } => {
+                discard = Some("Don't upload");
+                let text = "They were saved in the editor but not uploaded to the server. Changes you don't upload are lost.";
+                let action = if overwrite.is_some() { "Overwrite" } else { "Upload" };
+                (format!("Upload changes to {}?", names.join(", ")), [Some(muted(text.into())), error(e)].into_iter().flatten().collect(), Some(action))
+            }
         };
         // A diff needs room for its lines.
         let width = if matches!(self.file_dialogs.first(), Some(FileDialog::Upload { .. })) { 720. } else { 440. };
-        let buttons = [Some((cancel, false)), primary.map(|p| (p, true))].into_iter().flatten().enumerate().map(|(ix, (label, confirm))| {
-            button(p, ("file-dialog", ix), label, confirm)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.answer_file_dialog(confirm, window, cx)))
+        // `None` answers Don't upload.
+        let buttons = [Some((cancel, Some(false))), discard.map(|d| (d, None)), primary.map(|p| (p, Some(true)))].into_iter().flatten().enumerate().map(|(ix, (label, answer))| {
+            let run = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| match answer {
+                Some(confirm) => this.answer_file_dialog(confirm, window, cx),
+                None => this.answer_unsaved(false, window, cx),
+            };
+            button(p, ("file-dialog", ix), label, answer == Some(true))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)))
                 // Enter on a focused button runs that button, not the primary one.
-                .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| this.answer_file_dialog(confirm, window, cx)))
+                .on_action(cx.listener(move |this, _: &DialogConfirm, window, cx| run(this, window, cx)))
         });
         Some(
             div()
@@ -348,6 +360,7 @@ impl Workspace {
                 let edit = *edit;
                 return self.upload_copy(edit, window, cx);
             }
+            FileDialog::Unsaved { .. } => return self.answer_unsaved(true, window, cx),
             FileDialog::Name { op, remote, dir, original, .. } => {
                 let name = match files::valid_name(&text) {
                     Ok(n) => n.to_string(),
@@ -366,14 +379,15 @@ impl Workspace {
                     let to = files::join_remote(&dir, &name);
                     remote_op(id.clone(), async move {
                         // The listing may be stale and SFTP rename may replace an existing entry.
-                        if op == NameOp::Rename && sftp::sftp_list(id.clone(), dir).await?.iter().any(|e| e.name == name) {
+                        if op == NameOp::Rename && timed(sftp::sftp_list(id.clone(), dir)).await?.iter().any(|e| e.name == name) {
                             anyhow::bail!("{name} already exists");
                         }
                         match op {
-                            NameOp::Rename => sftp::sftp_rename(id, from, to).await,
+                            NameOp::Rename => timed(sftp::sftp_rename(id, from, to)).await,
+                            // A copy moves a whole file, so no one-command timeout.
                             NameOp::Duplicate => sftp::sftp_copy(id, from, to).await,
-                            NameOp::NewFolder => sftp::sftp_create_dir(id, to).await,
-                            NameOp::NewFile => sftp::sftp_create_file(id, to).await,
+                            NameOp::NewFolder => timed(sftp::sftp_create_dir(id, to)).await,
+                            NameOp::NewFile => timed(sftp::sftp_create_file(id, to)).await,
                         }
                     })
                 } else {
@@ -398,15 +412,15 @@ impl Workspace {
                 let task = if *remote {
                     let target = remote_target(&target, dir);
                     remote_op(id.clone(), async move {
-                        let target = sftp::sftp_resolve(id.clone(), target).await?;
+                        let target = timed(sftp::sftp_resolve(id.clone(), target)).await?;
                         // SFTP rename may replace an existing entry; never without asking.
-                        let there = sftp::sftp_list(id.clone(), target.clone()).await?;
+                        let there = timed(sftp::sftp_list(id.clone(), target.clone())).await?;
                         if let Some(n) = sources.iter().map(|s| base_name(s)).find(|n| there.iter().any(|e| e.name == *n)) {
                             anyhow::bail!("{n} already exists in {target}");
                         }
                         for s in sources {
                             let to = files::join_remote(&target, &base_name(&s));
-                            sftp::sftp_rename(id.clone(), s, to).await?;
+                            timed(sftp::sftp_rename(id.clone(), s, to)).await?;
                         }
                         Ok(())
                     })
@@ -423,6 +437,7 @@ impl Workspace {
                 let paths = paths.clone();
                 let task = if *remote {
                     remote_op(id.clone(), async move {
+                        // A folder is removed file by file, so no one-command timeout.
                         for p in paths {
                             sftp::sftp_remove(id.clone(), p).await?;
                         }
@@ -441,7 +456,7 @@ impl Workspace {
                     return self.set_dialog_error("Enter an octal mode, like 644", cx);
                 };
                 let path = path.clone();
-                (true, remote_op(id.clone(), async move { sftp::sftp_chmod(id, path, mode).await }))
+                (true, remote_op(id.clone(), async move { timed(sftp::sftp_chmod(id, path, mode)).await }))
             }
         };
         // Delete (no key) already closed its dialog; the others are still first.

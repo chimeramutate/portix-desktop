@@ -5,7 +5,7 @@ use gpui::{ClickEvent, Context, Focusable, MouseButton, Render, Window, WindowCo
 
 use super::{View, Workspace, title};
 use super::zoom;
-use crate::app::actions::{About, CheckForUpdates, ShowAppearance, ShowMenu, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
+use crate::app::actions::{About, CheckForUpdates, ShowAppearance, ShowMenu, ShowSettings, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::{button, icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
@@ -50,8 +50,22 @@ impl Render for Workspace {
                 .text_xs()
                 .tooltip(ui::tooltip(if ready { format!("Portix {} is in place: relaunch to use it", r.version()) } else { format!("Portix {} is out; this is {}", r.version(), crate::infra::extensions::PORTIX) }.into()))
                 .when(self.updating, |b| b.opacity(0.6).cursor_default())
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| if ready { this.relaunch_portix(cx) } else { this.update_portix(cx) }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match ready {
+                    // Copies not uploaded are asked about first; Relaunch again after.
+                    true if this.ask_before_quit(false, window, cx) => {}
+                    true => this.relaunch_portix(cx),
+                    false => this.update_portix(cx),
+                }))
         });
+
+        // Overlays, made first so the web pages' native views know to hide under them.
+        let file_dialog = self.render_file_dialog(p, cx);
+        let card_menu = self.card_menu_view(p, cx);
+        let theme_picker = self.theme_picker(p, cx);
+        let extension_dialog = self.extension_dialog(p, cx);
+        let tour = self.tour_view(p, window, cx);
+        let appearance = self.appearance_view(p, cx);
+        let covered = file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -64,10 +78,7 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &Quit, _, cx| {
-                this.shutdown();
-                cx.quit();
-            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.find_in_extension(window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
@@ -84,6 +95,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
             .on_action(cx.listener(|this, _: &ShowTour, window, cx| this.show_tours_again(window, cx)))
             .on_action(cx.listener(|this, _: &ShowAppearance, window, cx| this.open_appearance(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
+                this.view = View::Settings;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ShowMenu, window, cx| this.open_app_menu(0, window, cx)))
             // Edit's Copy and Paste reach a terminal, which takes its keys itself.
             .on_action(cx.listener(|this, _: &crate::ui::text_input::Copy, window, cx| {
@@ -201,6 +216,7 @@ impl Render for Workspace {
                                 Some(_) if terminals => self.terminals_view(p, cx),
                                 _ if self.view == View::Extensions => self.extensions_view(p, cx),
                                 _ if self.view == View::ExtensionView => self.extension_page_view(p, cx),
+                                _ if self.view == View::Settings => self.settings_view(p, cx),
                                 _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
                                     self.files_view(&self.files[self.active_files], p, cx)
                                 }
@@ -210,13 +226,13 @@ impl Render for Workspace {
                     )
                     .when(form, |row| row.children(self.render_panel(p, cx))),
             )
-            .children(self.render_file_dialog(p, cx))
-            .children(self.card_menu_view(p, cx))
+            .children(file_dialog)
+            .children(card_menu)
             .children(self.toast_view(p, cx))
-            .children(self.theme_picker(p, cx))
-            .children(self.extension_dialog(p, cx))
-            .children(self.tour_view(p, window, cx))
-            .children(self.appearance_view(p, cx))
+            .children(theme_picker)
+            .children(extension_dialog)
+            .children(tour)
+            .children(appearance)
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
                 let (cancel, primary) = session::dialog_keys(asking);
@@ -233,5 +249,6 @@ impl Render for Workspace {
                     .inset_0()
                     .child(dialogs::render_dialog(&asking.dialog, p, cx))
             }))
+            .child(self.web_sync(covered))
     }
 }

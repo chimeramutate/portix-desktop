@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
@@ -20,6 +21,24 @@ pub const PROFILE_VIEW: &str = "general.profile_view";
 pub const UI_ZOOM: &str = "general.ui_zoom";
 /// Desktop only: "dark" (the default), "light" or "system".
 pub const APPEARANCE: &str = "general.appearance";
+
+/// Seconds, for every profile: reaching the server, signing in, one SFTP command.
+pub const SSH_TIMEOUTS: [(&str, u64); 3] = [("ssh.connect_timeout", 15), ("ssh.auth_timeout", 15), ("sftp.command_timeout", 10)];
+static ACTIVE_SSH_TIMEOUTS: Mutex<[u64; 3]> = Mutex::new([15, 15, 10]);
+
+/// The saved timeouts, each its default when missing or not a whole number above 0.
+pub fn ssh_timeouts(path: &Path) -> [u64; 3] {
+    SSH_TIMEOUTS.map(|(key, default)| get(path, key).and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(default))
+}
+
+/// Applies the saved limits to new connections and SFTP commands.
+pub fn apply_ssh_timeouts(timeouts: [u64; 3]) {
+    *ACTIVE_SSH_TIMEOUTS.lock().unwrap() = timeouts.map(|seconds| seconds.max(1));
+}
+
+pub fn active_ssh_timeouts() -> [u64; 3] {
+    *ACTIVE_SSH_TIMEOUTS.lock().unwrap()
+}
 
 /// The settings file for the profiles file at `store`.
 pub fn path(store: &Path) -> PathBuf {
@@ -70,6 +89,13 @@ mod tests {
         set(&p, TERMINAL_THEME, "Dracula").unwrap();
         assert_eq!(get(&p, TERMINAL_THEME).as_deref(), Some("Dracula"));
         assert_eq!(get(&p, "general.terminal_font").as_deref(), Some("Fira Code"));
+    }
+
+    #[test]
+    fn timeouts_fall_back_to_defaults() {
+        let p = tmp("timeouts");
+        fs::write(&p, r#"{"ssh.connect_timeout": "30", "ssh.auth_timeout": "0"}"#).unwrap();
+        assert_eq!(ssh_timeouts(&p), [30, 15, 10]);
     }
 
     #[test]

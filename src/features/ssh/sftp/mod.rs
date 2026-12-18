@@ -130,6 +130,9 @@ pub enum FileDialog {
     /// A watched copy was saved: write it over the remote file? `overwrite`
     /// once the server's file turned out changed since the copy was made.
     Upload { tab: u64, edit: u64, name: String, remote_path: String, diff: crate::domain::sftp::text_diff::TextDiff, error: Option<String>, busy: bool, overwrite: bool },
+    /// Closing `tab`, or quitting when `quit`, with copies `names` saved but not uploaded.
+    /// `overwrite`: the one copy the user agreed to write over a changed server file.
+    Unsaved { tab: u64, quit: bool, names: Vec<String>, error: Option<String>, busy: bool, overwrite: Option<u64> },
 }
 
 impl FileDialog {
@@ -142,7 +145,8 @@ impl FileDialog {
             | FileDialog::Replace { tab, .. }
             | FileDialog::OpenWith { tab, .. }
             | FileDialog::Runnable { tab, .. }
-            | FileDialog::Upload { tab, .. } => *tab,
+            | FileDialog::Upload { tab, .. }
+            | FileDialog::Unsaved { tab, .. } => *tab,
         }
     }
 
@@ -159,7 +163,8 @@ impl FileDialog {
             FileDialog::Name { error, busy, .. }
             | FileDialog::Move { error, busy, .. }
             | FileDialog::Permissions { error, busy, .. }
-            | FileDialog::Upload { error, busy, .. } => Some((error, busy)),
+            | FileDialog::Upload { error, busy, .. }
+            | FileDialog::Unsaved { error, busy, .. } => Some((error, busy)),
             _ => None,
         }
     }
@@ -181,6 +186,15 @@ pub fn toggle_bit(mode: u32, who: usize, bit: u32) -> u32 {
 
 /// `Err((message, connection lost))`.
 type OpResult = Result<(), (String, bool)>;
+
+/// One SFTP call, given up after the SFTP command timeout. Wraps each call,
+/// not a whole batch, so a long delete or move is not cut off half done.
+async fn timed<T>(f: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let secs = crate::infra::settings::active_ssh_timeouts()[2];
+    tokio::time::timeout(std::time::Duration::from_secs(secs), f)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("SFTP command timed out after {secs} seconds")))
+}
 
 fn remote_op(id: String, f: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> tokio::task::JoinHandle<OpResult> {
     runtime().spawn(async move {
@@ -440,9 +454,17 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Cancels the tab's transfers and disconnects its session.
+    /// Closes the tab, unless it first asks about copies not uploaded.
     pub(crate) fn close_files_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         // A fast double click on × fires twice for one tab.
+        let Some(tab) = self.files.get(ix).map(|t| t.id) else { return };
+        if !self.ask_unsaved(tab, false, window, cx) {
+            self.close_files_tab_now(ix, window, cx);
+        }
+    }
+
+    /// Cancels the tab's transfers and disconnects its session.
+    fn close_files_tab_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.files.len() {
             return;
         }

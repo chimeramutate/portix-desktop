@@ -5,6 +5,7 @@ mod app_menu;
 mod appearance;
 mod tours;
 mod rail;
+mod settings_page;
 mod render;
 mod terminals;
 mod toast;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 
 use portix_terminal::portix::theme::{Theme, clamp_opacity};
 use portix_terminal::portix::view::TerminalView;
-use portix_ui::gpui::{self, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
+use portix_ui::gpui::{self, AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Window};
 
 use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
@@ -56,6 +57,7 @@ pub enum View {
     Extensions,
     /// An extension's own view, `extensions.pages.current`.
     ExtensionView,
+    Settings,
 }
 
 /// `name` is the profile name only: the remote title is never shown.
@@ -105,6 +107,7 @@ pub struct Workspace {
     /// The Files view, focused when a file dialog closes so Tab and window keys keep working.
     pub(crate) files_focus: FocusHandle,
     pub(crate) store: PathBuf,
+    pub(crate) settings_timeout_inputs: Vec<gpui::Entity<crate::ui::text_input::TextInput>>,
     pub(crate) profiles: Vec<Profile>,
     pub(crate) load_error: Option<String>,
     /// `None` shows all profiles.
@@ -236,8 +239,26 @@ impl Workspace {
         let layout = Layout::from_setting(settings::get(&settings::path(&store), settings::PROFILE_VIEW).as_deref());
         portix_ui::set_appearance(appearance::saved(settings::get(&settings::path(&store), settings::APPEARANCE).as_deref()));
         window.set_zoom(zoom::saved(settings::get(&settings::path(&store), settings::UI_ZOOM).as_deref()));
+        let timeouts = settings::ssh_timeouts(&settings::path(&store));
+        settings::apply_ssh_timeouts(timeouts);
+        let settings_timeout_inputs: Vec<_> = timeouts
+            .into_iter()
+            .enumerate()
+            .map(|(ix, seconds)| {
+                let input = cx.new(|cx| {
+                    let mut input = crate::ui::text_input::TextInput::new(false, cx);
+                    input.allow_only(|c| c.is_ascii_digit());
+                    input.set_text(&seconds.to_string());
+                    input
+                });
+                cx.observe(&input, move |this, input, cx| this.save_ssh_timeout(ix, &input.read(cx).text(), cx)).detach();
+                input
+            })
+            .collect();
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
+        let ws = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| ws.update(cx, |this, cx| this.may_close_window(window, cx)).unwrap_or(true));
         // Extensions load in the background; their terminal themes join the picker.
         // The Store's list too, so the rail can say how many extensions have an update.
         cx.spawn(async move |this, cx| {
@@ -263,6 +284,7 @@ impl Workspace {
             grid_focus,
             files_focus: cx.focus_handle().tab_stop(true),
             store,
+            settings_timeout_inputs,
             profiles,
             load_error,
             group: None,

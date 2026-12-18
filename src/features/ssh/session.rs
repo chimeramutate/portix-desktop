@@ -235,14 +235,19 @@ impl Workspace {
         self.connects.set_stage(&attempt.keys, Stage::Connecting);
         let trust = attempt.trust.take();
         let kind = attempt.kind;
+        let [connect_timeout, auth_timeout, _] = crate::infra::settings::active_ssh_timeouts();
         let task = runtime().spawn(async move {
-            if let Some((host, port, fingerprint)) = trust {
-                ssh::trust_host_key(host, port, fingerprint)?;
-            }
-            match kind {
-                ConnectKind::Terminal { .. } => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
-                ConnectKind::Sftp { .. } => sftp::sftp_connect(profile).await.map(Opened::Sftp).map_err(sftp_error),
-            }
+            tokio::time::timeout(Duration::from_secs(connect_timeout + auth_timeout), async {
+                if let Some((host, port, fingerprint)) = trust {
+                    ssh::trust_host_key(host, port, fingerprint)?;
+                }
+                match kind {
+                    ConnectKind::Terminal { .. } => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
+                    ConnectKind::Sftp { .. } => sftp::sftp_connect(profile).await.map(Opened::Sftp).map_err(sftp_error),
+                }
+            })
+            .await
+            .unwrap_or(Err(PortixError::ConnectionTimeout))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
