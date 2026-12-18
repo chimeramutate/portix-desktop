@@ -178,13 +178,44 @@ impl Workspace {
                 });
                 let keys: Vec<Keystroke> = keys.clone();
                 let kk = key.clone();
+                let said = copy.as_ref().filter(|_| click.is_none()).is_some_and(|t| {
+                    matches!(&self.extensions.pages.copied_box, Some((ck, ct, at)) if ck == key && ct == t && at.elapsed() < COPIED_FOR)
+                });
+                // Over the whole box, so it never spills out; an icon box or a narrow one shows only the check.
+                let narrow = style.width.or(style.max_width).is_some_and(|w| w < 80.) || children.iter().all(|c| matches!(c, Node::Icon { .. }));
                 let d = d
+                    .when(said, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .rounded(space(style.radius))
+                                .bg(rgb(p.surface_dark))
+                                .text_xs()
+                                .text_color(rgb(p.accent))
+                                .child(gpui::img(crate::ui::icons::glyph(Glyph::Check, p.accent)).size(px(12.)).flex_none())
+                                .when(!narrow, |d| d.child("Copied")),
+                        )
+                    })
                     .when(pressable, |d| d.tab_index(0).cursor_pointer())
                     .when_some(tip.clone(), |d, t| d.tooltip(portix_ui::tooltip(t.into())))
                     .when(pressable, |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(text) = &copy {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                                this.extensions.pages.copied_box = Some((k.clone(), text.clone(), Instant::now()));
+                                cx.notify();
+                                // Redraw once it has expired, so the badge goes.
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(COPIED_FOR).await;
+                                    let _ = this.update(cx, |_, cx| cx.notify());
+                                })
+                                .detach();
                             }
                             match (&click, pick) {
                                 (Some(event), Some(pick)) => Self::pick_file(k.clone(), event.clone(), pick, None, cx),

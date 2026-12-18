@@ -1,6 +1,7 @@
 //! `http::send` for extensions: one request, its whole answer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -38,10 +39,17 @@ pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allo
 
 /// Sends in the background: the answer comes on the receiver. Dropping it
 /// gives up on the answer; the request itself runs out on its own.
-pub fn start(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool) -> Result<mpsc::Receiver<Result<ResponseBytes, String>>, String> {
+/// `running` counts the sends not finished yet, given up on or not.
+pub fn start(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, running: &Arc<AtomicUsize>) -> Result<mpsc::Receiver<Result<ResponseBytes, String>>, String> {
     let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || drop(tx.send(send_now(request, settings, body))));
+    running.fetch_add(1, Ordering::SeqCst);
+    let running = running.clone();
+    std::thread::spawn(move || {
+        let answer = send_now(request, settings, body);
+        running.fetch_sub(1, Ordering::SeqCst);
+        drop(tx.send(answer));
+    });
     Ok(rx)
 }
 
@@ -183,6 +191,23 @@ mod tests {
         assert_eq!(answer.body, b"{\"err\":\"no\"}\n");
         assert_eq!(text(answer.clone()).body, "{\"err\":\"no\"}\n");
         assert!(answer.headers.iter().any(|h| h.name == "content-type" && h.value == "application/json"));
+    }
+
+    #[test]
+    fn a_send_given_up_on_counts_as_running_until_it_ends() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicUsize::new(0));
+        let r = Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() };
+        drop(start(r, plain(), None, |_| false, &running).unwrap());
+        assert_eq!(running.load(Ordering::SeqCst), 1, "dropping the answer does not end the request");
+        // The server hangs up; the send ends and stops counting.
+        drop(listener.accept().unwrap());
+        let started = Instant::now();
+        while running.load(Ordering::SeqCst) > 0 {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

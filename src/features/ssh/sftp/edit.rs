@@ -293,27 +293,12 @@ impl Workspace {
         if let Some((_, busy)) = self.file_dialogs.first_mut().and_then(FileDialog::state) {
             *busy = true;
         }
-        let task = runtime().spawn(async move {
-            // Someone else's change on the server is shown before it is overwritten.
-            if !overwrite && let Some(was) = stamp && stamp_of(sftp_id.clone(), remote_path.clone()).await.is_some_and(|now| now != was) {
-                return Err(Refused::Changed);
-            }
-            let text = text_diff::as_text(bytes.clone());
-            sftp::sftp_write(sftp_id.clone(), remote_path.clone(), bytes).await.map_err(|e| Refused::Failed(sftp_error(e).to_string()))?;
-            Ok((at, text, stamp_of(sftp_id, remote_path).await))
-        });
+        let task = runtime().spawn(send(sftp_id, remote_path, bytes, stamp, overwrite));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.unwrap_or_else(|e| Err(Refused::Failed(e.to_string())));
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((at, text, stamp)) => {
-                    if let Some(c) = this.edits.iter_mut().find(|c| c.id == edit) {
-                        c.synced = at;
-                        c.seen = c.seen.max(at);
-                        c.pending = None;
-                        // The next save diffs against what the server now has.
-                        c.base = text;
-                        c.stamp = stamp;
-                    }
+                Ok((text, stamp)) => {
+                    this.copy_uploaded(edit, at, text, stamp);
                     if let Some(t) = this.files.iter_mut().find(|t| t.id == tab) {
                         t.notice = Some(format!("Uploaded {name}."));
                     }
@@ -348,14 +333,154 @@ impl Workspace {
         .detach();
     }
 
-    /// A closed tab locks its copies like a lost connection; saves that were
-    /// not uploaded go with them, and the banner says which.
+    fn copy_uploaded(&mut self, edit: u64, at: SystemTime, text: Option<String>, stamp: Option<(i64, u64)>) {
+        if let Some(c) = self.edits.iter_mut().find(|c| c.id == edit) {
+            c.synced = at;
+            c.seen = c.seen.max(at);
+            c.pending = None;
+            // The next save diffs against what the server now has.
+            c.base = text;
+            c.stamp = stamp;
+        }
+    }
+
+    /// The copies of `tab` saved in their app but not uploaded. Reads each
+    /// copy's modified time, so a save the watch has not seen yet counts too.
+    fn unsaved_copies(&self, tab: u64) -> Vec<&EditCopy> {
+        self.edits.iter().filter(|c| c.tab == tab && is_unsaved(c.synced, c.seen, modified(&c.local).ok())).collect()
+    }
+
+    /// Asks before `tab` closes if it has copies not uploaded; true when it asked
+    /// (or is already asking). `quit`: Portix quits once the question is answered.
+    pub(super) fn ask_unsaved(&mut self, tab: u64, quit: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(FileDialog::Unsaved { quit: q, .. }) = self.file_dialogs.iter_mut().find(|d| matches!(d, FileDialog::Unsaved { tab: t, .. } if *t == tab)) {
+            *q |= quit;
+            return true;
+        }
+        let names: Vec<String> = self.unsaved_copies(tab).iter().map(|c| base_name(&c.remote_path)).collect();
+        if names.is_empty() {
+            return false;
+        }
+        // Ahead of other prompts, unless the first one is still running.
+        let ix = usize::from(self.file_dialogs.first_mut().and_then(FileDialog::state).is_some_and(|(_, busy)| *busy));
+        self.file_dialogs.insert(ix, FileDialog::Unsaved { tab, quit, names, error: None, busy: false, overwrite: None });
+        self.focus_file_dialog(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Shows the first tab with copies not uploaded and asks; true when it asked.
+    /// `quit`: Portix quits once every such tab is answered.
+    pub(crate) fn ask_before_quit(&mut self, quit: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let tabs: Vec<u64> = self.files.iter().map(|t| t.id).collect();
+        let Some(ix) = tabs.into_iter().position(|tab| self.ask_unsaved(tab, quit, window, cx)) else { return false };
+        self.view = View::Files;
+        self.active_files = ix;
+        true
+    }
+
+    /// Quits, unless a tab first asks about copies not uploaded.
+    pub(crate) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask_before_quit(true, window, cx) {
+            self.shutdown();
+            cx.quit();
+        }
+    }
+
+    /// The window's close button closes it, unless a tab first asks about copies not uploaded.
+    pub(crate) fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.ask_before_quit(true, window, cx)
+    }
+
+    /// The answer to `FileDialog::Unsaved`: Upload sends every unsaved copy of
+    /// the tab as it is on disk now, then closes the tab; Don't upload closes it.
+    pub(super) fn answer_unsaved(&mut self, upload: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FileDialog::Unsaved { tab, quit, busy, overwrite, .. }) = self.file_dialogs.first_mut() else { return };
+        if *busy {
+            return;
+        }
+        let (tab, quit, overwrite) = (*tab, *quit, *overwrite);
+        if !upload {
+            self.file_dialogs.remove(0);
+            return self.unsaved_done(tab, quit, false, window, cx);
+        }
+        let Some(t) = self.files.iter().find(|t| t.id == tab) else { return };
+        if t.lost {
+            return self.set_dialog_error("The connection is gone, so nothing was uploaded.", cx);
+        }
+        let sftp_id = t.sftp_id.clone();
+        let copies: Vec<_> = self.unsaved_copies(tab).iter().map(|c| (c.id, c.remote_path.clone(), c.local.clone(), c.stamp)).collect();
+        if let Some(FileDialog::Unsaved { busy, error, .. }) = self.file_dialogs.first_mut() {
+            (*busy, *error) = (true, None);
+        }
+        cx.notify();
+        let task = runtime().spawn(async move {
+            let mut done = Vec::new();
+            for (id, remote_path, local, stamp) in copies {
+                let name = base_name(&remote_path);
+                let read = tokio::task::spawn_blocking(move || Ok::<_, std::io::Error>((std::fs::read(&local)?, modified(&local)?))).await;
+                let Ok(Ok((bytes, at))) = read else {
+                    return (done, Err((id, name.clone(), Refused::Failed(format!("Could not read the copy of {name}.")))));
+                };
+                match send(sftp_id.clone(), remote_path, bytes, stamp, overwrites(overwrite, id)).await {
+                    Ok((text, stamp)) => done.push((id, at, text, stamp)),
+                    Err(e) => return (done, Err((id, name, e))),
+                }
+            }
+            (done, Ok(()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (done, result) = task.await.unwrap_or_else(|e| (Vec::new(), Err((0, String::new(), Refused::Failed(e.to_string())))));
+            let _ = this.update_in(cx, |this, window, cx| {
+                for (id, at, text, stamp) in done {
+                    this.copy_uploaded(id, at, text, stamp);
+                }
+                // Cancel while uploading keeps the tab.
+                let Some(ix) = this.file_dialogs.iter().position(|d| matches!(d, FileDialog::Unsaved { tab: t, .. } if *t == tab)) else { return cx.notify() };
+                // A quit asked for during the upload is on the dialog now.
+                let FileDialog::Unsaved { error, busy, overwrite, quit, .. } = &mut this.file_dialogs[ix] else { return };
+                *busy = false;
+                let quit = *quit;
+                match result {
+                    Ok(()) => {
+                        this.file_dialogs.remove(ix);
+                        this.unsaved_done(tab, quit, true, window, cx);
+                    }
+                    Err((id, name, Refused::Changed)) => {
+                        *error = Some(format!("{name} was changed on the server since you opened it. Overwrite replaces those changes with yours."));
+                        // Only this copy; the others are still checked.
+                        *overwrite = Some(id);
+                        cx.notify();
+                    }
+                    Err((_, _, Refused::Failed(e))) => {
+                        *error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Closes `tab` once its question is answered; after an upload, a save made
+    /// meanwhile asks again. Then a quit carries on.
+    fn unsaved_done(&mut self, tab: u64, quit: bool, recheck: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if recheck && self.ask_unsaved(tab, quit, window, cx) {
+            return;
+        }
+        if let Some(ix) = self.files.iter().position(|t| t.id == tab) {
+            self.close_files_tab_now(ix, window, cx);
+        }
+        self.focus_file_dialog(window, cx);
+        if quit {
+            self.quit(window, cx);
+        }
+    }
+
+    /// A closed tab locks its copies like a lost connection. Saves not
+    /// uploaded go with them; closing asked about those first.
     pub(super) fn drop_edits(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
         let gone: Vec<EditCopy> = self.edits.extract_if(.., |c| c.tab == tab).collect();
-        let unsaved: Vec<String> = gone.iter().filter(|c| c.seen != c.synced).map(|c| base_name(&c.remote_path)).collect();
-        if !unsaved.is_empty() {
-            self.open_error = Some(("Not uploaded".into(), format!("Changes to {} were discarded with the tab.", unsaved.join(", "))));
-        }
         self.close_upload_prompts(&gone, window, cx);
         lock_all(&gone);
         cx.notify();
@@ -378,6 +503,29 @@ enum Refused {
     Failed(String),
 }
 
+/// A copy saved since it was last downloaded or uploaded: its modified time on
+/// disk `now`, else the last one the watch saw, differs from `synced`.
+fn is_unsaved(synced: SystemTime, seen: SystemTime, now: Option<SystemTime>) -> bool {
+    now.unwrap_or(seen) != synced
+}
+
+/// Whether copy `id` is written over a changed server file: only the one the user agreed to.
+fn overwrites(agreed: Option<u64>, id: u64) -> bool {
+    agreed == Some(id)
+}
+
+/// Writes `bytes` over the remote file; returns them as text, if they are,
+/// and the server's file afterwards.
+async fn send(sftp_id: String, remote_path: String, bytes: Vec<u8>, stamp: Option<(i64, u64)>, overwrite: bool) -> Result<(Option<String>, Option<(i64, u64)>), Refused> {
+    // Someone else's change on the server is shown before it is overwritten.
+    if !overwrite && let Some(was) = stamp && stamp_of(sftp_id.clone(), remote_path.clone()).await.is_some_and(|now| now != was) {
+        return Err(Refused::Changed);
+    }
+    let text = text_diff::as_text(bytes.clone());
+    sftp::sftp_write(sftp_id.clone(), remote_path.clone(), bytes).await.map_err(|e| Refused::Failed(sftp_error(e).to_string()))?;
+    Ok((text, stamp_of(sftp_id, remote_path).await))
+}
+
 /// The server's file as (modified time, size); None when it cannot be read.
 async fn stamp_of(sftp_id: String, path: String) -> Option<(i64, u64)> {
     sftp::sftp_stat(sftp_id, path).await.ok().map(|e| (e.modified_unix_seconds, e.size_bytes))
@@ -396,4 +544,29 @@ fn lock_all(gone: &[EditCopy]) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsaved_follows_the_file_on_disk() {
+        let t0 = SystemTime::UNIX_EPOCH;
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!is_unsaved(t0, t0, Some(t0)));
+        // Saved since the watch last looked.
+        assert!(is_unsaved(t0, t0, Some(t1)));
+        assert!(is_unsaved(t0, t1, Some(t1)));
+        // Gone from disk: the last save seen decides.
+        assert!(is_unsaved(t0, t1, None));
+        assert!(!is_unsaved(t0, t0, None));
+    }
+
+    #[test]
+    fn overwrite_covers_only_the_copy_agreed_to() {
+        assert!(overwrites(Some(2), 2));
+        assert!(!overwrites(Some(2), 3));
+        assert!(!overwrites(None, 2));
+    }
 }

@@ -17,7 +17,7 @@ use gpui::{
 
 actions!(
     text_input,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, ShowCharacterPalette, Paste, Cut, Copy, Newline, LineUp, LineDown, SuggestOpen, SuggestUp, SuggestDown, SuggestAccept, SuggestClose]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, ShowCharacterPalette, Paste, Cut, Copy, Newline, LineUp, LineDown, SuggestOpen, SuggestUp, SuggestDown, SuggestAccept, SuggestClose, Indent, Outdent, ToggleComment]
 );
 
 const BULLET: char = '•';
@@ -48,6 +48,12 @@ pub struct TextInput {
     rows_shown: usize,
     /// Wheel movement not yet a whole row.
     wheel_rest: f32,
+    /// Goes up with every change to the content; the bracket guides found for it.
+    revision: u64,
+    guides: (u64, Rc<Vec<(usize, usize, usize)>>),
+    /// A code box that does not wrap: how far its text is slid left, and the most it can be.
+    scroll_x: Pixels,
+    max_scroll_x: Pixels,
     multiline: bool,
     /// Long lines go on below instead of sliding sideways.
     wrap: bool,
@@ -123,6 +129,71 @@ fn variable_spans(text: &str) -> Vec<(Range<usize>, &str)> {
         from = close + 2;
     }
     spans
+}
+
+/// The colour of each common token in JSON and source snippets, as byte ranges
+/// (matching `TextRun` and the editor's shaped text). Shared by the code input
+/// and the extension viewers.
+pub(crate) fn code_tokens(text: &str, p: &ui::Palette) -> Vec<(Range<usize>, u32)> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let color = match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' { i = (i + 2).min(bytes.len()); }
+                    else if bytes[i] == quote { i += 1; break; }
+                    else { i += 1; }
+                }
+                let mut after = i;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() { after += 1; }
+                if quote == b'"' && bytes.get(after) == Some(&b':') { p.green } else { p.cyan }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                p.muted
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..].find("*/").map_or(bytes.len(), |n| i + 2 + n + 2);
+                p.muted
+            }
+            b'0'..=b'9' | b'-' if bytes[i].is_ascii_digit() || (bytes[i] == b'-' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())) => {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'+' | b'-' | b'_')) { i += 1; }
+                p.amber
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$')) { i += 1; }
+                match &text[start..i] {
+                    "true" | "false" | "null" | "undefined" | "None" | "Some" => p.amber,
+                    "fn" | "let" | "mut" | "const" | "var" | "function" | "return" | "if" | "else" | "match" | "pub" | "use" | "struct" | "async" | "await" | "new" | "throw" | "class" | "import" | "from" | "as" => p.accent,
+                    _ => continue,
+                }
+            }
+            _ => { i += 1; continue; }
+        };
+        tokens.push((start..i, color));
+    }
+    tokens
+}
+
+/// `code_tokens` as text runs over `base`.
+fn syntax_runs(text: &str, base: TextRun, p: &ui::Palette) -> Vec<TextRun> {
+    let tokens = code_tokens(text, p);
+    let mut runs = Vec::with_capacity(tokens.len() * 2 + 1);
+    let mut at = 0;
+    for (range, color) in tokens {
+        if range.start > at { runs.push(TextRun { len: range.start - at, ..base.clone() }); }
+        runs.push(TextRun { len: range.len(), color: rgb(color).into(), ..base.clone() });
+        at = range.end;
+    }
+    if at < text.len() { runs.push(TextRun { len: text.len() - at, ..base }); }
+    runs.into_iter().filter(|r| r.len > 0).collect()
 }
 
 /// What the input shows: one bullet per char when masked.
@@ -227,8 +298,260 @@ fn numbers(shown: &str, starts: &[usize]) -> Vec<Option<usize>> {
     starts.iter().map(|&s| (s == 0 || shown.as_bytes().get(s - 1) == Some(&b'\n')).then(|| { n += 1; n })).collect()
 }
 
+/// The closer for an opening bracket or quote.
+fn closer(open: char) -> Option<char> {
+    match open {
+        '{' => Some('}'),
+        '[' => Some(']'),
+        '(' => Some(')'),
+        '"' | '\'' | '`' => Some(open),
+        _ => None,
+    }
+}
+
+fn is_word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Typing `typed` over `sel` in a code box: a bracket or quote gets its pair,
+/// a selection is wrapped, and a closer already after the cursor is stepped
+/// over. The range to replace, its new text and the selection after; None
+/// types it as is.
+fn auto_pair(text: &str, sel: Range<usize>, typed: &str) -> Option<(Range<usize>, String, Range<usize>)> {
+    let mut chars = typed.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    let (before, after) = (text[..sel.start].chars().next_back(), text[sel.end..].chars().next());
+    let step = sel.end + c.len_utf8();
+    if sel.is_empty() && after == Some(c) && matches!(c, '}' | ']' | ')' | '"' | '\'' | '`') {
+        return Some((sel.clone(), String::new(), step..step));
+    }
+    let close = closer(c)?;
+    if !sel.is_empty() {
+        let inner = &text[sel.clone()];
+        let start = sel.start + c.len_utf8();
+        return Some((sel.clone(), format!("{c}{inner}{close}"), start..start + inner.len()));
+    }
+    // Not before a word, and a quote not after one or after a backslash.
+    if is_word(after) || (c == close && (is_word(before) || before == Some('\\'))) {
+        return None;
+    }
+    Some((sel.clone(), format!("{c}{close}"), step..step))
+}
+
+/// Backspace at `at` between an empty pair such as `{|}`: the range of both.
+fn pair_backspace(text: &str, at: usize) -> Option<Range<usize>> {
+    let open = text[..at].chars().next_back()?;
+    let close = text[at..].chars().next()?;
+    (closer(open) == Some(close)).then(|| at - open.len_utf8()..at + close.len_utf8())
+}
+
+/// Enter at `at` between `{|}` or `[|]`: the text that opens an indented
+/// block, and how far into it the cursor goes.
+fn pair_newline(text: &str, at: usize) -> Option<(String, usize)> {
+    let pair = (text[..at].chars().next_back()?, text[at..].chars().next()?);
+    if !matches!(pair, ('{', '}') | ('[', ']')) {
+        return None;
+    }
+    let start = line_start(text, at);
+    let indent: String = text[start..at].chars().take_while(|&c| c == ' ' || c == '\t').collect();
+    let open = format!("\n{indent}  ");
+    let caret = open.len();
+    Some((format!("{open}\n{indent}"), caret))
+}
+
+/// The lines `sel` touches, whole: from the start of its first to the end of
+/// its last; a selection ending at a line's start leaves that line out.
+fn line_span(text: &str, sel: &Range<usize>) -> Range<usize> {
+    let end = if sel.end > sel.start && text[..sel.end].ends_with('\n') { sel.end - 1 } else { sel.end };
+    line_start(text, sel.start)..line_end(text, end)
+}
+
+/// Tab in a code box: 2 spaces at the caret (over a selection on one line),
+/// or 2 more at the start of each line a selection crosses, empty ones aside.
+/// The range to replace, its new text and the selection after.
+fn indent(text: &str, sel: Range<usize>) -> (Range<usize>, String, Range<usize>) {
+    if !text[sel.clone()].contains('\n') {
+        let at = sel.start + 2;
+        return (sel, "  ".into(), at..at);
+    }
+    let span = line_span(text, &sel);
+    let lines: Vec<String> = text[span.clone()].split('\n').map(|l| if l.is_empty() { String::new() } else { format!("  {l}") }).collect();
+    let new = lines.join("\n");
+    let to = span.start..span.start + new.len();
+    (span, new, to)
+}
+
+/// Shift+Tab in a code box: up to 2 leading spaces, or one tab, off each line
+/// the selection touches. None when none of them is indented.
+fn outdent(text: &str, sel: Range<usize>) -> Option<(Range<usize>, String, Range<usize>)> {
+    let span = line_span(text, &sel);
+    let cut = |l: &str| if l.starts_with('\t') { 1 } else { l.len() - l.trim_start_matches(' ').len().max(l.len().saturating_sub(2)) };
+    let lines: Vec<&str> = text[span.clone()].split('\n').collect();
+    if lines.iter().all(|l| cut(l) == 0) {
+        return None;
+    }
+    let new = lines.iter().map(|l| &l[cut(l)..]).collect::<Vec<_>>().join("\n");
+    let after = if sel.is_empty() {
+        let at = span.start + (sel.start - span.start).saturating_sub(cut(lines[0]));
+        at..at
+    } else {
+        span.start..span.start + new.len()
+    };
+    Some((span, new, after))
+}
+
+/// Cmd+/ in a code box: `//` off every non-empty line the selection touches
+/// when all of them start with one (and the space after it), else `// ` on
+/// each at their smallest indent. The selection stays on the same text. None
+/// when there is no line to change.
+fn toggle_comment(text: &str, sel: Range<usize>) -> Option<(Range<usize>, String, Range<usize>)> {
+    let span = line_span(text, &sel);
+    let lines: Vec<&str> = text[span.clone()].split('\n').collect();
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let full: Vec<&str> = lines.iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    let remove = !full.is_empty() && full.iter().all(|l| l[indent(l)..].starts_with("//"));
+    let col = full.iter().map(|l| indent(l)).min().unwrap_or(0);
+    // Each change: where, in the old text, how much went and how much came.
+    let (mut new, mut edits, mut at) = (String::new(), Vec::new(), span.start);
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            new.push('\n');
+        }
+        if l.trim().is_empty() {
+            new.push_str(l);
+        } else if remove {
+            let p = indent(l);
+            let n = if l[p + 2..].starts_with(' ') { 3 } else { 2 };
+            new.push_str(&l[..p]);
+            new.push_str(&l[p + n..]);
+            edits.push((at + p, n, 0));
+        } else {
+            new.push_str(&l[..col]);
+            new.push_str("// ");
+            new.push_str(&l[col..]);
+            edits.push((at + col, 0, 3));
+        }
+        at += l.len() + 1;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let map = |o: usize| {
+        edits.iter().fold(o, |acc, &(p, gone, came)| {
+            if o >= p + gone { acc + came - gone } else if o > p { acc - (o - p) } else { acc }
+        })
+    };
+    let after = map(sel.start)..map(sel.end);
+    Some((span, new, after))
+}
+
+/// Each `{…}` and `[…]` that closes on a later line than it opens: the line it
+/// opens on, the line it closes on, and the opening line's indent in bytes.
+/// Brackets in strings and comments are left out; a quote other than a
+/// backtick ends at the line's end, so a stray one cannot hide the rest.
+pub(crate) fn bracket_pairs(text: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let (mut pairs, mut open, mut line, mut line_at, mut i) = (Vec::new(), Vec::new(), 0, 0, 0);
+    let indent = |at: usize| text[at..].len() - text[at..].trim_start_matches([' ', '\t']).len();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                line_at = i + 1;
+            }
+            q @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q && (q == b'`' || bytes[i] != b'\n') {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        line_at = i + 1;
+                    }
+                    i += if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(|&b| b != b'\n') { 2 } else { 1 };
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    continue;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let end = text[i + 2..].find("*/").map_or(bytes.len(), |n| i + 2 + n + 2);
+                for (n, _) in text[i..end].match_indices('\n') {
+                    line += 1;
+                    line_at = i + n + 1;
+                }
+                i = end;
+                continue;
+            }
+            b'{' | b'[' => open.push((bytes[i], line, indent(line_at))),
+            c @ (b'}' | b']') => {
+                if let Some(&(o, from, ind)) = open.last()
+                    && (o, c) != (b'{', b']') && (o, c) != (b'[', b'}')
+                {
+                    open.pop();
+                    if line > from {
+                        pairs.push((from, line, ind));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    pairs
+}
+
+/// For rows tokenised one at a time: where each row that starts inside a
+/// `/* … */` opened on a row above leaves it (past its `*/`, or the row's end).
+/// None for a row that starts outside one. Strings end with their row, as
+/// `code_tokens` sees a row.
+pub(crate) fn block_comment_rows<'a>(rows: impl Iterator<Item = &'a str>) -> Vec<Option<usize>> {
+    let mut open = false;
+    rows.map(|row| {
+        if !open {
+            open = ends_in_block(row);
+            return None;
+        }
+        let end = row.find("*/").map(|n| n + 2);
+        // Still open past a row with no `*/`; closed, the rest may open another.
+        open = end.is_none_or(|end| ends_in_block(&row[end..]));
+        Some(end.unwrap_or(row.len()))
+    })
+    .collect()
+}
+
+/// Whether `row` ends inside a `/*` it opens, strings and `//` aside.
+fn ends_in_block(row: &str) -> bool {
+    let bytes = row.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => return false,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => match row[i + 2..].find("*/") {
+                Some(n) => i += 2 + n + 1,
+                None => return true,
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Bigger than this, a code box draws no bracket guides.
+// ponytail: guides skipped past 200 KB; a scan per edit, incremental if large bodies need them.
+pub(crate) const GUIDES_MAX: usize = 200 * 1024;
+
 /// Room left of the text for line numbers, in a code box.
-const GUTTER: f32 = 36.;
+pub(crate) const GUTTER: f32 = 36.;
 
 /// Zeroes the whole buffer, spare capacity included, then empties it.
 fn wipe(s: &mut String) {
@@ -279,6 +602,10 @@ impl TextInput {
             cursor_seen: None,
             rows_shown: 0,
             wheel_rest: 0.,
+            revision: 0,
+            guides: (u64::MAX, Rc::default()),
+            scroll_x: px(0.),
+            max_scroll_x: px(0.),
             is_selecting: false,
             allow: |c| !c.is_control(),
             multiline: false,
@@ -418,8 +745,10 @@ impl TextInput {
     /// Replaces the content and puts the cursor at the end.
     pub fn set_text(&mut self, text: &str) {
         replace(&mut self.content, text);
+        self.revision += 1;
         self.selected_range = text.len()..text.len();
         self.selection_reversed = false;
+        self.scroll_x = px(0.);
         self.marked_range = None;
         self.last_layout = None;
         self.last_bounds = None;
@@ -440,6 +769,7 @@ impl TextInput {
 
     pub fn clear(&mut self) {
         wipe(&mut self.content);
+        self.revision += 1;
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -494,9 +824,48 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.multiline {
-            self.replace_text_in_range(None, "\n", window, cx);
+        if !self.multiline {
+            return;
         }
+        let at = self.cursor_offset();
+        match pair_newline(&self.content, at).filter(|_| self.pairs() && self.selected_range.is_empty()) {
+            Some((text, caret)) => {
+                self.replace_text_in_range(None, &text, window, cx);
+                // From the end of what went in, so the caret stays in the text whatever was dropped.
+                let caret = self.selected_range.end.saturating_sub(text.len() - caret).max(at);
+                self.selected_range = caret..caret;
+            }
+            None => self.replace_text_in_range(None, "\n", window, cx),
+        }
+    }
+
+    fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
+        let edit = indent(&self.content, self.selected_range.clone());
+        self.put_edit(edit, window, cx);
+    }
+
+    fn outdent(&mut self, _: &Outdent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = outdent(&self.content, self.selected_range.clone()) {
+            self.put_edit(edit, window, cx);
+        }
+    }
+
+    fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = toggle_comment(&self.content, self.selected_range.clone()) {
+            self.put_edit(edit, window, cx);
+        }
+    }
+
+    /// Replaces a range with text and selects as asked: the range given, so nothing is paired.
+    fn put_edit(&mut self, (range, text, after): (Range<usize>, String, Range<usize>), window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(Some(self.range_to_utf16(&range)), &text, window, cx);
+        self.selected_range = after;
+        self.selection_reversed = false;
+    }
+
+    /// Brackets and quotes typed come in pairs: only in a code box.
+    fn pairs(&self) -> bool {
+        self.code && self.multiline && !self.masked
     }
 
     /// The offset on the row `by` rows from the cursor's, as near below or above it as that row allows.
@@ -539,7 +908,10 @@ impl TextInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
+        let pair = pair_backspace(&self.content, self.cursor_offset()).filter(|_| self.pairs() && self.selected_range.is_empty());
+        if let Some(both) = pair {
+            self.selected_range = both;
+        } else if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx)
         }
         self.replace_text_in_range(None, "", window, cx)
@@ -552,24 +924,36 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx)
     }
 
-    /// The wheel over a multiline box moves its rows; at either end it goes on to the page.
+    /// The wheel over a multiline box moves its rows, and a code box that does
+    /// not wrap sideways too; at either end it goes on to the page.
     fn on_scroll_wheel(&mut self, event: &gpui::ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(LINE));
+        // Shift turns a mouse wheel sideways, where the system has not already.
+        let (dx, dy) = if event.modifiers.shift && delta.x == px(0.) && self.max_scroll_x > px(0.) { (delta.y, px(0.)) } else { (delta.x, delta.y) };
+        let mut used = false;
+        if dx != px(0.) && self.max_scroll_x > px(0.) {
+            let to = (self.scroll_x - dx).clamp(px(0.), self.max_scroll_x);
+            used = to != self.scroll_x;
+            self.scroll_x = to;
+        }
         let total = self.last_layout.as_ref().map_or(0, Vec::len);
         let last = total.saturating_sub(self.rows_shown);
-        if last == 0 {
-            return;
+        if last > 0 {
+            let rows = self.wheel_rest - f32::from(dy) / LINE;
+            let whole = rows.trunc();
+            let to = (self.scroll_row as f32 + whole).clamp(0., last as f32) as usize;
+            if to == self.scroll_row && whole != 0. {
+                self.wheel_rest = 0.;
+            } else {
+                self.wheel_rest = rows - whole;
+                self.scroll_row = to;
+                used = true;
+            }
         }
-        let rows = self.wheel_rest - f32::from(event.delta.pixel_delta(px(LINE)).y) / LINE;
-        let whole = rows.trunc();
-        let to = (self.scroll_row as f32 + whole).clamp(0., last as f32) as usize;
-        if to == self.scroll_row && whole != 0. {
-            self.wheel_rest = 0.;
-            return;
+        if used {
+            cx.stop_propagation();
+            cx.notify();
         }
-        self.wheel_rest = rows - whole;
-        self.scroll_row = to;
-        cx.stop_propagation();
-        cx.notify();
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -632,7 +1016,9 @@ impl TextInput {
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = text.replace("\r\n", "\n");
-            self.replace_text_in_range(None, &if self.multiline { text } else { text.replace('\n', " ") }, window, cx);
+            // The range given, so a pasted bracket is not paired.
+            let range = Some(self.range_to_utf16(&self.selected_range));
+            self.replace_text_in_range(range, &if self.multiline { text } else { text.replace('\n', " ") }, window, cx);
         }
     }
 
@@ -832,7 +1218,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let mut range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
@@ -840,9 +1226,19 @@ impl EntityInputHandler for TextInput {
         let allow = self.allow;
         // A copy of what is typed, wiped like the content: it may be a password.
         let multiline = self.multiline;
-        let mut new_text: String = new_text.chars().filter(|&c| (c == '\n' && multiline) || (!c.is_control() && allow(c))).collect();
+        // A code box keeps tabs, so an indent made of them survives.
+        let tabs = self.pairs();
+        let mut new_text: String = new_text.chars().filter(|&c| (c == '\n' && multiline) || (c == '\t' && tabs) || (!c.is_control() && allow(c))).collect();
+        // A key typed, not text put in place by the IME or the code.
+        let paired = (range_utf16.is_none() && self.marked_range.is_none() && self.pairs()).then(|| auto_pair(&self.content, range.clone(), &new_text)).flatten();
+        let mut caret = None;
+        if let Some((at, text, sel)) = paired {
+            (range, new_text, caret) = (at, text, Some(sel));
+            self.selection_reversed = false;
+        }
         splice(&mut self.content, range.clone(), &new_text);
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        self.revision += 1;
+        self.selected_range = caret.unwrap_or(range.start + new_text.len()..range.start + new_text.len());
         wipe(&mut new_text);
         self.marked_range.take();
         self.hover = None;
@@ -871,6 +1267,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         splice(&mut self.content, range.clone(), new_text);
+        self.revision += 1;
         self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         self.selected_range = marked_selection(&range, new_text, new_selected_range_utf16);
         cx.notify();
@@ -920,6 +1317,11 @@ struct PrepaintState {
     lit: Option<PaintQuad>,
     /// The first row in view and how many show.
     rows: (usize, usize),
+    /// How far the text is slid left, and the most it can be, when the wheel may slide it.
+    slide: (Pixels, Pixels),
+    /// The bracket guides as drawn, and as found for the content's revision.
+    guides: Vec<PaintQuad>,
+    found: (u64, Rc<Vec<(usize, usize, usize)>>),
 }
 
 impl IntoElement for TextElement {
@@ -1000,6 +1402,8 @@ impl Element for TextElement {
             .into_iter()
             .filter(|run| run.len > 0)
             .collect()
+        } else if input.code && input.multiline && !masked {
+            syntax_runs(&shown, run, p)
         } else if let Some(vars) = input.variables.as_ref().filter(|_| !masked) {
             // `{{name}}` in the accent when it has a value, red when not.
             let mut runs = Vec::new();
@@ -1050,10 +1454,22 @@ impl Element for TextElement {
         // Text wider or taller than the box slides just enough to keep the cursor in view;
         // the wheel moves the rows too, until the cursor moves again.
         let (row, x) = place(&lines, cursor);
-        let scroll_x = if wrap { px(0.) } else { (x + px(2.) - bounds.size.width).max(px(0.)) };
+        // A code box that does not wrap keeps where the wheel slid it, as it does its rows.
+        let slides = input.code && input.multiline && !wrap;
+        let max_x = if slides { lines.iter().fold(px(0.), |w, (_, l)| w.max(l.width)) + px(2.) - bounds.size.width } else { px(0.) }.max(px(0.));
+        let moved = input.cursor_seen != Some(cursor);
+        let scroll_x = if wrap {
+            px(0.)
+        } else if slides && !moved {
+            input.scroll_x.min(max_x)
+        } else if slides {
+            input.scroll_x.min(x).max(x + px(2.) - bounds.size.width).clamp(px(0.), max_x)
+        } else {
+            (x + px(2.) - bounds.size.width).max(px(0.))
+        };
         let shown_rows = ((f32::from(bounds.size.height) / LINE).floor() as usize).max(1);
         let mut first = input.scroll_row;
-        if input.cursor_seen != Some(cursor) {
+        if moved {
             first = first.min(row).max((row + 1).saturating_sub(shown_rows));
         }
         let first = first.min(lines.len().saturating_sub(shown_rows));
@@ -1079,6 +1495,30 @@ impl Element for TextElement {
                 .collect();
             (quads, None)
         };
+        // A line down from each multi-line `{` or `[`, at its line's indent, under the text; the one around the caret brighter.
+        let found = match &input.guides {
+            (rev, pairs) if *rev == input.revision => pairs.clone(),
+            _ if input.pairs() && shown.len() <= GUIDES_MAX => Rc::new(bracket_pairs(&shown)),
+            _ => Rc::default(),
+        };
+        let mut guides = Vec::new();
+        if !found.is_empty() {
+            let firsts: Vec<usize> = lines.iter().enumerate().filter(|(_, (s, _))| *s == 0 || shown.as_bytes()[s - 1] == b'\n').map(|(i, _)| i).collect();
+            let at_line = firsts.partition_point(|&f| f <= row).saturating_sub(1);
+            let around = found.iter().filter(|(o, c, _)| *o < at_line && at_line < *c).map(|(o, ..)| *o).max();
+            for &(o, c, ind) in found.iter() {
+                let (Some(&from), Some(&to), Some(&head)) = (firsts.get(o + 1), firsts.get(c), firsts.get(o)) else { continue };
+                let (y0, y1) = (top + px(LINE) * from as f32, top + px(LINE) * to as f32);
+                if from >= to || y1 < bounds.top() || y0 > bounds.bottom() {
+                    continue;
+                }
+                let line = &lines[head].1;
+                let x = left + line.x_for_index(ind.min(line.len()));
+                let a = if around == Some(o) { 0.3 } else { 0.12 };
+                guides.push(fill(Bounds::from_corners(point(x, y0), point(x + px(1.), y1)), ui::alpha(p.text, a)));
+            }
+        }
+        let found = (input.revision, found);
         let code = input.code && input.multiline;
         let (numbers, lit) = if code {
             let starts: Vec<usize> = lines.iter().map(|(s, _)| *s).collect();
@@ -1091,13 +1531,13 @@ impl Element for TextElement {
                     (row, window.text_system().shape_line(n.clone().into(), font_size, &[TextRun { len: n.len(), ..muted.clone() }], None))
                 }))
                 .collect();
-            // From the box's inner left edge, gutter and all, to its right.
-            let band = Bounds::from_corners(point(bounds.left() - px(GUTTER + 8.), top + px(LINE) * row as f32), point(bounds.right() + px(8.), top + px(LINE) * (row + 1) as f32));
+            // The gutter sits left of the text, inside the box's padding (request_layout insets the text past it).
+            let band = Bounds::from_corners(point(bounds.left() - px(GUTTER + 8.), top + px(LINE) * row as f32), point(bounds.left() - px(8.), top + px(LINE) * (row + 1) as f32));
             (numbers, Some(fill(band, ui::alpha(p.text, 0.05))))
         } else {
             (Vec::new(), None)
         };
-        PrepaintState { lines: Some(lines), cursor, selection, origin: point(left, top), numbers, lit, rows: (first, shown_rows) }
+        PrepaintState { lines: Some(lines), cursor, selection, origin: point(left, top), numbers, lit, rows: (first, shown_rows), slide: (scroll_x, max_x), guides, found }
     }
 
     fn paint(
@@ -1115,9 +1555,9 @@ impl Element for TextElement {
         let Some(lines) = prepaint.lines.take() else { return };
         let origin = prepaint.origin;
         let focused = focus_handle.is_focused(window);
-        // The numbers sit right-aligned in the gutter, clipped to the box like the text.
+        // The numbers sit right-aligned in the gutter left of the text, with a divider on its right.
         if !prepaint.numbers.is_empty() {
-            let gutter = Bounds::from_corners(point(bounds.left() - px(GUTTER + 8.), bounds.top()), point(bounds.right() + px(8.), bounds.bottom()));
+            let gutter = Bounds::from_corners(point(bounds.left() - px(GUTTER + 8.), bounds.top()), point(bounds.left() - px(8.), bounds.bottom()));
             window.with_content_mask(Some(ContentMask { bounds: gutter }), |window| {
                 if focused && let Some(lit) = prepaint.lit.take() {
                     window.paint_quad(lit);
@@ -1125,10 +1565,18 @@ impl Element for TextElement {
                 for (row, n) in &prepaint.numbers {
                     let _ = n.paint(point(bounds.left() - px(12.) - n.width, origin.y + px(LINE) * *row as f32), px(LINE), window, cx);
                 }
+                window.paint_quad(fill(
+                    Bounds::from_corners(point(bounds.left() - px(9.), bounds.top()), point(bounds.left() - px(8.), bounds.bottom())),
+                    rgb(crate::ui::form_widgets::INPUT_BORDER),
+                ));
             });
         }
-        // Clipped to the box, so long text never draws over its neighbours.
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // Clipped to the box, so long text never draws over its neighbours; in a code box, at the gutter's divider.
+        let clip = if prepaint.numbers.is_empty() { bounds } else { Bounds::from_corners(point(bounds.left() - px(8.), bounds.top()), bounds.bottom_right()) };
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            for guide in prepaint.guides.drain(..) {
+                window.paint_quad(guide)
+            }
             for selection in prepaint.selection.drain(..) {
                 window.paint_quad(selection)
             }
@@ -1148,6 +1596,8 @@ impl Element for TextElement {
             let regrow = input.wrap && input.last_layout.as_ref().map(Vec::len) != Some(lines.len());
             input.last_layout = Some(lines);
             (input.scroll_row, input.rows_shown) = prepaint.rows;
+            (input.scroll_x, input.max_scroll_x) = prepaint.slide;
+            input.guides = std::mem::take(&mut prepaint.found);
             input.cursor_seen = Some(to_display(&input.content, input.hidden(), input.cursor_offset()));
             input.last_bounds = Some(Bounds::from_corners(origin, bounds.bottom_right()));
             regrow
@@ -1166,11 +1616,14 @@ impl Render for TextInput {
         let focused = self.focus_handle.is_focused(window);
         div()
             .id(("text-input", cx.entity_id().as_u64() as usize))
-            .key_context(match (self.multiline, self.suggest.is_some() && self.suggested().is_some_and(|(_, l)| !l.is_empty())) {
-                (true, true) => "TextInput Multiline Suggest",
-                (true, false) => "TextInput Multiline",
-                (false, true) => "TextInput Suggest",
-                (false, false) => "TextInput",
+            // Code: Tab indents there instead of moving the focus on.
+            .key_context(match (self.multiline, self.suggest.is_some() && self.suggested().is_some_and(|(_, l)| !l.is_empty()), self.pairs()) {
+                (_, true, true) => "TextInput Multiline Suggest Code",
+                (_, false, true) => "TextInput Multiline Code",
+                (true, true, _) => "TextInput Multiline Suggest",
+                (true, false, _) => "TextInput Multiline",
+                (false, true, _) => "TextInput Suggest",
+                (false, false, _) => "TextInput",
             })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -1188,6 +1641,9 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::indent))
+            .on_action(cx.listener(Self::outdent))
+            .on_action(cx.listener(Self::toggle_comment))
             .on_action(cx.listener(Self::line_up))
             .on_action(cx.listener(Self::line_down))
             .on_action(cx.listener(Self::suggest_open))
@@ -1385,6 +1841,8 @@ mod tests {
         // "ab cd" wrapped after "ab ", then "e".
         assert_eq!(numbers("ab cd\ne", &[0, 3, 6]), vec![Some(1), None, Some(2)]);
         assert_eq!(numbers("", &[0]), vec![Some(1)]);
+        // A word broken mid-way and an empty line: only logical lines get a number.
+        assert_eq!(numbers("abcdef\n\ng", &[0, 3, 7, 8]), vec![Some(1), None, Some(2), Some(3)]);
     }
 
     #[test]
@@ -1405,6 +1863,128 @@ mod tests {
         assert_eq!(names("{{base}}/u?id={{ id }}"), [(0..8, "base".to_owned()), (14..22, "id".to_owned())]);
         assert_eq!(names("{{a {{b}}"), [(4..9, "b".to_owned())]);
         assert!(names("{{open").is_empty() && names("{\"a\":1}").is_empty());
+    }
+
+    /// `text` with `|` as the cursor, after typing `typed`.
+    fn typed(text: &str, typed: &str) -> Option<String> {
+        let at = text.find('|').unwrap();
+        let plain = text.replacen('|', "", 1);
+        let (range, new, sel) = auto_pair(&plain, at..at, typed)?;
+        let mut out = plain.clone();
+        out.replace_range(range, &new);
+        out.insert(sel.end, '|');
+        Some(out)
+    }
+
+    #[test]
+    fn brackets_and_quotes_come_in_pairs() {
+        assert_eq!(typed("a |", "{").as_deref(), Some("a {|}"));
+        assert_eq!(typed("|", "(").as_deref(), Some("(|)"));
+        assert_eq!(typed("x = |;", "\"").as_deref(), Some("x = \"|\";"));
+        assert_eq!(typed("{|}", "}").as_deref(), Some("{}|"), "a closer steps over its twin");
+        assert_eq!(typed("\"|\"", "\"").as_deref(), Some("\"\"|"));
+        assert_eq!(typed("{|}", "{").as_deref(), Some("{{|}}"), "braces for a variable");
+        assert_eq!(typed("|word", "("), None, "not before a word");
+        assert_eq!(typed("don|", "'"), None, "not after a word");
+        assert_eq!(typed("\\|", "\""), None, "not after a backslash");
+        assert_eq!(typed("|", "a"), None);
+        assert_eq!(typed("|", "ab"), None, "a paste or IME text is not paired");
+        assert_eq!(typed("é|", "("), Some("é(|)".into()));
+    }
+
+    #[test]
+    fn a_selection_is_wrapped_and_stays_selected() {
+        let (range, new, sel) = auto_pair("say hi", 4..6, "\"").unwrap();
+        let mut out = "say hi".to_owned();
+        out.replace_range(range, &new);
+        assert_eq!((out.as_str(), &out[sel]), ("say \"hi\"", "hi"));
+    }
+
+    #[test]
+    fn an_empty_pair_goes_at_once_and_enter_opens_a_block() {
+        assert_eq!(pair_backspace("a{}b", 2), Some(1..3));
+        assert_eq!(pair_backspace("a{x}", 2), None);
+        assert_eq!(pair_backspace("", 0), None);
+        let text = "  \"a\": {}";
+        let at = text.len() - 1;
+        let (block, caret) = pair_newline(text, at).unwrap();
+        assert_eq!(block, "\n    \n  ");
+        assert_eq!(&block[..caret], "\n    ");
+        let (block, caret) = pair_newline("\t\t{}", 3).unwrap();
+        assert_eq!((block.as_str(), &block[..caret]), ("\n\t\t  \n\t\t", "\n\t\t  "), "tabs kept");
+        assert_eq!(pair_newline("()", 1), None);
+        assert_eq!(pair_newline("{x}", 1), None);
+    }
+
+    /// Applies an edit to `text`, marking the selection after with `[` `]` (or `|`).
+    fn apply((range, new, sel): (Range<usize>, String, Range<usize>), text: &str) -> String {
+        let mut out = text.to_owned();
+        out.replace_range(range, &new);
+        if sel.is_empty() { out.insert(sel.start, '|'); } else { out.insert(sel.end, ']'); out.insert(sel.start, '['); }
+        out
+    }
+
+    #[test]
+    fn tab_indents_and_shift_tab_outdents() {
+        assert_eq!(apply(indent("a{b", 2..2), "a{b"), "a{  |b");
+        assert_eq!(apply(indent("abc", 1..2), "abc"), "a  |c", "a selection on one line is replaced");
+        // From the é through the z, an empty line between.
+        let text = "w\nxé\n\nz\n";
+        assert_eq!(apply(indent(text, 3..8), text), "w\n[  xé\n\n  z]\n");
+        assert_eq!(apply(indent(text, 2..7), text), "w\n[  xé\n]\nz\n", "ending at a line's start leaves that line be");
+        let text = "    a\n b\n\tc\nd";
+        assert_eq!(apply(outdent(text, 2..2).unwrap(), text), "|  a\n b\n\tc\nd");
+        assert_eq!(apply(outdent(text, 5..5).unwrap(), text), "  a|\n b\n\tc\nd");
+        assert_eq!(apply(outdent(text, 0..text.len()).unwrap(), text), "[  a\nb\nc\nd]", "fewer than 2 spaces and a tab");
+        assert_eq!(outdent("ab\né", 5..5), None);
+        assert_eq!(apply(outdent("  éé", 6..6).unwrap(), "  éé"), "éé|");
+    }
+
+    #[test]
+    fn cmd_slash_comments_lines_and_back() {
+        assert_eq!(apply(toggle_comment("a = 1", 2..2).unwrap(), "a = 1"), "// a |= 1");
+        assert_eq!(apply(toggle_comment("// a = 1", 5..5).unwrap(), "// a = 1"), "a |= 1");
+        assert_eq!(apply(toggle_comment("  //a", 5..5).unwrap(), "  //a"), "  a|", "no space after the slashes");
+        // Mixed: one line is commented already, so all are, at the smallest indent; the empty line is left.
+        let text = "{\n    \"a\": 1,\n\n  // b\n}";
+        let sel = 2..text.len() - 2;
+        assert_eq!(apply(toggle_comment(text, sel).unwrap(), text), "{\n[  //   \"a\": 1,\n\n  // // b]\n}");
+        let text = "  // x\n\n  //  é";
+        assert_eq!(apply(toggle_comment(text, 0..text.len()).unwrap(), text), "[  x\n\n   é]");
+        assert_eq!(apply(toggle_comment("ab\ncd", 1..3).unwrap(), "ab\ncd"), "// a[b\n]cd", "a selection ending at a line start leaves that line");
+        assert_eq!(toggle_comment("a\n\nb", 2..2), None, "an empty line alone");
+        assert_eq!(apply(toggle_comment("éé", 2..2).unwrap(), "éé"), "// é|é");
+    }
+
+    #[test]
+    fn comments_take_the_muted_colour_but_not_in_strings() {
+        let p = ui::DARK;
+        let text = "{\"u\": \"http://x\", // note\n/* a\nb */ 1}";
+        let colour = |part: &str| code_tokens(text, &p).into_iter().find(|(r, _)| &text[r.clone()] == part).map(|(_, c)| c);
+        assert_eq!(colour("\"http://x\""), Some(p.cyan));
+        assert_eq!(colour("// note"), Some(p.muted));
+        assert_eq!(colour("/* a\nb */"), Some(p.muted));
+        assert_eq!(colour("1"), Some(p.amber));
+        assert_eq!(colour("// open"), None);
+        assert!(code_tokens("a /* open", &p).iter().any(|(r, c)| *r == (2..9) && *c == p.muted), "an open block runs to the end");
+    }
+
+    #[test]
+    fn brackets_pair_across_lines_outside_strings_and_comments() {
+        let text = "{\n  \"a\": [\n    1, \"}\", '[' // ]\n  ],\n  \"b\": [2]\n  /* { */\n}";
+        assert_eq!(bracket_pairs(text), vec![(1, 3, 2), (0, 6, 0)]);
+        assert_eq!(bracket_pairs("{}\n[1]"), vec![], "on one line: no guide");
+        assert_eq!(bracket_pairs("\t{\n\t}"), vec![(0, 1, 1)]);
+        assert_eq!(bracket_pairs("{ \"don't\n}"), vec![(0, 1, 0)], "a stray quote stops at the line's end");
+        assert_eq!(bracket_pairs("é {\n\"\\\"{\"\n}"), vec![(0, 2, 0)], "an escaped quote stays in its string");
+        assert_eq!(bracket_pairs("{\n]\n}"), vec![(0, 2, 0)], "a closer that does not match is passed over");
+    }
+
+    #[test]
+    fn rows_inside_a_block_comment_are_known_from_the_rows_above() {
+        let rows = ["a /* one", "two", "three */ b", "\"/*\" c", "x /* y */ z /* w", "v */", "// /*", "e"];
+        assert_eq!(block_comment_rows(rows.into_iter()), vec![None, Some(3), Some(8), None, None, Some(4), None, None]);
+        assert_eq!(block_comment_rows(["/* a */ /* b", "c */ /* d", "é */"].into_iter()), vec![None, Some(4), Some(5)]);
     }
 
     #[test]

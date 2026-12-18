@@ -257,6 +257,8 @@ impl Workspace {
             .collect();
         let grid_focus = cx.focus_handle().tab_stop(true);
         window.focus(&grid_focus);
+        let ws = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| ws.update(cx, |this, cx| this.may_close_window(window, cx)).unwrap_or(true));
         // Extensions load in the background; their terminal themes join the picker.
         // The Store's list too, so the rail can say how many extensions have an update.
         cx.spawn(async move |this, cx| {

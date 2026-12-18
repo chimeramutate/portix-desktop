@@ -40,6 +40,7 @@ pub type Key = (String, String);
 
 mod primitives;
 mod time_range;
+mod web;
 
 #[derive(Default)]
 pub struct Page {
@@ -64,6 +65,10 @@ struct LogRows {
     rows: Rc<Vec<LogLine>>,
     total: usize,
     matches: Rc<Vec<(usize, std::ops::Range<usize>)>>,
+    /// In code, each row's bracket guides: the line that opens them and its indent.
+    guides: Rc<Vec<Vec<(usize, usize)>>>,
+    /// In code, where each row that starts inside a `/* … */` leaves it.
+    comments: Rc<Vec<Option<usize>>>,
 }
 
 /// The element id a log's find bar has in `Pages::searches`.
@@ -73,6 +78,30 @@ const LOG: &str = "\u{0}log";
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// How long a call runs before the page says it is loading.
 const BUSY_AFTER: Duration = Duration::from_millis(400);
+/// How long a copying box says "Copied".
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+
+/// A code viewer row's bracket guides, under its text: a 1 px line at each
+/// opening line's indent, the row's full height, wrapped rows and all.
+fn guide_lines(rows: &Rc<Vec<LogLine>>, guides: Option<&Vec<(usize, usize)>>, p: &'static Palette) -> Option<impl IntoElement> {
+    let indents: Vec<String> = guides.filter(|g| !g.is_empty())?.iter().filter_map(|&(o, ind)| rows.get(o).and_then(|l| l.text.get(..ind)).map(str::to_owned)).collect();
+    let canvas = gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        for indent in &indents {
+            let run = gpui::TextRun { len: indent.len(), font: style.font(), color: style.color, background_color: None, underline: None, strikethrough: None };
+            let x = window.text_system().shape_line(indent.clone().into(), size, &[run], None).width;
+            let at = gpui::point(bounds.left() + x, bounds.top());
+            window.paint_quad(gpui::fill(gpui::Bounds::new(at, gpui::size(px(1.), bounds.size.height)), portix_ui::alpha(p.text, 0.12)));
+        }
+    });
+    Some(canvas.absolute().top_0().left_0().size_full())
+}
+
+/// The shared code tokens as highlights for a viewer line.
+fn code_highlights(text: &str, p: &Palette) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    crate::ui::text_input::code_tokens(text, p).into_iter().map(|(r, c)| (r, HighlightStyle { color: Some(rgb(c).into()), ..Default::default() })).collect()
+}
 
 impl Page {
     fn busy(&self) -> bool {
@@ -178,6 +207,8 @@ pub struct Pages {
     hotbar_menu: Option<(Key, String, String, gpui::Point<gpui::Pixels>)>,
     /// The cell of a copy table copied last: (view, table, row, column).
     copied_cell: Option<(Key, String, usize, usize)>,
+    /// The text a box copied last, with its view and when: its box says "Copied" for a moment.
+    copied_box: Option<(Key, String, Instant)>,
     /// The search box of the open select's list, when it is long.
     select_search: Option<Entity<TextInput>>,
     /// The tab finder whose list is open: (view, tabs id), with its search box.
@@ -235,6 +266,8 @@ pub struct Pages {
     ticking: bool,
     /// A server's key an extension stopped at, for the user to trust or not.
     host_key: Option<ssh_exec::PendingKey>,
+    /// Web pages' native views, by view.
+    web: web::Webs,
 }
 
 /// Calls `f` on `node` and every node inside it.
@@ -417,7 +450,7 @@ impl Render for DraggedPane {
 /// Whether `nodes` hold a log or viewer, or panes, which fill the height they get.
 fn fills(nodes: &[Node]) -> bool {
     let mut found = false;
-    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. })));
+    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. } | Node::Web { height: None, .. })));
     found
 }
 
@@ -1007,6 +1040,25 @@ impl Workspace {
             .find(|i| i.manifest.id == key.0)
             .and_then(|i| i.manifest.views.iter().find(|v| v.id == key.1))
             .is_some_and(|v| v.console)
+    }
+
+    /// Places the web pages' native views after the frame is drawn; drawn last.
+    /// `covered`: something of the window's own is open over everything.
+    pub(crate) fn web_sync(&self, covered: bool) -> impl IntoElement + use<> {
+        let pages = &self.extensions.pages;
+        pages.web.retain(|k| pages.pages.get(k).and_then(|p| p.tree.as_ref()).is_some_and(|t| t.as_ref().is_ok_and(|t| {
+            let mut web = false;
+            each(t, &mut |n| web |= matches!(n, Node::Web { .. }));
+            web
+        })));
+        // ponytail: a native view cannot sit under GPUI's drawing, so menus, dialogs and floating boxes hide it; toasts and tooltips go under it.
+        let dialog = pages.current.as_ref().and_then(|k| pages.pages.get(k)).and_then(|p| p.tree.as_ref()).is_some_and(|t| t.as_ref().is_ok_and(|t| {
+            let mut found = false;
+            each(t, &mut |n| found |= matches!(n, Node::Dialog { .. } | Node::Confirm { .. }) || matches!(n, Node::Box { style, .. } if style.float));
+            found
+        }));
+        let open = pages.open_select.is_some() || pages.tree_menu.is_some() || pages.hotbar_menu.is_some() || pages.tab_find.is_some() || pages.range_panel.is_some() || pages.range_dialog.is_some() || pages.host_key.is_some();
+        pages.web.sync(covered || dialog || open)
     }
 
     pub(crate) fn extension_page_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1882,6 +1934,8 @@ impl Workspace {
                     })))
                     .into_any_element()
             }
+            // A web page, in the system's web view laid over its place.
+            Node::Web { html, base, height } => self.extensions.pages.web.element(key, html, base.as_deref(), *height, p),
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
             Node::Form { id, fields, submit, inline, .. } => {
                 let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
@@ -1929,10 +1983,12 @@ impl Workspace {
             Node::Select { id, label, options, selected, colors, search } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, false, p, cx),
             Node::Choice { id, options, selected } => {
                 let on = self.shown(key, id, options, selected.as_deref()).map(str::to_owned);
+                // Too many options for the width scroll sideways, like the tab strip.
                 div()
-                    .flex_none()
+                    .id(gpui::SharedString::from(format!("x-{}-{id}-choice", key.1)))
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap_x_4()
                     .children(options.iter().map(|o| {
@@ -1942,6 +1998,7 @@ impl Workspace {
                             .id(gpui::SharedString::from(format!("x-{}-{id}-{o}", key.1)))
                             .tab_index(0)
                             .h(px(z.control))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -3089,8 +3146,8 @@ impl Workspace {
         // As the log search did: a search shows only the lines it keeps, unless turned off.
         let only = !pages.all_lines.contains(key) && !q.is_empty();
         let made_from = (pages.pages.get(key).map_or(0, |p| p.drawn), query.clone(), only);
-        let cached = pages.log_rows.borrow().get(key).filter(|c| c.made_from == made_from).map(|c| (c.rows.clone(), c.total, c.matches.clone()));
-        let (rows, total_rows, matches) = cached.unwrap_or_else(|| {
+        let cached = pages.log_rows.borrow().get(key).filter(|c| c.made_from == made_from).map(|c| (c.rows.clone(), c.total, c.matches.clone(), c.guides.clone(), c.comments.clone()));
+        let (rows, total_rows, matches, guides, comments) = cached.unwrap_or_else(|| {
             // Plain text has only messages.
             let mut all: Vec<LogLine> = if lines.is_empty() {
                 text_rows(text).into_iter().map(|l| LogLine { text: l.to_owned(), ..LogLine::default() }).collect()
@@ -3102,12 +3159,21 @@ impl Workspace {
                 all.retain(|l| q.keeps(&l.text));
             }
             let matches = if query.is_empty() { Vec::new() } else { find::find_in(&all.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"), &query) };
-            let (rows, matches) = (Rc::new(all), Rc::new(matches));
+            // Guides only on the whole text: a search's rows skip the lines between.
+            let mut guides = vec![Vec::new(); if code && !only { all.len() } else { 0 }];
+            if !guides.is_empty() && all.iter().map(|l| l.text.len() + 1).sum::<usize>() <= crate::ui::text_input::GUIDES_MAX {
+                let joined = all.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+                for (o, c, ind) in crate::ui::text_input::bracket_pairs(&joined) {
+                    guides[o + 1..c].iter_mut().for_each(|g| g.push((o, ind)));
+                }
+            }
+            let comments = if code && !only { crate::ui::text_input::block_comment_rows(all.iter().map(|l| l.text.as_str())) } else { Vec::new() };
+            let (rows, matches, guides, comments) = (Rc::new(all), Rc::new(matches), Rc::new(guides), Rc::new(comments));
             // One log's rows are kept, the one drawn: others are made again when shown.
             let mut cache = pages.log_rows.borrow_mut();
             cache.clear();
-            cache.insert(key.clone(), LogRows { made_from, rows: rows.clone(), total, matches: matches.clone() });
-            (rows, total, matches)
+            cache.insert(key.clone(), LogRows { made_from, rows: rows.clone(), total, matches: matches.clone(), guides: guides.clone(), comments: comments.clone() });
+            (rows, total, matches, guides, comments)
         });
         let current = pages.found.get(key).copied().unwrap_or(0).min(matches.len().saturating_sub(1));
         // Finding, an empty row after the last line lets any match scroll to the
@@ -3366,6 +3432,7 @@ impl Workspace {
         let source_w = rows.iter().take(2000).map(|r| source_parts(&r.source).map(|s| s.chars().count()).max().unwrap_or(0)).max().filter(|n| *n > 0).map(|n| chars_width(n, 60., 200.));
         let by_line = Rc::new(RefCell::new(by_line));
         let (list_rows, this, list_key) = (rows.clone(), cx.entity().downgrade(), key.clone());
+        let (row_guides, row_comments) = (guides.clone(), comments.clone());
         let picked = pages.picked.get(key).copied();
         let pick_bg = gpui::rgba((p.accent << 8) | 0x55);
         let list_id = gpui::SharedString::from(format!("x-{}-log", key.1));
@@ -3428,10 +3495,21 @@ impl Workspace {
                 Some((a, b)) if a.0 == ix && a.1 != b.1 => (false, Some(a.1.min(b.1)..a.1.max(b.1).min(message.len()))),
                 _ => (false, None),
             };
-            let highlights = match text_pick {
+            let selecting_text = text_pick.is_some();
+            let mut highlights = match text_pick {
                 Some(r) => vec![(r, HighlightStyle { background_color: Some(pick_bg.into()), ..Default::default() })],
                 None => by_line.borrow().get(&ix).cloned().unwrap_or_default(),
             };
+            if code && !selecting_text {
+                // A row inside a `/* … */` from a row above is muted up to where it closes.
+                let from = row_comments.get(ix).copied().flatten().map_or(0, |end| end.min(message.len()));
+                // Past a cut row's end, or inside its "…": the whole shown row is muted.
+                let from = if message.is_char_boundary(from) && line.text.get(..from) == message.get(..from) { from } else { message.len() };
+                if from > 0 {
+                    highlights.push((0..from, HighlightStyle { color: Some(rgb(p.muted).into()), ..Default::default() }));
+                }
+                highlights.extend(code_highlights(&message[from..], p).into_iter().map(|(r, h)| (r.start + from..r.end + from, h)));
+            }
             let styled = StyledText::new(message.clone()).with_highlights(highlights);
             let layout = styled.layout().clone();
             let (at_down, at_move) = (layout.clone(), layout.clone());
@@ -3449,13 +3527,8 @@ impl Workspace {
                     None => d.w_full(),
                 })
                 .flex()
-                .items_start()
-                .gap_3()
-                .pl_2()
-                .pr_3()
-                .py(px(4.))
-                .line_height(px(18.))
-                .border_l_2()
+                .when(code, |d| d.pr_2().line_height(px(20.)))
+                .when(!code, |d| d.items_start().gap_3().pl_2().pr_3().py(px(4.)).line_height(px(18.)).border_l_2())
                 .border_color(match line.status {
                     Some(Status::Error | Status::Warning) => rgb(tone.unwrap_or(p.border)),
                     _ => gpui::rgba(0),
@@ -3464,16 +3537,18 @@ impl Workspace {
                 .when(line.status == Some(Status::Error), |d| d.bg(gpui::rgba((p.danger << 8) | 0x14)))
                 // Code reads as one block: no alternate shading.
                 .when(line.status != Some(Status::Error), |d| d.when(ix % 2 == 1 && !code, |d| d.bg(gpui::rgba((p.surface << 8) | 0x80))))
-                .when(viewer || code, |d| {
+                .when(code, |d| {
+                    // The body editor's gutter: same width, tint, number place and divider.
                     d.child(
                         div()
-                            .w(px(42.))
+                            .w(px(crate::ui::text_input::GUTTER))
                             .flex_none()
-                            .pr_3()
+                            .pr(px(12.))
                             .text_right()
                             .text_color(rgb(p.muted))
+                            .bg(portix_ui::alpha(p.text, 0.05))
                             .border_r_1()
-                            .border_color(rgb(p.border))
+                            .border_color(rgb(crate::ui::form_widgets::INPUT_BORDER))
                             .child(format!("{}", ix + 1)),
                     )
                 })
@@ -3519,7 +3594,7 @@ impl Workspace {
                     )
                 })
                 // The message wraps in the room left; a cut line says what is left under it.
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).child(styled).when_some(aim_here, |d, aim| {
+                .child(div().flex_1().min_w_0().flex().flex_col().when(code, |d| d.pl(px(8.))).child(div().relative().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).children(guide_lines(&list_rows, row_guides.get(ix), p)).child(styled).when_some(aim_here, |d, aim| {
                     d.on_children_prepainted(move |bounds, window, _| {
                         let (Some(text), Some((_, at))) = (bounds.first(), aim.take()) else { return };
                         let Some(pos) = layout.position_for_index(at) else { return };
@@ -3652,17 +3727,16 @@ impl Workspace {
                 .h(px(32.))
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .px_3()
                 .border_b_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.surface))
-                .font_family(".SystemUIFont")
                 .text_xs()
                 .text_color(rgb(p.muted))
-                .child(div().flex().items_center().gap_2().child(div().size(px(7.)).rounded_full().bg(rgb(p.accent))).child(if code { "CODE" } else { "RESPONSE" }))
-                .child(div().font_family(crate::ui::MONO).child(format!("{} lines", rows.len())));
-            let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().when(viewer || code, |d| d.child(code_title)).children(strip).children(header).child(list).when(no_match, |d| {
+                // Every line, not just those find shows.
+                .child(format!("{total_rows} lines"));
+            let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().when(code, |d| d.child(code_title)).children(strip).children(header).child(list).when(no_match, |d| {
                 d.child(
                     div()
                         .p_4()
@@ -3847,7 +3921,7 @@ mod tests {
         assert!(page.sending.is_some(), "the in-flight selection remains visible");
         page.ended(false);
         page.ended(false);
-        assert!(!page.waits_on("send"));
+        assert!(page.sending.is_none(), "nothing is shown as sent once both calls end");
     }
 
     #[test]

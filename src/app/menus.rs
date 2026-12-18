@@ -17,7 +17,11 @@ fn open(url: &str) {
 }
 
 pub fn install(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Reached when no view handles Quit; the workspace still asks about copies not uploaded.
+    cx.on_action(|_: &Quit, cx| match cx.windows().into_iter().find_map(|w| w.downcast::<crate::workspace::Workspace>()) {
+        Some(w) => drop(w.update(cx, |this, window, cx| this.quit(window, cx))),
+        None => cx.quit(),
+    });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

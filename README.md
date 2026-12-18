@@ -73,6 +73,8 @@ sudo apt install pkg-config cmake libxkbcommon-dev libxkbcommon-x11-dev libwayla
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev
 ```
 
+Web pages inside views also need `libwebkit2gtk-4.1-dev libgtk-3-dev` (on Fedora, `webkit2gtk4.1-devel gtk3-devel`); they show inline on X11 only. `--no-default-features` builds without them, as the AppImage is.
+
 Packages are built the same way CI builds them:
 - **macOS:** `scripts/bundle-macos.sh`
 - **Linux:** `cargo deb`, `cargo generate-rpm`
