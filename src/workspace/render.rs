@@ -63,9 +63,10 @@ impl Render for Workspace {
         let card_menu = self.card_menu_view(p, cx);
         let theme_picker = self.theme_picker(p, cx);
         let extension_dialog = self.extension_dialog(p, cx);
+        let vault_dialog = self.vault_dialog(p, cx);
         let tour = self.tour_view(p, window, cx);
         let appearance = self.appearance_view(p, cx);
-        let covered = file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
+        let covered = file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || vault_dialog.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -215,6 +216,7 @@ impl Render for Workspace {
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(_) if terminals => self.terminals_view(p, cx),
                                 _ if self.view == View::Extensions => self.extensions_view(p, cx),
+                                _ if self.view == View::Vault => self.vault_view(p, cx),
                                 _ if self.view == View::ExtensionView => self.extension_page_view(p, cx),
                                 _ if self.view == View::Settings => self.settings_view(p, cx),
                                 _ if self.view == View::Files && self.files.get(self.active_files).is_some() => {
@@ -231,6 +233,7 @@ impl Render for Workspace {
             .children(self.toast_view(p, cx))
             .children(theme_picker)
             .children(extension_dialog)
+            .children(vault_dialog)
             .children(tour)
             .children(appearance)
             // Last child, so the overlay covers the whole window.

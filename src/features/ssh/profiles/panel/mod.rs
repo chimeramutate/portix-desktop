@@ -88,6 +88,8 @@ pub struct ProfilePanel {
     pub notice: Option<String>,
     pub busy: bool,
     pub advanced: bool,
+    /// "From vault" is the chosen sign-in, even before an entry is picked.
+    pub use_vault: bool,
     /// `list_keypairs(~/.ssh)`, filled off-thread after opening.
     pub keypairs: Vec<String>,
     _observe: Vec<Subscription>,
@@ -276,6 +278,7 @@ impl Workspace {
         if let Some(id) = &id {
             self.select_id(id);
         }
+        let use_vault = !draft.vault_id.is_empty();
         self.panel = Some(ProfilePanel {
             editing: profile.as_ref().map(|p| p.id.clone()),
             original: profile.is_some().then(|| draft.clone()),
@@ -288,9 +291,11 @@ impl Workspace {
             notice,
             busy: false,
             advanced: false,
+            use_vault,
             keypairs: Vec::new(),
             _observe: observe,
         });
+        self.load_vault(cx);
         cx.spawn(async move |this, cx| {
             let keys = runtime().spawn_blocking(|| list_keypairs(&ssh_dir())).await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| this.edit_panel(cx, |p| p.keypairs = keys));
@@ -363,8 +368,12 @@ impl Workspace {
             panel.notice = Some(e);
             return cx.notify();
         }
+        if panel.use_vault && draft.vault_id.is_empty() {
+            panel.notice = Some("Pick a credential from the vault.".into());
+            return cx.notify();
+        }
         // Taken only now and moved into the worker; never kept in the panel.
-        let password = (draft.auth == AuthMethod::Password)
+        let password = (draft.auth == AuthMethod::Password && !panel.use_vault)
             .then(|| panel.inputs.password.read(cx).text())
             .filter(|p| !p.is_empty());
         let now_micros = now_micros();

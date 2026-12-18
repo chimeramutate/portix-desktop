@@ -24,6 +24,8 @@ pub struct Draft {
     pub forward_agent: bool,
     /// Extensions allowed to run their commands here, by id.
     pub extensions: Vec<String>,
+    /// The Vault credential to sign in with; "" = the profile's own.
+    pub vault_id: String,
 }
 
 fn num(n: f32) -> String {
@@ -56,6 +58,7 @@ impl Draft {
                 }
                 v
             }),
+            vault_id: p.vault_id.clone().unwrap_or_default(),
         }
     }
 
@@ -135,6 +138,10 @@ impl Draft {
         if original.map_or(!self.extensions.is_empty(), |o| o.extensions != self.extensions) {
             out.insert("extensions".into(), json!(self.extensions));
             out.insert("runsKubernetes".into(), json!(self.extensions.iter().any(|e| e == KUBERNETES)));
+        }
+        // Not a key the Flutter app writes, so a profile without one stays without.
+        if original.map_or(!self.vault_id.is_empty(), |o| o.vault_id != self.vault_id) {
+            out.insert("vaultId".into(), json!(self.vault_id));
         }
         let label = self.label(password_typed || had_saved);
         if original.is_none_or(|o| o.auth != self.auth || o.label(had_saved) != label) {
@@ -333,6 +340,25 @@ mod tests {
     #[test]
     fn jump_dependents_lists_names() {
         assert_eq!(jump_dependents("a", &abc()), ["B"]);
+    }
+
+    #[test]
+    fn vault_id_round_trips_and_empty_clears() {
+        let p = prof(r#"{"id":"a","name":"n","host":"h","vaultId":"vault-1"}"#);
+        let d = Draft::from_profile(&p);
+        assert_eq!(d.vault_id, "vault-1");
+        assert!(d.changes(Some(&d.clone()), false, false).is_empty());
+        let cleared = Draft { vault_id: String::new(), ..d.clone() };
+        assert_eq!(cleared.changes(Some(&d), false, false)["vaultId"], "");
+        assert!(!named("n", "h").changes(None, false, false).contains_key("vaultId"));
+        let picked = Draft { vault_id: "vault-2".into(), ..named("n", "h") };
+        let c = picked.changes(None, false, false);
+        assert_eq!(c["vaultId"], "vault-2");
+        // Written as the store writes it, read back as a profile.
+        let mut v = serde_json::Value::Object(c);
+        v["id"] = json!("x");
+        let back: Profile = serde_json::from_value(v).unwrap();
+        assert_eq!(back.vault_id.as_deref(), Some("vault-2"));
     }
 
     #[test]

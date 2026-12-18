@@ -54,6 +54,7 @@ impl Workspace {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Couldn't connect to {}", f.name)))
                         .child(div().text_sm().child(why.reason))
                         .child(div().text_sm().text_color(rgb(p.muted)).child(why.hint))
+                        .children(f.note.clone().map(|n| div().text_sm().child(n)))
                         .child(div().pt_1().text_xs().text_color(rgb(p.muted)).child(format!("Details: {}", f.detail)))
                         .child(
                             div()

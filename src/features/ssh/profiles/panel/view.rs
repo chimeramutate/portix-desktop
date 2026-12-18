@@ -1,4 +1,6 @@
 use super::*;
+use crate::domain::vault::{Entry, Kind};
+use crate::features::vault::kind_name;
 
 impl Workspace {
     pub(crate) fn render_panel(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -82,17 +84,71 @@ impl Workspace {
         let auth_toggle = segmented(
             p,
             "auth",
-            &["SSH Key", "Password"],
-            is_pw as usize,
+            &["SSH Key", "Password", "From vault"],
+            if panel.use_vault { 2 } else { is_pw as usize },
             on_arg(cx, |this, ix: usize, _, cx| {
                 this.edit_panel(cx, |p| {
+                    p.use_vault = ix == 2;
+                    if ix == 2 {
+                        return p.open_dropdown = None;
+                    }
+                    p.draft.vault_id.clear();
                     p.draft.auth = if ix == 1 { AuthMethod::Password } else { AuthMethod::SshKey };
                     p.open_dropdown = None;
                 })
             }),
         );
         let mut auth = section(p, "Authentication", "How Portix signs in.").gap_3().child(auth_toggle);
-        if is_pw {
+        if panel.use_vault {
+            let entries: Vec<_> = self
+                .vault
+                .entries
+                .iter()
+                .filter(|e| matches!(e.kind, Kind::Password { .. } | Kind::SshKey { .. }))
+                .cloned()
+                .collect();
+            if let Some(e) = &self.vault.error {
+                auth = auth.child(div().text_xs().text_color(rgb(p.danger)).child(e.clone()));
+            } else if entries.is_empty() {
+                auth = auth.child(muted("No credentials in the vault yet.".into())).child(
+                    div().flex().child(
+                        button(p, "open-vault", "Open Vault", false).on_click(cx.listener(|this, _, _, cx| this.show_vault(cx))),
+                    ),
+                );
+            } else {
+                let label = |e: &Entry| format!("{} \u{b7} {}", e.name, kind_name(&e.kind));
+                let current = entries.iter().find(|e| e.id == draft.vault_id).map_or_else(
+                    || if draft.vault_id.is_empty() { "Choose a credential".to_owned() } else { "Missing credential".to_owned() },
+                    label,
+                );
+                let username = panel.inputs.username.clone();
+                let vault_dropdown = dropdown(
+                    p,
+                    "vault",
+                    &current,
+                    panel.open_dropdown == Some("vault"),
+                    entries.iter().map(label).collect(),
+                    on(cx, |this, _, cx| this.toggle_dropdown("vault", cx)),
+                    on_arg(cx, move |this, ix: usize, _, cx| {
+                        let e = entries[ix].clone();
+                        if let Kind::Password { username: u } = &e.kind
+                            && !u.is_empty()
+                            && username.read(cx).text().trim().is_empty()
+                        {
+                            username.update(cx, |i, cx| {
+                                i.set_text(u);
+                                cx.notify();
+                            });
+                        }
+                        this.edit_panel(cx, |p| {
+                            p.draft.vault_id = e.id;
+                            p.open_dropdown = None;
+                        })
+                    }),
+                );
+                auth = auth.child(field(p, "Credential", vault_dropdown.into_any_element()));
+            }
+        } else if is_pw {
             let show_hint = panel.had_saved && panel.inputs.password.read(cx).is_empty();
             let input = div().relative().child(panel.inputs.password.clone()).when(show_hint, |d| {
                 // Drawn over the empty input; it has no hitbox, so clicks reach the input.

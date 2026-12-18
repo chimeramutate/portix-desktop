@@ -60,6 +60,9 @@ pub struct Profile {
     /// The Flutter app's switch for its Kubernetes page.
     #[serde(default)]
     pub runs_kubernetes: bool,
+    /// The Vault credential this profile signs in with.
+    #[serde(default)]
+    pub vault_id: Option<String>,
 }
 
 /// Raw profile fields, as written to profiles.json.

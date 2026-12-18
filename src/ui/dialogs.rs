@@ -17,8 +17,9 @@ pub enum Dialog {
     /// Changed key: a warning only, never trusted from the UI.
     HostKeyChanged { target: String, info: HostKeyInfo },
     Prompts { target: String, round: PendingPrompts, inputs: Vec<Entity<TextInput>> },
-    Password { profile_name: String, input: Entity<TextInput>, save: bool },
-    Passphrase { profile_name: String, input: Entity<TextInput>, save: bool },
+    /// `vault`: the Vault entry the hop signs in with; Save writes there.
+    Password { profile_name: String, input: Entity<TextInput>, save: bool, vault: Option<String> },
+    Passphrase { profile_name: String, input: Entity<TextInput>, save: bool, vault: Option<String> },
 }
 
 pub enum DialogEvent {
@@ -76,9 +77,10 @@ fn mono(p: &Palette, s: impl Into<SharedString>) -> gpui::Div {
         .child(s.into())
 }
 
-fn checkbox<T: EventEmitter<DialogEvent>>(p: &Palette, checked: bool, cx: &mut Context<T>) -> impl IntoElement {
+fn checkbox<T: EventEmitter<DialogEvent>>(p: &Palette, checked: bool, vault: &Option<String>, cx: &mut Context<T>) -> impl IntoElement {
     let toggle = cx.listener(|_, _: &(), _, cx| cx.emit(DialogEvent::ToggleSave));
-    form_widgets::checkbox(p, "dialog-save", SAVE_LABEL, checked, move |w, cx| toggle(&(), w, cx))
+    let label = vault.as_ref().map_or_else(|| SAVE_LABEL.to_owned(), |name| format!("Save to Vault ({name})"));
+    form_widgets::checkbox(p, "dialog-save", &label, checked, move |w, cx| toggle(&(), w, cx))
 }
 
 fn labeled(p: &Palette, label: impl Into<SharedString>, input: &Entity<TextInput>) -> gpui::Div {
@@ -121,13 +123,13 @@ pub fn render_dialog<T: EventEmitter<DialogEvent>>(d: &Dialog, p: &Palette, cx: 
             let title = if round.name.is_empty() { format!("{target} asks for verification") } else { round.name.clone() };
             (title, body)
         }
-        Dialog::Password { profile_name, input, save } => (
+        Dialog::Password { profile_name, input, save, vault } => (
             format!("Password for {profile_name}"),
-            vec![labeled(p, "Password", input).into_any_element(), checkbox(p, *save, cx).into_any_element()],
+            vec![labeled(p, "Password", input).into_any_element(), checkbox(p, *save, vault, cx).into_any_element()],
         ),
-        Dialog::Passphrase { profile_name, input, save } => (
+        Dialog::Passphrase { profile_name, input, save, vault } => (
             format!("Key passphrase for {profile_name}"),
-            vec![labeled(p, "Passphrase", input).into_any_element(), checkbox(p, *save, cx).into_any_element()],
+            vec![labeled(p, "Passphrase", input).into_any_element(), checkbox(p, *save, vault, cx).into_any_element()],
         ),
     };
 

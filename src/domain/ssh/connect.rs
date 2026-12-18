@@ -5,6 +5,7 @@ use portix_ssh::domain::errors::PortixError;
 use portix_ssh::domain::profile::SshProfile;
 
 use crate::domain::ssh::profiles::{AuthMethod, Profile};
+use crate::domain::vault::{Entry, Kind};
 
 /// A usable Keychain secret; a failed, missing or empty read means ask instead.
 pub fn saved_secret(read: Result<Option<String>, String>) -> Option<String> {
@@ -33,6 +34,44 @@ pub fn chain<'a>(target: &'a Profile, all: &'a [Profile]) -> Result<Vec<&'a Prof
     }
     out.reverse();
     Ok(out)
+}
+
+/// Points every profile with a vault entry at it: a Password entry gives the
+/// sign-in (and the username when the profile has none), an SshKey entry the
+/// key file. Returns profile id -> entry id for the ones it changed; a missing
+/// entry, or one of another kind, leaves the profile's own settings.
+pub fn resolve_vault(profiles: &mut [Profile], entries: &[Entry]) -> HashMap<String, String> {
+    let mut used = HashMap::new();
+    for p in profiles {
+        let Some(e) = p.vault_id.as_deref().and_then(|id| entries.iter().find(|e| e.id == id)) else { continue };
+        match &e.kind {
+            Kind::Password { username } => {
+                p.auth_method = AuthMethod::Password;
+                if p.username.is_empty() {
+                    p.username = username.clone();
+                }
+            }
+            Kind::SshKey { key_path } => {
+                p.auth_method = AuthMethod::SshKey;
+                p.credential_label = key_path.clone();
+            }
+            Kind::AccessKey { .. } => continue,
+        }
+        used.insert(p.id.clone(), e.id.clone());
+    }
+    used
+}
+
+/// The failed-connect card's line for a hop whose credential came from the Vault.
+pub fn vault_note(entry_name: &str, password: bool) -> String {
+    let what = if password { "This password comes" } else { "This key and its passphrase come" };
+    format!("{what} from the Vault entry \u{201c}{entry_name}\u{201d}. Update it there.")
+}
+
+/// A vault secret for a resolved hop: its password, or its key's passphrase.
+pub fn insert_vault_secret(p: &Profile, secret: String, s: &mut Secrets) {
+    let map = if p.auth_method == AuthMethod::Password { &mut s.passwords } else { &mut s.passphrases };
+    map.insert(p.id.clone(), secret);
 }
 
 pub(crate) fn valid_user(u: &str) -> bool {
@@ -399,6 +438,72 @@ mod tests {
         assert_eq!(build(&all[0], &all, &Secrets::default()).unwrap_err(), "invalid host");
     }
 
+
+    fn entries() -> Vec<Entry> {
+        serde_json::from_value(serde_json::json!([
+            {"id": "v-pw", "name": "pw", "kind": "password", "username": "root"},
+            {"id": "v-key", "name": "key", "kind": "sshKey", "keyPath": "~/.ssh/vault"},
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn build_uses_vault_password_and_username() {
+        let mut a = p("a", None);
+        a.auth_method = AuthMethod::SshKey;
+        a.username.clear();
+        a.vault_id = Some("v-pw".into());
+        let mut all = [a];
+        let used = resolve_vault(&mut all, &entries());
+        assert_eq!(used.get("a").map(String::as_str), Some("v-pw"));
+        let mut s = Secrets::default();
+        insert_vault_secret(&all[0], "vault-pw".into(), &mut s);
+        let t = build(&all[0], &all, &s).unwrap();
+        assert_eq!((t.username.as_str(), t.password.as_deref()), ("root", Some("vault-pw")));
+        assert!(t.private_key_path.is_none());
+    }
+
+    #[test]
+    fn vault_username_does_not_override_the_profiles() {
+        let mut all = [p("a", None)];
+        all[0].vault_id = Some("v-pw".into());
+        resolve_vault(&mut all, &entries());
+        assert_eq!(all[0].username, "u");
+    }
+
+    #[test]
+    fn build_uses_vault_key_and_passphrase_on_a_jump_hop() {
+        let mut j = p("j", None);
+        j.vault_id = Some("v-key".into());
+        let mut all = [p("t", Some("j")), j];
+        resolve_vault(&mut all, &entries());
+        let mut s = Secrets::default();
+        s.passwords.insert("t".into(), "pw-t".into());
+        insert_vault_secret(&all[1], "pp".into(), &mut s);
+        let t = build(&all[0], &all, &s).unwrap();
+        let j = t.jump_host.as_deref().unwrap();
+        assert_eq!(j.private_key_path.as_deref(), Some("~/.ssh/vault"));
+        assert_eq!((j.password.as_deref(), j.key_passphrase.as_deref()), (None, Some("pp")));
+        assert_eq!(t.password.as_deref(), Some("pw-t"));
+    }
+
+    #[test]
+    fn vault_note_names_the_entry() {
+        assert_eq!(vault_note("Ops", true), "This password comes from the Vault entry \u{201c}Ops\u{201d}. Update it there.");
+        assert!(vault_note("Ops", false).starts_with("This key and its passphrase come"));
+    }
+
+    #[test]
+    fn missing_vault_entry_keeps_the_profiles_settings() {
+        let mut all = [p("a", None)];
+        all[0].vault_id = Some("gone".into());
+        let before = format!("{:?}", all[0]);
+        assert!(resolve_vault(&mut all, &entries()).is_empty());
+        assert_eq!(format!("{:?}", all[0]), before);
+        let mut s = Secrets::default();
+        s.passwords.insert("a".into(), "own".into());
+        assert_eq!(build(&all[0], &all, &s).unwrap().password.as_deref(), Some("own"));
+    }
 
     #[test]
     fn explain_names_the_common_failures() {

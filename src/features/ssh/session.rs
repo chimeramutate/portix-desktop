@@ -56,6 +56,8 @@ pub struct ConnectFailed {
     pub origin: View,
     /// The error as reported, with the profile's host left out.
     pub detail: String,
+    /// Where to fix a Vault credential the server rejected.
+    pub note: Option<String>,
 }
 
 /// A connected session, before it has a tab.
@@ -91,6 +93,13 @@ pub struct Attempt {
     trust: Option<(String, u16, String)>,
     /// Key hops whose Keychain passphrase slot was already read this attempt.
     tried_keychain: HashSet<String>,
+    /// Hops signing in with a vault entry: profile id -> (entry name, entry
+    /// id). What is typed for them is saved to the entry, never their own slot.
+    vault: std::collections::HashMap<String, (String, String)>,
+    /// Hops whose secret in `secrets` came from the vault.
+    from_vault: HashSet<String>,
+    /// Entry id -> typed secret with Save ticked, written once connected.
+    to_vault: std::collections::HashMap<String, String>,
 }
 
 /// An open dialog and the attempt waiting on it.
@@ -120,9 +129,24 @@ impl Workspace {
         self.open_error = None;
         self.connect_failed = None;
         cx.notify();
+        // Vault-backed hops sign in with their entry from here on.
+        let mut target = target;
+        let mut all = self.profiles.clone();
+        let mut vault_ids = std::collections::HashMap::new();
+        if connect::chain(&target, &all).is_ok_and(|c| c.iter().any(|p| p.vault_id.as_deref().is_some_and(|v| !v.is_empty()))) {
+            // ponytail: reads vault.json (a few KB) on the UI thread, only for vault-backed chains.
+            let entries = crate::infra::vault::load(&crate::infra::ssh::backend::home().unwrap_or_default()).unwrap_or_else(|e| {
+                // Said once, then the profiles' own settings and the usual prompts.
+                self.open_error = Some(("Vault unavailable".into(), e));
+                Vec::new()
+            });
+            let names = |id: &String| entries.iter().find(|e| &e.id == id).map_or_else(String::new, |e| e.name.clone());
+            vault_ids = connect::resolve_vault(&mut all, &entries).into_iter().map(|(p, e)| (p, (names(&e), e))).collect();
+            connect::resolve_vault(std::slice::from_mut(&mut target), &entries);
+        }
         // Validates every hop before anything else, and gives every hop's (host, port).
         let (mut keys, mut hop_ids) = (Vec::new(), Vec::new());
-        match connect::build(&target, &self.profiles, &Secrets::default()) {
+        match connect::build(&target, &all, &Secrets::default()) {
             Ok(p) => {
                 let mut hop = Some(&p);
                 while let Some(h) = hop {
@@ -168,14 +192,14 @@ impl Workspace {
             window.focus(&self.connect_focus);
         }
         self.tick_connects(window, cx);
-        let all = self.profiles.clone();
-        // Password hops only (jump hosts too). Key passphrases are read only
-        // after the key turns out to be encrypted, so plain keys never touch Keychain.
-        let ids: Vec<String> = match connect::chain(&target, &all) {
+        // Vault hops read their entry's secret; other password hops (jump hosts
+        // too) their Keychain slot. Key passphrases are read only after the key
+        // turns out to be encrypted, so plain keys never touch Keychain.
+        let ids: Vec<(String, bool, Option<String>)> = match connect::chain(&target, &all) {
             Ok(c) => c
                 .into_iter()
-                .filter(|p| p.auth_method == AuthMethod::Password)
-                .map(|p| p.id.clone())
+                .map(|p| (p.id.clone(), p.auth_method == AuthMethod::Password, vault_ids.get(&p.id).map(|(_, e): &(String, String)| e.clone())))
+                .filter(|(_, pw, v)| *pw || v.is_some())
                 .collect(),
             Err(_) => Vec::new(),
         };
@@ -192,17 +216,39 @@ impl Workspace {
             rejected: HashSet::new(),
             trust: None,
             tried_keychain: HashSet::new(),
+            vault: vault_ids,
+            from_vault: HashSet::new(),
+            to_vault: std::collections::HashMap::new(),
         };
         cx.spawn_in(window, async move |this, cx| {
+            // (from the vault, secret, profile id). A failed vault read falls
+            // back to the profile's own Keychain slot, then the dialog.
             let reads = runtime()
-                .spawn_blocking(move || ids.into_iter().map(|id| (keychain::read_password(&id), id)).collect::<Vec<_>>())
+                .spawn_blocking(move || {
+                    ids.into_iter()
+                        .map(|(id, pw, entry)| {
+                            if let Some(s) = entry.and_then(|e| connect::saved_secret(crate::infra::vault::secret(&e))) {
+                                return (true, Some(s), id);
+                            }
+                            (false, if pw { connect::saved_secret(keychain::read_password(&id)) } else { None }, id)
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .await
                 .unwrap_or_default();
             let _ = this.update_in(cx, |this, window, cx| {
                 cx.notify();
-                for (read, id) in reads {
+                for (from_vault, secret, id) in reads {
                     // Denied or missing reads are skipped: the dialog asks later.
-                    if let Some(secret) = connect::saved_secret(read) {
+                    let Some(secret) = secret else { continue };
+                    if from_vault {
+                        if let Some(p) = attempt.all.iter().chain([&attempt.target]).find(|p| p.id == id) {
+                            connect::insert_vault_secret(p, secret, &mut attempt.secrets);
+                        }
+                        // The vault gave it: the profile's own slot is not read.
+                        attempt.tried_keychain.insert(id.clone());
+                        attempt.from_vault.insert(id);
+                    } else {
                         attempt.keychain_pw.insert(id.clone());
                         attempt.secrets.passwords.insert(id, secret);
                     }
@@ -225,7 +271,8 @@ impl Workspace {
         });
         if let Some((profile_id, profile_name)) = missing {
             let input = cx.new(|cx| TextInput::new(true, cx));
-            let dialog = Dialog::Password { profile_name, input, save: true };
+            let vault = attempt.vault.get(&profile_id).map(|(name, _)| name.clone());
+            let dialog = Dialog::Password { profile_name, input, save: true, vault };
             return self.ask(Asking { dialog, attempt, host: String::new(), port: 0, profile_id }, window, cx);
         }
         let profile = match connect::build(&attempt.target, &attempt.all, &attempt.secrets) {
@@ -282,16 +329,25 @@ impl Workspace {
                 // Connected, so a rejected Keychain password that was not saved
                 // again is stale: delete it, or the next connect fails on it once more.
                 let stale = connect::stale_keychain_ids(&attempt.rejected, &attempt.pending);
-                if !save.is_empty() || !stale.is_empty() {
+                let to_vault: Vec<_> = std::mem::take(&mut attempt.to_vault).into_iter().collect();
+                if !save.is_empty() || !stale.is_empty() || !to_vault.is_empty() {
                     let name = attempt.target.name.clone();
                     let task = runtime().spawn_blocking(move || {
-                        let saved = connect::try_every(&save, |(id, s)| keychain::save_password(id, s).is_ok());
+                        // An entry deleted meanwhile gets no secret: nothing could show or remove it.
+                        let live = crate::infra::vault::load(&crate::infra::ssh::backend::home().unwrap_or_default());
+                        let vault_saved = match &live {
+                            Ok(entries) => connect::try_every(&to_vault, |(entry, s)| {
+                                !entries.iter().any(|e| &e.id == entry) || crate::infra::vault::set_secret(entry, s).is_ok()
+                            }),
+                            Err(_) => to_vault.is_empty(),
+                        };
+                        let saved = connect::try_every(&save, |(id, s)| keychain::save_password(id, s).is_ok()) & vault_saved;
                         (saved, connect::try_every(&stale, |id| keychain::delete_password(id).is_ok()))
                     });
                     cx.spawn_in(window, async move |this, cx| {
                         // The session is open; say so without blocking it. No secret here.
                         let msg = match task.await.unwrap_or((false, false)) {
-                            (false, _) => ("Could not save to Keychain", format!("{name} is connected, but its secret was not saved.")),
+                            (false, _) => ("Could not save the secret", format!("{name} is connected, but its secret was not saved.")),
                             (true, false) => ("Could not update Keychain", format!("{name} is connected, but an old saved password was not removed.")),
                             (true, true) => return,
                         };
@@ -358,6 +414,19 @@ impl Workspace {
                         attempt.secrets.passwords.remove(&id);
                         return self.advance(attempt, window, cx);
                     }
+                    // A rejected Vault credential is fixed in the Vault, not here.
+                    let note = connect::reprompt_after_auth_failure(&attempt.from_vault, &hops, (host, *port), &attempt.target.id)
+                        .and_then(|id| {
+                            let (name, _) = attempt.vault.get(&id)?;
+                            let password = attempt.all.iter().chain([&attempt.target]).find(|p| p.id == id)?.auth_method == AuthMethod::Password;
+                            Some(connect::vault_note(name, password))
+                        });
+                    let target_id = attempt.target.id.clone();
+                    self.give_up(attempt, msg);
+                    if let Some(f) = self.connect_failed.as_mut().filter(|f| f.profile_id == target_id) {
+                        f.note = note;
+                    }
+                    return;
                 }
                 self.give_up(attempt, msg)
             }
@@ -386,7 +455,8 @@ impl Workspace {
     fn ask_passphrase(&mut self, attempt: Attempt, profile_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let profile_name = attempt.all.iter().find(|p| p.id == profile_id).map_or_else(String::new, |p| p.name.clone());
         let input = cx.new(|cx| TextInput::new(true, cx));
-        let dialog = Dialog::Passphrase { profile_name, input, save: true };
+        let vault = attempt.vault.get(&profile_id).map(|(name, _)| name.clone());
+        let dialog = Dialog::Passphrase { profile_name, input, save: true, vault };
         self.ask(Asking { dialog, attempt, host: String::new(), port: 0, profile_id }, window, cx)
     }
 
@@ -476,7 +546,7 @@ impl Workspace {
             }
             _ => {}
         }
-        self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, origin, detail });
+        self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, origin, detail, note: None });
     }
 
     /// Ends `attempt`: frees its (host, port) and drops any pending host key
@@ -625,7 +695,12 @@ fn take_secret(attempt: &mut Attempt, passphrase: bool, input: &gpui::Entity<Tex
     } else {
         (&mut attempt.secrets.passwords, &mut attempt.pending.passwords)
     };
-    if save {
+    attempt.from_vault.remove(&id);
+    if let Some((_, entry)) = attempt.vault.get(&id) {
+        if save {
+            attempt.to_vault.insert(entry.clone(), secret.clone());
+        }
+    } else if save {
         pending.insert(id.clone(), secret.clone());
     }
     map.insert(id, secret);
