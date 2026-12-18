@@ -58,6 +58,24 @@ impl Workspace {
         cx.notify();
     }
 
+    fn set_log_colors(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.log_colors = on;
+        for s in &self.sessions {
+            s.view.update(cx, |v, cx| v.set_log_colors(on, cx));
+        }
+        if let Err(e) = settings::set(&settings::path(&self.store), settings::LOG_COLORS, if on { "true" } else { "false" }) {
+            self.open_error = Some(("Setting not saved".into(), e));
+        }
+        cx.notify();
+    }
+
+    fn log_colors_row(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = cx.entity();
+        let on = self.log_colors;
+        checkbox(p, "log-colors", "Color log levels", on, move |_, cx| ws.update(cx, |this, cx| this.set_log_colors(!on, cx)))
+            .tooltip(ui::tooltip("ERROR, WARN, INFO and DEBUG in theme colors, in less, tail and vi too".into()))
+    }
+
     /// macOS: whether Option is Meta for the shell (Alt+B, Alt+F, Meta in
     /// Emacs and Vim) or types the characters it composes.
     fn option_meta_row(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -154,6 +172,7 @@ impl Workspace {
                     .child(close),
             )
             .child(div().px_3().py_2().child(self.opacity_row(p, cx)))
+            .child(div().px_3().pb_2().child(self.log_colors_row(p, cx)))
             .when(cfg!(target_os = "macos"), |d| d.child(div().px_3().pb_2().child(self.option_meta_row(p, cx))))
             .child(div().h(px(1.)).flex_none().bg(rgb(p.border)))
             .child(div().id("theme-list").flex_1().min_h_0().overflow_y_scroll().p_1().flex().flex_col().children(dark).children(light).children(from_extensions));

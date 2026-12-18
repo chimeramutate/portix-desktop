@@ -15,6 +15,9 @@ pub const TERMINAL_OPACITY: &str = "general.terminal_opacity";
 /// Desktop only, macOS: Option+key sends Meta ("true", the default) or the
 /// character Option composes ("false").
 pub const OPTION_AS_META: &str = "general.option_as_meta";
+/// Desktop only: color log levels (ERROR, WARN) in terminals, "true" (the
+/// default) or "false".
+pub const LOG_COLORS: &str = "general.log_colors";
 /// Desktop only: profiles as "gallery" cards or a "list".
 pub const PROFILE_VIEW: &str = "general.profile_view";
 /// Desktop only: the whole window's zoom, "1" being as the system draws it.

@@ -531,12 +531,13 @@ impl Workspace {
         };
         let (session, events) = Session::stream(80, 24, rx, sink);
         let size = font_size(target.terminal_font_size);
-        let (theme, opacity, meta) = (self.theme, self.opacity, self.option_as_meta);
+        let (theme, opacity, meta, logs) = (self.theme, self.opacity, self.option_as_meta, self.log_colors);
         let view = cx.new(|cx| {
             let mut v = TerminalView::from_session(session, events, size, window, cx);
             v.set_theme(theme, cx);
             v.set_opacity(opacity, cx);
             v.set_option_as_meta(meta);
+            v.set_log_colors(logs, cx);
             v
         });
         window.focus(&view.focus_handle(cx));

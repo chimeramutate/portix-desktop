@@ -98,6 +98,8 @@ pub struct Extensions {
     /// Uninstall asked; waiting for a yes.
     pub confirm_remove: Option<String>,
     pub busy: bool,
+    /// Why the last picked folder cannot be installed; shown on this page only.
+    pub folder_error: Option<extensions::FolderError>,
     /// The Store extension being downloaded; only its card says so.
     pub downloading: Option<String>,
     /// Terminal themes the switched-on extensions add.
@@ -137,6 +139,7 @@ fn root() -> PathBuf {
 impl Workspace {
     pub(crate) fn show_extensions(&mut self, cx: &mut Context<Self>) {
         self.view = View::Extensions;
+        self.extensions.folder_error = None;
         if self.extensions.search.is_none() {
             let input = cx.new(|cx| crate::ui::text_input::TextInput::new(false, cx));
             // Typing filters the cards at once.
@@ -242,21 +245,33 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update_in(cx, |this, window, cx| this.open_extension_folder(path, window, cx));
+        })
+        .detach();
+    }
+
+    /// Reads a folder and asks to install it; a wrong folder is explained on the page.
+    fn open_extension_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // The old message goes as soon as another folder is picked.
+        self.extensions.folder_error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
             let read = runtime()
                 .spawn_blocking(move || {
-                    let candidate = extensions::read_folder(&path)?;
+                    let candidate = extensions::read_picked(&path)?;
                     let replaces = extensions::installed_version(&root(), &candidate.manifest.id);
-                    Ok::<_, String>(Pending { candidate, replaces })
+                    Ok::<_, extensions::FolderError>(Pending { candidate, replaces })
                 })
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                .unwrap_or_else(|e| Err(extensions::FolderError { text: e.to_string(), choices: Vec::new() }));
             let _ = this.update_in(cx, |this, window, cx| {
                 match read {
                     Ok(p) => {
+                        this.extensions.folder_error = None;
                         this.extensions.pending = Some(p);
                         window.focus(&this.dialog_focus);
                     }
-                    Err(e) => this.open_error = Some(("Cannot install this folder".into(), e)),
+                    Err(e) => this.extensions.folder_error = Some(e),
                 }
                 cx.notify();
             });
