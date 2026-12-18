@@ -141,6 +141,8 @@ pub struct Workspace {
     pub(crate) slider: opacity::Slider,
     /// macOS: Option+key reaches the shell as Meta (ESC + key).
     pub(crate) option_as_meta: bool,
+    /// Log-level words (ERROR, WARN) colored in terminals.
+    pub(crate) log_colors: bool,
     /// Connects in progress, for the loading screen.
     pub(crate) connects: Connects,
     /// Reconnects waiting for another connect to the same server to end;
@@ -236,6 +238,7 @@ impl Workspace {
         );
         window.set_background_appearance(opacity::appearance(opacity));
         let option_as_meta = settings::get(&settings::path(&store), settings::OPTION_AS_META).as_deref() != Some("false");
+        let log_colors = settings::get(&settings::path(&store), settings::LOG_COLORS).as_deref() != Some("false");
         let layout = Layout::from_setting(settings::get(&settings::path(&store), settings::PROFILE_VIEW).as_deref());
         portix_ui::set_appearance(appearance::saved(settings::get(&settings::path(&store), settings::APPEARANCE).as_deref()));
         window.set_zoom(zoom::saved(settings::get(&settings::path(&store), settings::UI_ZOOM).as_deref()));
@@ -305,6 +308,7 @@ impl Workspace {
             theme_picker: false,
             opacity,
             option_as_meta,
+            log_colors,
             slider: Default::default(),
             connects: Connects::default(),
             queued_connects: Vec::new(),

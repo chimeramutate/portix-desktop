@@ -19,6 +19,44 @@ use crate::infra::ssh::store;
 
 const STATE: &str = "state.json";
 
+/// Why a picked folder cannot be installed, and the folders inside it that could.
+pub struct FolderError {
+    pub text: String,
+    pub choices: Vec<PathBuf>,
+}
+
+/// Folders one level down that hold an extension.toml, by name.
+fn child_extensions(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && p.join(MANIFEST).is_file())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Reads the picked folder; with no extension.toml of its own, the one folder
+/// inside that has one is read instead.
+pub fn read_picked(dir: &Path) -> Result<Package, FolderError> {
+    let plain = |text: String| FolderError { text, choices: Vec::new() };
+    let failed = |at: &Path, e: String| plain(format!("Could not install {}: {e}", at.display()));
+    if dir.join(MANIFEST).exists() || !dir.is_dir() {
+        return read_folder(dir).map_err(|e| failed(dir, e));
+    }
+    let mut inside = child_extensions(dir);
+    match inside.len() {
+        0 => Err(plain(format!("{} has no {MANIFEST}, and none of its folders has one either.", dir.display()))),
+        1 => {
+            let one = inside.remove(0);
+            read_folder(&one).map_err(|e| failed(&one, e))
+        }
+        _ => Err(FolderError { text: format!("{} has no {MANIFEST}, but these folders inside it do:", dir.display()), choices: inside }),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Installed {
     pub manifest: Manifest,
@@ -576,6 +614,23 @@ mod tests {
         fs::write(src.join("themes/osaka.json"), theme_json("Osaka")).unwrap();
         fs::write(src.join("notes.txt"), "not named by the manifest").unwrap();
         src
+    }
+
+    #[test]
+    fn picked_folder_looks_one_level_down() {
+        let d = dir("picked-one-level");
+        let make = |p: &Path| {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join(MANIFEST), "id = \"aa\"\nname = \"A\"\nversion = \"0.1.0\"\nschema_version = 1\n").unwrap();
+        };
+        let none = read_picked(&d).err().unwrap();
+        assert!(none.text.contains("none of its folders has one") && none.choices.is_empty());
+        make(&d.join("one"));
+        assert_eq!(read_picked(&d).ok().unwrap().manifest.id, "aa");
+        make(&d.join("two"));
+        fs::create_dir_all(d.join("empty")).unwrap();
+        assert_eq!(read_picked(&d).err().unwrap().choices, vec![d.join("one"), d.join("two")]);
+        assert_eq!(read_picked(&d.join("one")).ok().unwrap().manifest.id, "aa");
     }
 
     #[test]

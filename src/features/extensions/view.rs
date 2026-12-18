@@ -268,6 +268,49 @@ impl Workspace {
                     .tooltip(ui::tooltip("Install an extension from its folder (the one with extension.toml)".into()))
                     .on_click(cx.listener(|this, _, window, cx| this.pick_extension_file(window, cx))),
             );
+        let folder_error = e.folder_error.as_ref().map(|err| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.danger))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().text_sm().text_color(rgb(p.danger)).child(err.text.clone()))
+                        .child(
+                            div()
+                                .id("ext-folder-error-close")
+                                .tab_index(0)
+                                .flex_none()
+                                .cursor_pointer()
+                                .tooltip(ui::tooltip("Close".into()))
+                                .child(img(glyph(Glyph::Close, p.muted)).size(px(16.)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.extensions.folder_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(err.choices.iter().enumerate().map(|(i, dir)| {
+                            let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            let dir = dir.clone();
+                            button(p, ("ext-folder-pick", i), &format!("Install {name}"), false)
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_extension_folder(dir.clone(), window, cx)))
+                        }))
+                        .child(button(p, "ext-folder-again", "Choose another folder", false).on_click(cx.listener(|this, _, window, cx| this.pick_extension_file(window, cx)))),
+                )
+        });
         let search = div()
             .flex()
             .items_center()
@@ -323,6 +366,7 @@ impl Workspace {
             .flex_col()
             .gap_3()
             .child(header)
+            .children(folder_error)
             .child(search)
             .child(tabs)
             .children(store_note.map(|(text, retry)| {
