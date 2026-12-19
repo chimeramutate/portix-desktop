@@ -3,3 +3,4 @@
 
 pub mod extensions;
 pub mod ssh;
+pub mod tunnels;

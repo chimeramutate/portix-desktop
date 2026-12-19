@@ -20,6 +20,7 @@ use portix_ui::gpui::{self, AppContext, Context, Entity, EventEmitter, FocusHand
 use crate::domain::ssh::connect::Attempts;
 use crate::ui::dialogs::DialogEvent;
 use crate::features::extensions::Extensions;
+use crate::features::tunnels::Tunnels;
 use crate::features::ssh::profiles::card_menu;
 use crate::features::ssh::profiles::item::Layout;
 use crate::features::ssh::profiles::panel::ProfilePanel;
@@ -55,6 +56,7 @@ pub enum View {
     Terminals,
     Files,
     Extensions,
+    Tunnels,
     /// An extension's own view, `extensions.pages.current`.
     ExtensionView,
     Settings,
@@ -169,6 +171,7 @@ pub struct Workspace {
     /// Profiles as gallery cards or list rows.
     pub(crate) layout: Layout,
     pub(crate) extensions: Extensions,
+    pub(crate) tunnels: Tunnels,
     /// The saved theme's name: an extension's theme is applied once extensions load.
     pub(crate) wanted_theme: String,
     /// The content area's width at the last render, for what fits in a row.
@@ -327,6 +330,7 @@ impl Workspace {
             profile_busy: None,
             layout,
             extensions: Extensions::default(),
+            tunnels: Tunnels::default(),
             wanted_theme,
             content_width: 0.,
             window_height: 0.,

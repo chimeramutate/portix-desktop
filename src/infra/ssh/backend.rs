@@ -320,7 +320,7 @@ pub mod ssh {
     use portix_ssh::application::session_manager::SessionIo;
     use portix_ssh::domain::session::{ConnectionStatus, RemoteSystemSnapshot, SessionInfo};
 
-    pub use real::{HostKeyInfo, answer_auth_prompts};
+    pub use real::{ForwardInfo, HostKeyInfo, answer_auth_prompts};
 
     pub async fn connect(profile: SshProfile, cols: u32, rows: u32) -> Result<(SessionInfo, SessionIo), PortixError> {
         if !on() {
@@ -388,6 +388,76 @@ pub mod ssh {
             return real::pending_host_key(host, port);
         }
         (host == NEW_HOST).then(|| HostKeyInfo { algorithm: "ssh-ed25519".into(), fingerprint: fingerprint(), changed_line: None })
+    }
+
+    /// Demo tunnels: (forward, listener task). The listener is real, so a
+    /// busy port fails as it would; connections are accepted and closed.
+    static FORWARDS: Mutex<Vec<(ForwardInfo, tokio::task::AbortHandle)>> = Mutex::new(Vec::new());
+
+    pub async fn start_local_forward(profile: SshProfile, local_port: u16, remote_host: String, remote_port: u16) -> anyhow::Result<ForwardInfo> {
+        if !on() {
+            return real::start_local_forward(profile, local_port, remote_host, remote_port).await;
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+            .await
+            .map_err(|e| PortixError::InvalidRequest(format!("cannot listen on port {local_port}: {e}")))?;
+        handshake(&profile).await;
+        reach(&profile)?;
+        let info = ForwardInfo { id: next_id("tunnel"), profile_id: profile.id.clone(), local_port: listener.local_addr()?.port(), remote_host, remote_port, socks: false, reverse: false };
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        FORWARDS.lock().unwrap().push((copy(&info), task.abort_handle()));
+        Ok(info)
+    }
+
+    /// Demo: the server side is imaginary, so this only signs in and reports the port.
+    pub async fn start_remote_forward(profile: SshProfile, remote_port: u16, local_host: String, local_port: u16) -> anyhow::Result<ForwardInfo> {
+        if !on() {
+            return real::start_remote_forward(profile, remote_port, local_host, local_port).await;
+        }
+        handshake(&profile).await;
+        reach(&profile)?;
+        let info = ForwardInfo { id: next_id("tunnel"), profile_id: profile.id.clone(), local_port, remote_host: local_host, remote_port, socks: false, reverse: true };
+        let task = tokio::spawn(std::future::pending::<()>());
+        FORWARDS.lock().unwrap().push((copy(&info), task.abort_handle()));
+        Ok(info)
+    }
+
+    pub async fn start_socks_proxy(profile: SshProfile, local_port: u16) -> anyhow::Result<ForwardInfo> {
+        if !on() {
+            return real::start_socks_proxy(profile, local_port).await;
+        }
+        let mut info = start_local_forward(profile, local_port, String::new(), 0).await?;
+        info.socks = true;
+        if let Some((f, _)) = FORWARDS.lock().unwrap().iter_mut().find(|(f, _)| f.id == info.id) {
+            f.socks = true;
+        }
+        Ok(info)
+    }
+
+    pub fn stop_local_forward(id: String) {
+        if !on() {
+            return real::stop_local_forward(id);
+        }
+        FORWARDS.lock().unwrap().retain(|(f, task)| f.id != id || {
+            task.abort();
+            false
+        });
+    }
+
+    /// Tunnels still running; a real one ends on its own when its connection drops.
+    pub fn list_local_forwards() -> Vec<ForwardInfo> {
+        if !on() {
+            return real::list_local_forwards();
+        }
+        FORWARDS.lock().unwrap().iter().map(|(f, _)| copy(f)).collect()
+    }
+
+    fn copy(f: &ForwardInfo) -> ForwardInfo {
+        ForwardInfo { id: f.id.clone(), profile_id: f.profile_id.clone(), local_port: f.local_port, remote_host: f.remote_host.clone(), remote_port: f.remote_port, socks: f.socks, reverse: f.reverse }
     }
 
     /// Trusted for this run only; known_hosts is never written.

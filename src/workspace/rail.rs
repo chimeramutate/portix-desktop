@@ -60,6 +60,7 @@ impl Workspace {
                         }
                     })),
             )
+            .child(glyph_rail_item(p, "rail-tunnels", Glyph::SyncAlt, "Tunnels", self.view == View::Tunnels).on_click(cx.listener(|this, _, _, cx| this.show_tunnels(cx))))
             // Tools added to Portix, apart from SSH: each view of a switched-on extension, then Extensions.
             .child(div().mx_3().my_2().h(px(1.)).bg(rgb(p.border)))
             .children(self.extension_rail_items(p, cx))

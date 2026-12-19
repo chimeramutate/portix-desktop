@@ -78,7 +78,7 @@ pub fn root(home: &Path) -> PathBuf {
     home.join(".portix/extensions")
 }
 
-fn ensure(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure(dir: &Path) -> Result<(), String> {
     let mut b = DirBuilder::new();
     b.recursive(true);
     // Windows: the profile folder is already this user's only.
