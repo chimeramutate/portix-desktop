@@ -32,6 +32,8 @@ pub enum ConnectKind {
     /// `reconnect` is the `FilesTab.id` whose session this one replaces;
     /// `from` is a tab whose folders a duplicate opens at.
     Sftp { reconnect: Option<u64>, from: Option<u64> },
+    /// A port forward; `rule` is the tunnel row's key on the Tunnels page.
+    Tunnel { rule: u64 },
 }
 
 /// A Reconnect waiting its turn: the profile, its kind, every hop's host and port.
@@ -62,6 +64,16 @@ pub struct ConnectFailed {
 pub enum Opened {
     Terminal(SessionInfo, SessionIo),
     Sftp(String),
+    Tunnel(ssh::ForwardInfo),
+}
+
+/// Closes what a connect opened that nothing will use.
+fn close(opened: Opened) {
+    match opened {
+        Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
+        Opened::Sftp(id) => drop(runtime().spawn(sftp::sftp_disconnect(id))),
+        Opened::Tunnel(f) => ssh::stop_local_forward(f.id),
+    }
 }
 
 /// Keeps the engine's error variant so `connect::classify` still sees it.
@@ -232,6 +244,14 @@ impl Workspace {
             Ok(p) => p,
             Err(e) => return self.give_up(attempt, e),
         };
+        // Where a tunnel goes, read now: the task cannot reach the page.
+        let forward = match attempt.kind {
+            ConnectKind::Tunnel { rule } => match self.tunnel_destination(rule) {
+                Some(d) => Some(d),
+                None => return self.give_up(attempt, "This tunnel was deleted.".into()),
+            },
+            _ => None,
+        };
         self.connects.set_stage(&attempt.keys, Stage::Connecting);
         let trust = attempt.trust.take();
         let kind = attempt.kind;
@@ -244,6 +264,17 @@ impl Workspace {
                 match kind {
                     ConnectKind::Terminal { .. } => ssh::connect(profile, 80, 24).await.map(|(info, io)| Opened::Terminal(info, io)),
                     ConnectKind::Sftp { .. } => sftp::sftp_connect(profile).await.map(Opened::Sftp).map_err(sftp_error),
+                    ConnectKind::Tunnel { .. } => {
+                        use crate::domain::tunnels::Kind;
+                        let (kind, listen, host, port) = forward.unwrap_or_default();
+                        match kind {
+                            Kind::Local => ssh::start_local_forward(profile, listen, host, port).await,
+                            Kind::Remote => ssh::start_remote_forward(profile, listen, host, port).await,
+                            Kind::Dynamic => ssh::start_socks_proxy(profile, listen).await,
+                        }
+                        .map(Opened::Tunnel)
+                        .map_err(sftp_error)
+                    }
                 }
             })
             .await
@@ -260,10 +291,7 @@ impl Workspace {
         cx.notify();
         if self.connects.is_cancelled(&attempt.keys) {
             if let Ok(Ok(opened)) = result {
-                match opened {
-                    Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
-                    Opened::Sftp(id) => drop(runtime().spawn(sftp::sftp_disconnect(id))),
-                }
+                close(opened);
             }
             return self.give_up_quietly(attempt);
         }
@@ -271,10 +299,7 @@ impl Workspace {
             Ok(Ok(opened)) => {
                 self.connects.end(&attempt.keys);
                 if self.attempts.finish(&attempt.keys) {
-                    match opened {
-                        Opened::Terminal(info, _) => drop(runtime().spawn(ssh::disconnect(info.id))),
-                        Opened::Sftp(id) => drop(runtime().spawn(sftp::sftp_disconnect(id))),
-                    }
+                    close(opened);
                     return;
                 }
                 // `pending` holds only secrets whose dialog had Save ticked.
@@ -305,6 +330,7 @@ impl Workspace {
                 return match opened {
                     Opened::Terminal(info, io) => self.open_terminal(&attempt.target, info, io, attempt.kind, window, cx),
                     Opened::Sftp(id) => self.open_files(&attempt.target, id, attempt.kind, window, cx),
+                    Opened::Tunnel(f) => self.tunnel_started(attempt.kind, f, cx),
                 };
             }
             Ok(Err(e)) => e,
@@ -474,6 +500,15 @@ impl Workspace {
                     return;
                 }
             }
+            // A busy local port is said on the row; anything else in the card.
+            ConnectKind::Tunnel { rule } => {
+                let local = crate::domain::tunnels::bind_error(&detail);
+                let said = local.is_some();
+                self.tunnel_ended(rule, local);
+                if said {
+                    return;
+                }
+            }
             _ => {}
         }
         self.connect_failed = Some(ConnectFailed { profile_id: t.id.clone(), name: t.name.clone(), kind, origin, detail });
@@ -486,6 +521,7 @@ impl Workspace {
         match attempt.kind {
             ConnectKind::Terminal { replace: Some(tab) } => self.sessions.iter_mut().filter(|s| s.tab == tab).for_each(|s| s.reconnecting = false),
             ConnectKind::Sftp { reconnect: Some(tab), .. } => self.files.iter_mut().filter(|f| f.id == tab).for_each(|f| f.reconnecting = false),
+            ConnectKind::Tunnel { rule } => self.tunnel_ended(rule, None),
             _ => {}
         }
         self.connects.end(&attempt.keys);
