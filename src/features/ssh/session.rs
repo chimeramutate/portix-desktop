@@ -44,6 +44,7 @@ pub(crate) fn place_of(kind: ConnectKind, view: View) -> Place {
     match kind {
         ConnectKind::Terminal { replace: Some(tab) } => Place::Terminal(tab),
         ConnectKind::Sftp { reconnect: Some(tab), .. } => Place::Files(tab),
+        ConnectKind::Tunnel { rule } => Place::Tunnel(rule),
         _ => Place::View(view),
     }
 }

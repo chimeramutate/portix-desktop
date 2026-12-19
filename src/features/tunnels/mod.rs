@@ -11,6 +11,7 @@ use portix_ui::gpui;
 use gpui::{AppContext, ClipboardItem, Context, Entity, Focusable, Window};
 
 use crate::domain::tunnels::{KINDS, Kind, Rule, SERVICES, default_name, parse_port, preferred_listen, service_of, validate};
+use crate::features::ssh::connecting::Place;
 use crate::features::ssh::session::ConnectKind;
 use crate::infra::runtime::runtime;
 use crate::infra::ssh::backend::{self, ssh};
@@ -167,6 +168,20 @@ impl Workspace {
     pub(crate) fn tunnel_ended(&mut self, key: u64, why: Option<String>) {
         if let Some(r) = self.tunnels.row(key) {
             r.status = why.map_or(Status::Stopped, Status::Failed);
+        }
+    }
+
+    /// Whether a row is still waiting for its connect (a queued one starts only then).
+    pub(crate) fn tunnel_starting(&self, key: u64) -> bool {
+        self.tunnels.rows.iter().any(|r| r.key == key && r.status == Status::Starting)
+    }
+
+    /// Stops a start in progress, or one queued behind another connect to the same server.
+    fn cancel_tunnel(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let place = Place::Tunnel(key);
+        match self.connects.at(place).map(|c| c.keys.clone()) {
+            Some(keys) => self.cancel_connect(keys, window, cx),
+            None => self.cancel_queued(place, cx),
         }
     }
 

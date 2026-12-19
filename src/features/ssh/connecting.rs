@@ -44,6 +44,8 @@ pub enum Place {
     /// A Reconnect: inside the terminal or Files tab it is for.
     Terminal(u64),
     Files(u64),
+    /// A tunnel starting: on its own row of the Tunnels page, never full screen.
+    Tunnel(u64),
 }
 
 pub struct Connecting {
@@ -191,6 +193,7 @@ impl Workspace {
         let open = |ws: &Self, kind| match crate::features::ssh::session::place_of(kind, view) {
             Place::Terminal(tab) => ws.sessions.iter().any(|s| s.tab == tab),
             Place::Files(tab) => ws.files.iter().any(|f| f.id == tab),
+            Place::Tunnel(rule) => ws.tunnel_starting(rule),
             Place::View(_) => true,
         };
         let queued: Vec<_> = std::mem::take(&mut self.queued_connects).into_iter().filter(|(_, k, _)| open(self, *k)).collect();
@@ -202,7 +205,7 @@ impl Workspace {
     }
 
     /// Drops a queued Reconnect: its tab shows its Disconnected state again.
-    fn cancel_queued(&mut self, place: Place, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_queued(&mut self, place: Place, cx: &mut Context<Self>) {
         self.queued_connects.retain(|(_, k, _)| crate::features::ssh::session::place_of(*k, self.view) != place);
         self.unmark_reconnecting(place);
         cx.notify();
@@ -212,16 +215,17 @@ impl Workspace {
         match place {
             Place::Terminal(tab) => self.sessions.iter_mut().filter(|s| s.tab == tab).for_each(|s| s.reconnecting = false),
             Place::Files(tab) => self.files.iter_mut().filter(|f| f.id == tab).for_each(|f| f.reconnecting = false),
+            Place::Tunnel(rule) => self.tunnel_ended(rule, None),
             Place::View(_) => {}
         }
     }
 
-    fn cancel_connect(&mut self, keys: Keys, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_connect(&mut self, keys: Keys, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.connects.list.iter().find(|c| c.keys == keys).map(|c| c.place);
         self.connects.cancel(&keys);
         // A cancelled Reconnect hands its tab back at once, not when the result comes.
         match place {
-            Some(place @ (Place::Terminal(_) | Place::Files(_))) => self.unmark_reconnecting(place),
+            Some(place @ (Place::Terminal(_) | Place::Files(_) | Place::Tunnel(_))) => self.unmark_reconnecting(place),
             _ => window.focus(&self.grid_focus),
         }
         cx.notify();
