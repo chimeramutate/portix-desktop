@@ -360,6 +360,7 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.panel_save(w, cx))),
             ));
 
+        let listing = theme_list.is_some();
         Some(
             div()
                 .key_context("ProfilePanel")
@@ -371,7 +372,8 @@ impl Workspace {
                 .bg(rgb(p.surface))
                 .border_l_1()
                 .border_color(rgb(p.border))
-                .child(
+                // Choosing a theme shows only the list and its back arrow: no close or save to hit by accident.
+                .when(!listing, |d| d.child(
                     div()
                         .h(px(36.))
                         .flex_none()
@@ -399,8 +401,8 @@ impl Workspace {
                                 .child("\u{d7}")
                                 .on_click(cx.listener(|this, _, w, cx| this.request_close_panel(w, cx))),
                         ),
-                )
-                .children(bar)
+                ))
+                .when(!listing, |d| d.children(bar))
                 .child(
                     div()
                         // Its own scroll position, so the list opens at the top and the form keeps its place.
@@ -427,7 +429,7 @@ impl Workspace {
                         }),
                 )
                 .children(panel.notice.clone().map(|n| div().px_4().py_2().text_sm().text_color(rgb(p.text)).child(n)))
-                .child(footer),
+                .when(!listing, |d| d.child(footer)),
         )
     }
 }
