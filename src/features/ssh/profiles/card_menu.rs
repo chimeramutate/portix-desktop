@@ -1,11 +1,12 @@
 //! The Profiles view's menus: a card's "⋯" (or right-click) with Edit,
 //! Duplicate and Delete, as in the Flutter gallery, and the top bar's with
-//! Import and Export. Delete opens the profile in the panel and asks there.
+//! Import and Export, and New profile's with what to add. Delete opens the
+//! profile in the panel and asks there.
 
 use portix_ui::{self as ui, Palette, gpui};
 use gpui::{AnyElement, Context, MouseDownEvent, Pixels, Point, Window, anchored, deferred, div, img, prelude::*, px, rgb};
 
-use super::panel::Target;
+use super::panel::{Target, Type};
 use crate::app::actions::{DialogCancel, DialogConfirm, Down, Up};
 use crate::ui::icons::{Glyph, glyph};
 use crate::workspace::Workspace;
@@ -15,6 +16,8 @@ use crate::workspace::Workspace;
 pub enum MenuFor {
     Card(String),
     Profiles,
+    /// New profile: an SSH server or a storage connection.
+    New,
 }
 
 pub struct CardMenu {
@@ -30,6 +33,7 @@ enum Item {
     Delete,
     Import,
     Export,
+    New(Type),
 }
 
 type Row = (Item, Glyph, &'static str, &'static str);
@@ -45,10 +49,17 @@ const PROFILES: [Row; 2] = [
     (Item::Export, Glyph::Upload, "Export profiles\u{2026}", ""),
 ];
 
+const NEW: [Row; 3] = [
+    (Item::New(Type::Ssh), Glyph::Dns, "SSH server", if cfg!(target_os = "macos") { "\u{2318}N" } else { "Ctrl+N" }),
+    (Item::New(Type::S3), Glyph::Cloud, "S3 storage", ""),
+    (Item::New(Type::WebDav), Glyph::Folder, "WebDAV", ""),
+];
+
 fn items(target: &MenuFor) -> &'static [Row] {
     match target {
         MenuFor::Card(_) => &CARD,
         MenuFor::Profiles => &PROFILES,
+        MenuFor::New => &NEW,
     }
 }
 
@@ -74,7 +85,7 @@ impl Workspace {
         cx.notify();
         let id = match &m.target {
             MenuFor::Card(id) => id.clone(),
-            MenuFor::Profiles => String::new(),
+            MenuFor::Profiles | MenuFor::New => String::new(),
         };
         match items(&m.target).get(ix).map(|i| i.0) {
             Some(Item::Edit) => self.request_target(Target::Edit(id), window, cx),
@@ -82,6 +93,7 @@ impl Workspace {
             Some(Item::Delete) => self.request_delete(id, window, cx),
             Some(Item::Import) => self.open_io(super::profile_io::IoDialog::Import, window, cx),
             Some(Item::Export) => self.open_io(super::profile_io::IoDialog::Export, window, cx),
+            Some(Item::New(kind)) => self.request_target(Target::New(kind), window, cx),
             None => {}
         }
     }

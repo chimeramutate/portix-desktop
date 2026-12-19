@@ -94,6 +94,9 @@ pub enum Glyph {
     Close,
     /// Two arrows passing, as Postman marks a request.
     SyncAlt,
+    Cloud,
+    /// A stacked server, for an SSH server.
+    Dns,
     Folder,
     Layers,
     PlayArrow,
@@ -143,6 +146,8 @@ impl Glyph {
             "search" => Glyph::Search,
             "close" => Glyph::Close,
             "sync_alt" => Glyph::SyncAlt,
+            "cloud" => Glyph::Cloud,
+            "dns" => Glyph::Dns,
             "folder" => Glyph::Folder,
             "layers" => Glyph::Layers,
             "play_arrow" => Glyph::PlayArrow,
@@ -190,6 +195,8 @@ impl Glyph {
             Glyph::TableChart => r#"<path d="M10 10.02h5V21h-5zM17 21h3c1.1 0 2-.9 2-2v-9h-5v11zm3-18H5c-1.1 0-2 .9-2 2v3h19V5c0-1.1-.9-2-2-2zM3 19c0 1.1.9 2 2 2h3V10H3v9z"/>"#,
             Glyph::Description => r#"<path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/>"#,
             Glyph::SyncAlt => r#"<path d="M22 8l-4-4v3H3v2h15v3l4-4zM2 16l4 4v-3h15v-2H6v-3l-4 4z"/>"#,
+            Glyph::Cloud => r#"<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/>"#,
+            Glyph::Dns => r#"<path d="M20 13H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1zM7 19c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zM20 3H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1V4c0-.55-.45-1-1-1zM7 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>"#,
             Glyph::Folder => r#"<path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z"/>"#,
             Glyph::Layers => r#"<path d="M11.99 18.54l-7.37-5.73L3 14.07l9 7 9-7-1.63-1.27-7.38 5.74zM12 16l7.36-5.73L21 9l-9-7-9 7 1.63 1.27L12 16z"/>"#,
             Glyph::PlayArrow => r#"<path d="M8 5v14l11-7z"/>"#,

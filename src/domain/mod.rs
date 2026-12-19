@@ -4,6 +4,7 @@
 
 pub mod sftp;
 pub mod ssh;
+pub mod storage;
 pub mod tunnels;
 
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod tests {
             ("ssh/profile_form", include_str!("ssh/profile_form.rs")),
             ("ssh/profiles", include_str!("ssh/profiles.rs")),
             ("ssh/split", include_str!("ssh/split.rs")),
+            ("storage", include_str!("storage.rs")),
             ("tunnels", include_str!("tunnels.rs")),
             ("sftp/text_diff", include_str!("sftp/text_diff.rs")),
             ("sftp/transfers", include_str!("sftp/transfers.rs")),

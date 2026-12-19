@@ -305,6 +305,57 @@ impl Workspace {
                     )
             });
 
+        // Picked from New profile's menu; fixed from then on.
+        let type_field = div().text_sm().py(px(7.)).child(panel.kind.label()).into_any_element();
+        let type_row = field(p, "Type", type_field);
+
+        let secret_input = |label: &'static str, cx: &mut Context<Self>| {
+            let show_hint = panel.had_saved && panel.inputs.password.read(cx).is_empty();
+            let input = div().relative().child(panel.inputs.password.clone()).when(show_hint, |d| {
+                d.child(div().absolute().top_0().left_0().px_2().py(px(7.)).text_sm().text_color(rgb(p.muted)).child("Saved. Leave empty to keep it."))
+            });
+            field(p, label, input.into_any_element())
+        };
+        let (store_where, store_auth) = match panel.kind {
+            Type::Ssh => (None, None),
+            Type::S3 => (
+                Some(
+                    section(p, "Endpoint", "Where the buckets are.")
+                        .gap_3()
+                        .child(field(p, "Endpoint URL", panel.inputs.endpoint.clone().into_any_element()).child(muted("Leave empty for AWS. MinIO, R2 and others: their https:// address.".into())))
+                        .child(field(p, "Region", panel.inputs.region.clone().into_any_element()).child(muted("us-east-1 works for most services that are not AWS.".into())))
+                        .child(field(p, "Bucket", panel.inputs.bucket.clone().into_any_element()).child(muted("Leave empty to show every bucket the key can list.".into())))
+                        .child(checkbox(
+                            p,
+                            "path-style",
+                            "Path-style addresses (MinIO and most self-hosted)",
+                            panel.path_style,
+                            on(cx, |this, _, cx| this.edit_panel(cx, |p| p.path_style ^= true)),
+                        )),
+                ),
+                Some(
+                    section(p, "Authentication", "The key is saved in the Keychain.")
+                        .gap_3()
+                        .child(field(p, "Access key ID", panel.inputs.username.clone().into_any_element()))
+                        .child(secret_input("Secret access key", cx)),
+                ),
+            ),
+            Type::WebDav => (
+                Some(
+                    section(p, "Endpoint", "The WebDAV folder to open.")
+                        .gap_3()
+                        .child(field(p, "URL", panel.inputs.url.clone().into_any_element()).child(muted("For example https://cloud.example.com/remote.php/dav/files/me".into()))),
+                ),
+                Some(
+                    section(p, "Authentication", "The password is saved in the Keychain.")
+                        .gap_3()
+                        .child(field(p, "Username", panel.inputs.username.clone().into_any_element()))
+                        .child(secret_input("Password", cx)),
+                ),
+            ),
+        };
+        let is_storage = panel.kind != Type::Ssh;
+
         let bar = panel.confirm.as_ref().map(|c| {
             let (text, yes, no) = match c {
                 Confirm::Discard { .. } => ("Unsaved changes.".to_owned(), "Discard", "Keep editing"),
@@ -417,15 +468,20 @@ impl Workspace {
                         .map(|d| match theme_list {
                             Some(list) => d.child(list),
                             None => d
+                                .child(type_row)
                                 .child(portix_tour::anchor("tour-identity", identity))
                                 .child(rule())
-                                .child(portix_tour::anchor("tour-endpoint", endpoint))
-                                .child(rule())
-                                .child(portix_tour::anchor("tour-auth", auth))
-                                .child(rule())
-                                .child(terminal)
-                                .child(rule())
-                                .child(advanced),
+                                .when(!is_storage, |d| {
+                                    d.child(portix_tour::anchor("tour-endpoint", endpoint))
+                                        .child(rule())
+                                        .child(portix_tour::anchor("tour-auth", auth))
+                                        .child(rule())
+                                        .child(terminal)
+                                        .child(rule())
+                                        .child(advanced)
+                                })
+                                .when_some(store_where, |d, w| d.child(portix_tour::anchor("tour-endpoint", w)))
+                                .when_some(store_auth, |d, a| d.child(rule()).child(portix_tour::anchor("tour-auth", a))),
                         }),
                 )
                 .children(panel.notice.clone().map(|n| div().px_4().py_2().text_sm().text_color(rgb(p.text)).child(n)))

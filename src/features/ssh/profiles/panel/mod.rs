@@ -18,6 +18,8 @@ use crate::domain::ssh::profile_form::{
     Draft, dependents_notice, is_dirty, jump_dependents, jump_options, parse_tags, valid_key_name,
 };
 use crate::domain::ssh::profiles::{AuthMethod, Fields, Profile};
+use crate::domain::storage::{self as storage_rules, Conn, Kind};
+use crate::infra::storage;
 use crate::infra::ssh::store::{self, Saved};
 use crate::ui::text_input::TextInput;
 use crate::app::actions::PanelCancel;
@@ -39,21 +41,55 @@ pub struct PanelInputs {
     pub password: Entity<TextInput>,
     pub startup_command: Entity<TextInput>,
     pub font_size: Entity<TextInput>,
+    /// S3 only. `username` holds the access key ID there, `password` the secret key.
+    pub endpoint: Entity<TextInput>,
+    pub region: Entity<TextInput>,
+    pub bucket: Entity<TextInput>,
+    /// WebDAV only.
+    pub url: Entity<TextInput>,
 }
 
 impl PanelInputs {
-    fn all(&self) -> [&Entity<TextInput>; 9] {
+    fn all(&self) -> [&Entity<TextInput>; 13] {
         [
             &self.name, &self.group, &self.tags, &self.host, &self.port, &self.username, &self.password,
-            &self.startup_command, &self.font_size,
+            &self.startup_command, &self.font_size, &self.endpoint, &self.region, &self.bucket, &self.url,
         ]
+    }
+}
+
+/// What a profile connects to; picked in the form only while it is new.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Type {
+    Ssh,
+    S3,
+    WebDav,
+}
+
+impl Type {
+    pub const ALL: [Type; 3] = [Type::Ssh, Type::S3, Type::WebDav];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Type::Ssh => "SSH server",
+            Type::S3 => "S3 storage",
+            Type::WebDav => "WebDAV",
+        }
+    }
+
+    fn of(kind: Option<&Kind>) -> Type {
+        match kind {
+            None => Type::Ssh,
+            Some(Kind::S3 { .. }) => Type::S3,
+            Some(Kind::WebDav { .. }) => Type::WebDav,
+        }
     }
 }
 
 /// What the panel opens on.
 #[derive(Clone, PartialEq)]
 pub enum Target {
-    New,
+    New(Type),
     Edit(String),
     /// A new profile filled in from this one.
     Copy(String),
@@ -92,6 +128,11 @@ pub struct ProfilePanel {
     pub theme_list: bool,
     /// `list_keypairs(~/.ssh)`, filled off-thread after opening.
     pub keypairs: Vec<String>,
+    pub kind: Type,
+    /// S3: path-style addressing.
+    pub path_style: bool,
+    /// The saved storage connection being edited.
+    pub storage_original: Option<Conn>,
     _observe: Vec<Subscription>,
 }
 
@@ -113,8 +154,35 @@ impl ProfilePanel {
         }
     }
 
+    /// The storage connection the form describes; None for an SSH profile.
+    pub fn storage_conn(&self, id: &str, cx: &App) -> Option<Conn> {
+        let t = |e: &Entity<TextInput>| e.read(cx).text().trim().to_owned();
+        let i = &self.inputs;
+        let kind = match self.kind {
+            Type::Ssh => return None,
+            Type::S3 => Kind::S3 {
+                endpoint: t(&i.endpoint),
+                region: t(&i.region),
+                bucket: t(&i.bucket),
+                access_key_id: t(&i.username),
+                path_style: self.path_style,
+            },
+            Type::WebDav => Kind::WebDav { url: t(&i.url), username: t(&i.username) },
+        };
+        let d = self.current(cx);
+        Some(Conn { id: id.to_owned(), name: d.name.trim().to_owned(), group: d.group.trim().to_owned(), color: d.color, tags: d.tags, kind })
+    }
+
     fn dirty(&self, cx: &App) -> bool {
-        is_dirty(&self.current(cx), self.original.as_ref(), !self.inputs.password.read(cx).is_empty())
+        let typed_secret = !self.inputs.password.read(cx).is_empty();
+        if self.kind == Type::Ssh {
+            return is_dirty(&self.current(cx), self.original.as_ref(), typed_secret);
+        }
+        let i = &self.inputs;
+        match &self.storage_original {
+            Some(o) => typed_secret || self.storage_conn(&o.id, cx).as_ref() != Some(o),
+            None => typed_secret || [&i.name, &i.endpoint, &i.bucket, &i.url, &i.username].iter().any(|e| !e.read(cx).text().trim().is_empty()),
+        }
     }
 
     fn wipe(&self, cx: &mut App) {
@@ -170,6 +238,23 @@ fn save(job: SaveJob, password: Option<String>) -> Result<(Saved, Vec<Profile>),
     Ok((saved, store::load_profiles(&job.store)?))
 }
 
+/// Blocking: checks the connection against the saved ones and saves it, with
+/// its secret when one was typed. A new connection needs one.
+fn save_storage(home: &Path, conn: Conn, secret: Option<String>) -> Result<(), String> {
+    storage_rules::validate(&conn, &storage::load(home)?)?;
+    if secret.is_none() && !storage::has_secret(&conn.id) {
+        return Err(match conn.kind {
+            Kind::S3 { .. } => "Enter the secret access key.".into(),
+            Kind::WebDav { .. } => "Enter the password.".into(),
+        });
+    }
+    storage::save(home, conn, secret.as_deref())
+}
+
+fn home() -> PathBuf {
+    crate::infra::ssh::backend::home().unwrap_or_default()
+}
+
 fn delete(store: &Path, id: &str) -> Result<Vec<Profile>, String> {
     let mut list = store::read_raw(store)?;
     store::remove(&mut list, id)?;
@@ -221,7 +306,7 @@ impl Workspace {
     fn open_panel(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let find = |id: &String| self.profiles.iter().find(|p| &p.id == id).cloned();
         let (profile, source) = match &target {
-            Target::New => (None, None),
+            Target::New(_) => (None, None),
             Target::Edit(id) => (Some(find(id)), None),
             Target::Copy(id) => (None, Some(find(id))),
         };
@@ -248,9 +333,25 @@ impl Workspace {
             }
             (None, None) => (Draft::new_profile(), false),
         };
+        let stored = profile.as_ref().or(source.as_ref()).and_then(|p| p.storage.clone());
+        let kind = match &target {
+            Target::New(kind) => *kind,
+            _ => Type::of(stored.as_ref()),
+        };
         // Keychain entries belong to one profile id, so a copy starts without one.
-        let notice = (source.is_some() && draft.auth == AuthMethod::Password)
-            .then(|| "Saved passwords are not copied. Enter it before saving.".to_owned());
+        let notice = match (&source, &stored) {
+            (Some(_), Some(Kind::S3 { .. })) => Some("The secret access key is not copied. Enter it before saving.".to_owned()),
+            (Some(_), Some(Kind::WebDav { .. })) => Some("The password is not copied. Enter it before saving.".to_owned()),
+            (Some(_), None) if draft.auth == AuthMethod::Password => Some("Saved passwords are not copied. Enter it before saving.".to_owned()),
+            _ => None,
+        };
+        let (endpoint, region, bucket, url, user, path_style) = match &stored {
+            Some(Kind::S3 { endpoint, region, bucket, access_key_id, path_style }) => {
+                (endpoint.clone(), region.clone(), bucket.clone(), String::new(), access_key_id.clone(), *path_style)
+            }
+            Some(Kind::WebDav { url, username }) => (String::new(), "us-east-1".into(), String::new(), url.clone(), username.clone(), false),
+            None => (String::new(), "us-east-1".into(), String::new(), String::new(), draft.username.clone(), false),
+        };
         let id = profile.as_ref().map(|p| p.id.clone());
         let mut text = |s: &str, masked: bool| {
             let s = s.to_owned();
@@ -266,10 +367,14 @@ impl Workspace {
             tags: text(&draft.tags.join(", "), false),
             host: text(&draft.host, false),
             port: text(&draft.port, false),
-            username: text(&draft.username, false),
+            username: text(&user, false),
             password: text("", true),
             startup_command: text(&draft.startup_command, false),
             font_size: text(&draft.font_size, false),
+            endpoint: text(&endpoint, false),
+            region: text(&region, false),
+            bucket: text(&bucket, false),
+            url: text(&url, false),
         };
         inputs.host.update(cx, |i, _| i.allow_only(Draft::host_char));
         // Typing re-renders the live card, the chips and the placeholder.
@@ -292,11 +397,31 @@ impl Workspace {
             advanced: false,
             theme_list: false,
             keypairs: Vec::new(),
+            kind,
+            path_style,
+            storage_original: None,
             _observe: observe,
         });
+        if let (Some(p), Some(id)) = (&mut self.panel, &id)
+            && kind != Type::Ssh
+        {
+            p.storage_original = p.storage_conn(id, cx);
+        }
+        let edited = id.clone().filter(|_| kind != Type::Ssh);
         cx.spawn(async move |this, cx| {
             let keys = runtime().spawn_blocking(|| list_keypairs(&ssh_dir())).await.unwrap_or_default();
-            let _ = this.update(cx, |this, cx| this.edit_panel(cx, |p| p.keypairs = keys));
+            let saved = match edited {
+                Some(id) => runtime().spawn_blocking(move || storage::has_secret(&id)).await.unwrap_or(false),
+                None => false,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.edit_panel(cx, |p| {
+                    p.keypairs = keys;
+                    if p.kind != Type::Ssh {
+                        p.had_saved = saved;
+                    }
+                })
+            });
         })
         .detach();
         cx.notify();
@@ -304,7 +429,7 @@ impl Workspace {
 
     /// Card click, New profile, cmd-n, cmd-e: asks first when the draft has changes.
     pub(crate) fn request_panel(&mut self, then: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_target(then.map_or(Target::New, Target::Edit), window, cx)
+        self.request_target(then.map_or(Target::New(Type::Ssh), Target::Edit), window, cx)
     }
 
     pub(crate) fn request_target(&mut self, then: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -361,6 +486,9 @@ impl Workspace {
         if panel.busy {
             return;
         }
+        if panel.kind != Type::Ssh {
+            return self.panel_save_storage(window, cx);
+        }
         let draft = panel.current(cx);
         if let Err(e) = draft.validate() {
             panel.notice = Some(e);
@@ -390,7 +518,7 @@ impl Workspace {
             let result = runtime().spawn_blocking(move || save(job, password)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((saved, list)) => {
-                    this.profiles = list;
+                    this.set_profiles(list);
                     this.restyle_terminals(cx);
                     this.close_panel(window, cx);
                     this.select_id(&id);
@@ -398,6 +526,33 @@ impl Workspace {
                         this.open_error =
                             Some(("Profile saved again".into(), "It had been deleted in another window.".into()));
                     }
+                }
+                Err(e) => this.edit_panel(cx, |p| {
+                    p.busy = false;
+                    p.notice = Some(e);
+                }),
+            });
+        })
+        .detach();
+    }
+
+    fn panel_save_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        let id = panel.editing.clone().unwrap_or_else(storage::new_id);
+        let Some(conn) = panel.storage_conn(&id, cx) else { return };
+        // Taken only now and moved into the worker; never kept in the panel.
+        let secret = Some(panel.inputs.password.read(cx).text()).filter(|s| !s.is_empty());
+        panel.busy = true;
+        panel.notice = None;
+        panel.confirm = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = runtime().spawn_blocking(move || save_storage(&home(), conn, secret)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.set_profiles(this.profiles.clone());
+                    this.close_panel(window, cx);
+                    this.select_id(&id);
                 }
                 Err(e) => this.edit_panel(cx, |p| {
                     p.busy = false;
@@ -439,11 +594,16 @@ impl Workspace {
         panel.busy = true;
         cx.notify();
         let store = self.store.clone();
+        let is_storage = panel.kind != Type::Ssh;
+        let keep = self.profiles.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = runtime().spawn_blocking(move || delete(&store, &id)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let result = runtime()
+                .spawn_blocking(move || if is_storage { storage::delete(&home(), &id).map(|()| keep) } else { delete(&store, &id) })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(list) => {
-                    this.profiles = list;
+                    this.set_profiles(list);
                     this.close_panel(window, cx);
                     this.select_id("");
                 }

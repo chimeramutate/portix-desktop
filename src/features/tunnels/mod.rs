@@ -254,7 +254,16 @@ impl Workspace {
             host: text(host, cx),
             port: text(typed, cx),
             // The only server, when there is one, is already chosen.
-            profile_id: e.map_or_else(|| if self.profiles.len() == 1 { self.profiles[0].id.clone() } else { String::new() }, |r| r.profile_id.clone()),
+            profile_id: e.map_or_else(
+                || {
+                    let mut ssh = self.profiles.iter().filter(|p| p.storage.is_none());
+                    match (ssh.next(), ssh.next()) {
+                        (Some(only), None) => only.id.clone(),
+                        _ => String::new(),
+                    }
+                },
+                |r| r.profile_id.clone(),
+            ),
             service,
             picking: None,
             editing,

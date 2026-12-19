@@ -15,7 +15,12 @@ fn next_enabled(enabled: &[bool], from: usize, delta: isize) -> usize {
 fn items_for(m: &FileMenu, tab: &FilesTab) -> Vec<(&'static str, bool, Action)> {
     let pane = if m.remote { &tab.remote } else { &tab.local };
     let one_dir = matches!(pane.selected.as_slice(), [p] if pane.known().any(|e| e.is_dir && e.path == *p));
-    items(m, pane.selected.len(), one_dir)
+    let mut list = items(m, pane.selected.len(), one_dir);
+    // S3 and WebDAV have no permissions.
+    if crate::infra::storage::is_store(&tab.sftp_id) {
+        list.retain(|(label, _, _)| *label != "Permissions");
+    }
+    list
 }
 
 pub struct FileMenu {

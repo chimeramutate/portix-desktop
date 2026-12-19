@@ -46,6 +46,20 @@ pub fn title() -> &'static str {
     if backend::on() { "SSH profiles (demo)" } else { TITLE }
 }
 
+/// `list` (the SSH profiles) followed by the storage connections from
+/// storage.json, and the error if that file could not be read.
+fn with_storage(mut list: Vec<Profile>) -> (Vec<Profile>, Option<String>) {
+    list.retain(|p| p.storage.is_none());
+    let home = crate::infra::ssh::backend::home().unwrap_or_default();
+    match crate::infra::storage::load(&home) {
+        Ok(conns) => {
+            list.extend(conns.iter().map(|c| c.as_profile()));
+            (list, None)
+        }
+        Err(e) => (list, Some(e)),
+    }
+}
+
 pub fn profile_for<'a>(id: &str, profiles: &'a [Profile]) -> Option<&'a Profile> {
     profiles.iter().find(|p| p.id == id)
 }
@@ -230,11 +244,22 @@ pub struct Workspace {
 impl EventEmitter<DialogEvent> for Workspace {}
 
 impl Workspace {
+    /// Replaces the list with these SSH profiles and the saved storage connections.
+    pub(crate) fn set_profiles(&mut self, list: Vec<Profile>) {
+        let (list, error) = with_storage(list);
+        if let Some(e) = error {
+            self.open_error = Some(("Storage connections not loaded".into(), e));
+        }
+        self.profiles = list;
+    }
+
     pub fn new(store: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (profiles, load_error) = match store::load_profiles(&store) {
             Ok(list) => (list, None),
             Err(e) => (Vec::new(), Some(e)),
         };
+        let (profiles, storage_error) = with_storage(profiles);
+        let load_error = load_error.or(storage_error);
         let wanted_theme = settings::get(&settings::path(&store), settings::TERMINAL_THEME).unwrap_or_default();
         // An extension's theme is not known yet; it is applied when extensions load.
         let theme = Theme::named(&wanted_theme);

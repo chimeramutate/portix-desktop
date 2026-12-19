@@ -206,11 +206,11 @@ impl Workspace {
                 match result {
                     // A startup command to check, or nothing added: the banner, which waits.
                     Ok((list, report)) if !report.startup.is_empty() || report.added == 0 => {
-                        this.profiles = list;
+                        this.set_profiles(list);
                         this.open_error = Some((report.title(), report.detail()));
                     }
                     Ok((list, report)) => {
-                        this.profiles = list;
+                        this.set_profiles(list);
                         this.toast(report.title(), report.detail(), None, cx);
                     }
                     Err(e) => this.open_error = Some(("Import failed".into(), e)),

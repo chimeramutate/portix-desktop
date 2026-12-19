@@ -182,9 +182,12 @@ impl Render for Workspace {
                                     .occlude()
                                     .h(px(26.))
                                     .text_xs()
-                                    .tooltip(ui::tooltip(format!("New profile ({})", super::app_menu::keys(&NewProfile, cx)).into()))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.request_panel(None, window, cx)
+                                    .tooltip(ui::tooltip("Add an SSH server or cloud storage".into()))
+                                    // Asks what to add: an SSH server or a storage connection.
+                                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                                        // Under the button, not over it.
+                                        let at = gpui::point(e.position().x, e.position().y + px(18.));
+                                        this.open_card_menu(MenuFor::New, at, window, cx)
                                     })),
                             )),
                         )
