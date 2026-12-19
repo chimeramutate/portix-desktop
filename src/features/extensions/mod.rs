@@ -231,6 +231,8 @@ impl Workspace {
                         this.apply_terminal_theme(t, cx);
                     }
                 }
+                // A profile may name a theme from an extension that just loaded or went away.
+                this.restyle_terminals(cx);
                 cx.notify();
             });
         })

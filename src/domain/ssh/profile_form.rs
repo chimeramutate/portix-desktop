@@ -21,6 +21,8 @@ pub struct Draft {
     pub jump_id: String,
     pub startup_command: String,
     pub font_size: String,
+    /// Terminal color scheme by name; "" follows the app's theme.
+    pub terminal_theme: String,
     pub forward_agent: bool,
     /// Extensions allowed to run their commands here, by id.
     pub extensions: Vec<String>,
@@ -49,6 +51,7 @@ impl Draft {
             jump_id: p.jump_profile_id.clone().unwrap_or_default(),
             startup_command: p.startup_command.clone(),
             font_size: num(p.terminal_font_size.unwrap_or(14.0)),
+            terminal_theme: p.terminal_theme.clone(),
             forward_agent: p.forward_agent,
             extensions: p.extensions.iter().cloned().chain(p.allows_extension(KUBERNETES).then(|| KUBERNETES.to_owned())).fold(Vec::new(), |mut v, e| {
                 if !v.contains(&e) {
@@ -135,6 +138,10 @@ impl Draft {
         if original.map_or(!self.extensions.is_empty(), |o| o.extensions != self.extensions) {
             out.insert("extensions".into(), json!(self.extensions));
             out.insert("runsKubernetes".into(), json!(self.extensions.iter().any(|e| e == KUBERNETES)));
+        }
+        // Written only when set or changed: the Flutter app has no such key.
+        if original.map_or(!self.terminal_theme.is_empty(), |o| o.terminal_theme != self.terminal_theme) {
+            out.insert("terminalTheme".into(), json!(self.terminal_theme));
         }
         let label = self.label(password_typed || had_saved);
         if original.is_none_or(|o| o.auth != self.auth || o.label(had_saved) != label) {
@@ -343,4 +350,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_theme_written_only_when_set() {
+        let mut d = Draft { name: "n".into(), host: "h".into(), ..Draft::new_profile() };
+        assert!(!d.changes(None, false, false).contains_key("terminalTheme"));
+        d.terminal_theme = "Nord".into();
+        assert_eq!(d.changes(None, false, false)["terminalTheme"], "Nord");
+        let p = prof(r#"{"id":"a","name":"n","host":"h","terminalTheme":"Nord"}"#);
+        let before = Draft::from_profile(&p);
+        assert_eq!(before.terminal_theme, "Nord");
+        assert!(!before.changes(Some(&before), false, false).contains_key("terminalTheme"));
+        let mut back = before.clone();
+        back.terminal_theme.clear();
+        assert_eq!(back.changes(Some(&before), false, false)["terminalTheme"], "");
+    }
 }
