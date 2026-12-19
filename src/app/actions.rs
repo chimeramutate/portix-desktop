@@ -55,6 +55,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", Up, Some("ProfileGrid")),
         KeyBinding::new("down", Down, Some("ProfileGrid")),
         KeyBinding::new("enter", Open, Some("ProfileGrid")),
+        KeyBinding::new("enter", Open, Some("FilesView")),
         KeyBinding::new("tab", Tab, Some("!Terminal && !PathBar && !Tour")),
         KeyBinding::new("shift-tab", TabPrev, Some("!Terminal && !Tour")),
         KeyBinding::new("tab", PathComplete, Some("PathBar")),

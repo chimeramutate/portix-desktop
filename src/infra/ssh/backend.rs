@@ -25,7 +25,8 @@ impl From<portix_ssh::domain::sftp::RemoteFileEntry> for crate::domain::sftp::fi
             is_dir: e.is_directory,
             size: e.size_bytes,
             modified: e.modified_unix_seconds,
-            mode: Some(e.mode),
+            // 0: the server did not report permissions (S3 and WebDAV never do).
+            mode: (e.mode != 0).then_some(e.mode),
             owner: e.owner,
         }
     }
@@ -474,6 +475,7 @@ pub mod sftp {
     use super::*;
     use crate::domain::sftp::files;
     use crate::infra::sftp::local_fs;
+    use crate::infra::storage as store;
     use portix_ssh::api::sftp as real;
     use portix_ssh::domain::sftp::{RemoteFileEntry, TransferProgress};
 
@@ -497,6 +499,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_disconnect(id: String) {
+        if store::is_store(&id) {
+            return store::close(&id);
+        }
         if !on() {
             return real::sftp_disconnect(id).await;
         }
@@ -504,10 +509,16 @@ pub mod sftp {
     }
 
     pub async fn sftp_is_alive(id: String) -> bool {
+        if store::is_store(&id) {
+            return store::is_open(&id);
+        }
         if on() { live(&id).is_ok() } else { real::sftp_is_alive(id).await }
     }
 
     pub async fn sftp_resolve(id: String, path: String) -> anyhow::Result<String> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.stat(&path).map(|e| e.path));
+        }
         if !on() {
             return real::sftp_resolve(id, path).await;
         }
@@ -518,6 +529,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_list(id: String, path: String) -> anyhow::Result<Vec<RemoteFileEntry>> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.list(&path));
+        }
         if !on() {
             return real::sftp_list(id, path).await;
         }
@@ -542,6 +556,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_create_dir(id: String, path: String) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.mkdir(&path));
+        }
         if !on() {
             return real::sftp_create_dir(id, path).await;
         }
@@ -550,6 +567,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_create_file(id: String, path: String) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.put(&path, Vec::new()));
+        }
         if !on() {
             return real::sftp_create_file(id, path).await;
         }
@@ -560,6 +580,9 @@ pub mod sftp {
 
     /// The file at `path` now: compared with what an open copy started from.
     pub async fn sftp_stat(id: String, path: String) -> anyhow::Result<RemoteFileEntry> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.stat(&path));
+        }
         if !on() {
             return real::sftp_stat(id, path).await;
         }
@@ -578,6 +601,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_write(id: String, path: String, data: Vec<u8>) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.put(&path, data));
+        }
         if !on() {
             return real::sftp_write(id, path, data).await;
         }
@@ -586,6 +612,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_chmod(id: String, path: String, mode: u32) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return Err(anyhow::anyhow!("Permissions are not used on this storage."));
+        }
         if !on() {
             return real::sftp_chmod(id, path, mode).await;
         }
@@ -594,6 +623,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_rename(id: String, from: String, to: String) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.rename(&from, &to));
+        }
         if !on() {
             return real::sftp_rename(id, from, to).await;
         }
@@ -602,6 +634,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_remove(id: String, path: String) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.remove(&path));
+        }
         if !on() {
             return real::sftp_remove(id, path).await;
         }
@@ -613,6 +648,9 @@ pub mod sftp {
     }
 
     pub async fn sftp_copy(id: String, from: String, to: String) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.copy(&from, &to));
+        }
         if !on() {
             return real::sftp_copy(id, from, to).await;
         }
@@ -626,6 +664,9 @@ pub mod sftp {
         local: String,
         progress: impl FnMut(TransferProgress) -> bool,
     ) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.download(&remote, &local, progress));
+        }
         if !on() {
             return real::sftp_download(id, remote, local, progress).await;
         }
@@ -639,6 +680,9 @@ pub mod sftp {
         remote: String,
         progress: impl FnMut(TransferProgress) -> bool,
     ) -> anyhow::Result<()> {
+        if store::is_store(&id) {
+            return store::run(&id, |s| s.upload(&local, &remote, progress));
+        }
         if !on() {
             return real::sftp_upload(id, local, remote, progress).await;
         }

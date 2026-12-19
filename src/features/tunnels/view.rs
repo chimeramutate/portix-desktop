@@ -159,7 +159,7 @@ impl Workspace {
         let cancel = button(p, "tunnel-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| this.close_tunnel_dialog(cx)));
         let (overlay, confirm): (AnyElement, bool) = if let Some(f) = &t.form {
             let other = SERVICES.len();
-            let profiles: Vec<(String, String)> = self.profiles.iter().map(|pr| (pr.id.clone(), pr.name.clone())).collect();
+            let profiles: Vec<(String, String)> = self.profiles.iter().filter(|pr| pr.storage.is_none()).map(|pr| (pr.id.clone(), pr.name.clone())).collect();
             let server_name = profiles.iter().find(|(id, _)| *id == f.profile_id).map(|(_, n)| n.clone());
             let current = server_name.clone().unwrap_or_else(|| if f.profile_id.is_empty() { "Choose a server".to_owned() } else { "Deleted profile".to_owned() });
             let ids: Vec<String> = profiles.iter().map(|(id, _)| id.clone()).collect();

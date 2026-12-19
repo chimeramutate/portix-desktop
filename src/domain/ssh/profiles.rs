@@ -13,7 +13,7 @@ pub enum AuthMethod {
 
 /// The slice of a saved SSH profile the UI shows. The file is shared with the
 /// Flutter app (`~/.portix/profiles.json`), so unknown fields are ignored.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     #[serde(default)]
@@ -63,6 +63,10 @@ pub struct Profile {
     /// The Flutter app's switch for its Kubernetes page.
     #[serde(default)]
     pub runs_kubernetes: bool,
+    /// Set for an S3 or WebDAV connection from storage.json shown in the
+    /// list; never read from or written to profiles.json.
+    #[serde(skip)]
+    pub storage: Option<crate::domain::storage::Kind>,
 }
 
 /// Raw profile fields, as written to profiles.json.

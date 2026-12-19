@@ -13,7 +13,7 @@ pub(super) fn actions_row(tab: &FilesTab, p: &'static Palette, cx: &mut Context<
         ("Delete", n >= 1, |this, id, w, cx| this.open_delete(id, w, cx)),
         ("New folder", true, |this, id, w, cx| this.open_name(id, NameOp::NewFolder, w, cx)),
         ("New file", true, |this, id, w, cx| this.open_name(id, NameOp::NewFile, w, cx)),
-        ("Permissions", n == 1, |this, id, w, cx| this.open_permissions(id, w, cx)),
+        ("Permissions", n == 1 && !crate::infra::storage::is_store(&tab.sftp_id), |this, id, w, cx| this.open_permissions(id, w, cx)),
     ];
     div()
         .flex()
@@ -38,6 +38,8 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
     let pane = if remote { &tab.remote } else { &tab.local };
     let focused = tab.focused_remote == remote;
     let side = if remote { "remote" } else { "local" };
+    // S3 and WebDAV have no permissions or owners to show.
+    let unix = remote && !crate::infra::storage::is_store(&tab.sftp_id);
     let dir = pane.dir.clone();
     let parent = if dir.is_empty() {
         String::new()
@@ -169,7 +171,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
         head(files::SortBy::Name, "Name"),
         head(files::SortBy::Size, "Size"),
         head(files::SortBy::Modified, "Modified"),
-        remote.then(|| (head(files::SortBy::Permissions, "Permissions"), head(files::SortBy::Owner, "Owner"))),
+        unix.then(|| (head(files::SortBy::Permissions, "Permissions"), head(files::SortBy::Owner, "Owner"))),
     )
     .py_1()
     .text_xs()
@@ -268,7 +270,7 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                     name.into_any_element(),
                     files::size_label(e).into_any_element(),
                     files::date_label(e.modified, now).into_any_element(),
-                    remote.then(|| {
+                    unix.then(|| {
                         (
                             e.mode.map(files::perm_text).unwrap_or_default().into_any_element(),
                             e.owner.clone().unwrap_or_default().into_any_element(),
@@ -298,6 +300,8 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                     if event.click_count() == 2 {
                         return this.open_file(id, remote, entry.clone(), None, false, window, cx);
                     }
+                    // Enter then opens the row, not whatever text field had the keys.
+                    window.focus(&this.files_focus);
                     if let Some(pane) = this.pane_mut(id, remote) {
                         select(&mut pane.selected, &entry, event.modifiers().platform);
                         cx.notify();

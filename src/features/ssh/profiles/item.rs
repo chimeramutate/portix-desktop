@@ -41,8 +41,32 @@ pub fn row_columns(width: f32) -> (bool, bool) {
     (width >= 620., width >= 830.)
 }
 
-/// Flutter's ProfileOsIcon: the OS logo on a tile, or the colored server icon.
+/// Stand in for an OS logo on a storage connection's card.
+const S3_ICON: &str = "portix:s3";
+const WEBDAV_ICON: &str = "portix:webdav";
+
+/// Flutter's ProfileOsIcon: the OS logo on a tile, or the colored server icon;
+/// the S3 or WebDAV mark in the profile's color for a storage connection.
 fn profile_icon(p: &Palette, asset: &str, color: u32, size: f32) -> gpui::AnyElement {
+    let mark = match asset {
+        S3_ICON => Some(Glyph::S3),
+        WEBDAV_ICON => Some(Glyph::WebDav),
+        _ => None,
+    };
+    if let Some(mark) = mark {
+        return div()
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.surface_card))
+            .child(img(glyph(mark, color)).size(px(size * 0.62)))
+            .into_any_element();
+    }
     match os_logo(asset) {
         Some(logo) => div()
             .size(px(size))
@@ -74,6 +98,8 @@ pub struct Item {
     /// or "Asked on connect"; never the key's path, which holds the home folder name.
     pub auth: (&'static str, String),
     pub selected: bool,
+    /// An S3 or WebDAV connection: Files only, no Terminal.
+    pub storage: bool,
 }
 
 impl Workspace {
@@ -130,9 +156,16 @@ impl Workspace {
             None => (profile.name.clone(), profile.group.clone(), profile.color.clone()),
         };
         let via = profile.jump_profile_id.as_ref().and_then(|j| self.profiles.iter().find(|x| &x.id == j)).map(|j| j.name.clone());
-        let auth = match profile.auth_method {
+        let auth = match (&profile.storage, profile.auth_method) {
+            (Some(k), _) => (k.label(), "Cloud storage".into()),
+            (None, m) => match m {
             AuthMethod::Password => ("Password", if profile.has_saved_password() { "Password saved".into() } else { "Asked on connect".into() }),
             AuthMethod::SshKey => ("Key auth", if profile.key_path().is_some() { "Key file".into() } else { "ssh-agent".into() }),
+            },
+        };
+        let via = match &profile.storage {
+            Some(k) => Some(format!("{} storage", k.label())),
+            None => via.map(|v| format!("via {v}")),
         };
         Item {
             ix,
@@ -140,11 +173,16 @@ impl Workspace {
             name,
             group,
             color,
-            os_icon: profile.os_icon_asset.clone(),
-            via: via.map(|v| format!("via {v}")),
+            os_icon: match &profile.storage {
+                Some(crate::domain::storage::Kind::S3 { .. }) => S3_ICON.into(),
+                Some(crate::domain::storage::Kind::WebDav { .. }) => WEBDAV_ICON.into(),
+                None => profile.os_icon_asset.clone(),
+            },
+            via,
             tags: profile.tags.iter().take(2).cloned().collect(),
             auth,
             selected: ix == self.selected,
+            storage: profile.storage.is_some(),
         }
     }
 
@@ -175,9 +213,10 @@ impl Workspace {
     /// Files, Terminal and "⋯".
     fn item_actions(&self, it: &Item, p: &'static Palette, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let (ssh_id, sftp_id, menu_id, ix) = (it.id.clone(), it.id.clone(), it.id.clone(), it.ix);
-        vec![
+        let files_tip = if it.storage { "Open in Files (Enter)" } else { "Open the file browser" };
+        let mut actions = vec![
             small_button(p, ("sftp", ix), "Files")
-                .tooltip(ui::tooltip("Open the file browser".into()))
+                .tooltip(ui::tooltip(files_tip.into()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     if let Some(profile) = this.profiles.iter().find(|p| p.id == sftp_id).cloned() {
@@ -185,7 +224,9 @@ impl Workspace {
                     }
                 }))
                 .into_any_element(),
-            small_button(p, ("ssh", ix), "Terminal")
+        ];
+        if !it.storage {
+            actions.push(small_button(p, ("ssh", ix), "Terminal")
                 .tooltip(ui::tooltip("Open a terminal (Enter)".into()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
@@ -193,14 +234,17 @@ impl Workspace {
                         this.connect_profile(profile, window, cx);
                     }
                 }))
-                .into_any_element(),
+                .into_any_element());
+        }
+        actions.push(
             more_button(p, ix)
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.open_card_menu(MenuFor::Card(menu_id.clone()), e.position(), window, cx);
                 }))
                 .into_any_element(),
-        ]
+        );
+        actions
     }
 
     pub(crate) fn profile_card(&self, it: &Item, focused: bool, p: &'static Palette, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -259,7 +303,8 @@ impl Workspace {
             .when(show_auth, |r| {
                 r.child(column(it.auth.0.to_owned(), it.auth.1.clone(), it.auth.0 == "Key auth" && it.auth.1 != "ssh-agent").w(px(190.)).flex_none())
             })
-            .child(div().flex().flex_none().items_center().gap_2().children(self.item_actions(it, p, cx)));
+            // Fixed width, so a storage row without Terminal keeps its columns in line.
+            .child(div().w(px(156.)).flex().flex_none().items_center().justify_end().gap_2().children(self.item_actions(it, p, cx)));
         self.item_events(row, it, cx)
     }
 }

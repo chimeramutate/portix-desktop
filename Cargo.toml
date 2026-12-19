@@ -49,6 +49,10 @@ anyhow = "1"
 chrono = "0.4"
 # Images and files extensions hand over in base64; already in the lock through another crate.
 base64 = "0.22"
+# S3 request signing (SigV4); roxmltree above also parses WebDAV listings; all already in the lock through other crates.
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 # Web pages inside a view: WKWebView, WebView2, or WebKitGTK on Linux (X11).
 wry = { version = "0.58", optional = true }

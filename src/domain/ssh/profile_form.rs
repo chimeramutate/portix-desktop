@@ -165,6 +165,7 @@ pub fn parse_tags(text: &str) -> Vec<String> {
 /// Every profile except `editing` and any whose jump chain contains it (or is broken).
 pub fn jump_options<'a>(editing: Option<&str>, all: &'a [Profile]) -> Vec<&'a Profile> {
     all.iter()
+        .filter(|p| p.storage.is_none())
         .filter(|p| match connect::chain(p, all) {
             Ok(c) => editing.is_none_or(|id| c.iter().all(|h| h.id != id)),
             Err(_) => false,

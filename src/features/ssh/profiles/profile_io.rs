@@ -97,9 +97,10 @@ fn capitalize(s: &str) -> String {
 
 /// Reads `path` as `source` writes it, checks it and appends what is new.
 fn import_file(path: PathBuf, store_path: PathBuf, source: Source) -> Result<(Vec<crate::domain::ssh::profiles::Profile>, Report), String> {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if size > MAX_BYTES {
-        return Err(format!("{} is {} MB; a profile file is far smaller.", path.display(), size >> 20));
+        return Err(format!("{name} is {} MB; a profile file is far smaller.", size >> 20));
     }
     let text = import_formats::decode(&std::fs::read(&path).map_err(|e| e.to_string())?);
     let existing = store::read_raw(&store_path)?;
@@ -116,7 +117,7 @@ fn import_file(path: PathBuf, store_path: PathBuf, source: Source) -> Result<(Ve
     let note = parsed.as_ref().and_then(|p| p.note);
     let got = match parsed {
         None => profile_file::import(&text, &existing, now)?,
-        Some(p) if p.raws.is_empty() => return Err(format!("No SSH sessions found in {}. {}", path.display(), source.hint())),
+        Some(p) if p.raws.is_empty() => return Err(format!("No SSH sessions in {name}. {}", source.hint())),
         Some(p) => profile_file::import_raws(p.raws, &existing, now)?,
     };
     let report = Report {
@@ -206,11 +207,11 @@ impl Workspace {
                 match result {
                     // A startup command to check, or nothing added: the banner, which waits.
                     Ok((list, report)) if !report.startup.is_empty() || report.added == 0 => {
-                        this.profiles = list;
+                        this.set_profiles(list);
                         this.open_error = Some((report.title(), report.detail()));
                     }
                     Ok((list, report)) => {
-                        this.profiles = list;
+                        this.set_profiles(list);
                         this.toast(report.title(), report.detail(), None, cx);
                     }
                     Err(e) => this.open_error = Some(("Import failed".into(), e)),
@@ -225,12 +226,18 @@ impl Workspace {
     fn export_profiles(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         self.close_io(window, cx);
         let ids: Vec<String> = self.visible().iter().map(|p| p.id.clone()).collect();
-        let (name, ext) = match format {
-            Format::Portix => (FILE_NAME, "json"),
-            Format::Csv => ("portix-profiles.csv", "csv"),
+        let ext = match format {
+            Format::Portix => "json",
+            Format::Csv => "csv",
+        };
+        // A group's export is named after it: portix-profile-production.json.
+        let stem = FILE_NAME.trim_end_matches(".json");
+        let name = match self.group.as_deref().map(file_slug).filter(|g| !g.is_empty()) {
+            Some(g) => format!("{stem}-{g}.{ext}"),
+            None => format!("{stem}.{ext}"),
         };
         let dir = backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(backend::home).unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&dir, Some(name));
+        let picked = cx.prompt_for_new_path(&dir, Some(&name));
         let store_path = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut path))) = picked.await else { return };
@@ -316,7 +323,11 @@ impl Workspace {
                     .collect(),
             ),
             IoDialog::Export => {
-                let scope = if self.visible().len() == self.profiles.len() { "every profile".to_owned() } else { format!("the {} shown", plural(self.visible().len(), "profile")) };
+                let shown = plural(self.visible().len(), "profile");
+                let scope = match self.group.as_deref() {
+                    Some(g) => format!("the {shown} in {}; open All profiles to export every profile", if g.is_empty() { "no group" } else { g }),
+                    None => "every profile".to_owned(),
+                };
                 (
                     "Export profiles",
                     format!("Writes {scope}. Passwords are never in the file."),
@@ -387,6 +398,11 @@ impl Workspace {
     }
 }
 
+/// A group name as part of a file name: lowercase letters and digits, the rest one dash.
+fn file_slug(name: &str) -> String {
+    name.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +457,40 @@ mod tests {
             }
             std::fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    #[test]
+    fn group_names_become_file_names() {
+        assert_eq!(file_slug("Clients / Acme"), "clients-acme");
+        assert_eq!(file_slug("  Prod_2 "), "prod-2");
+        assert_eq!(file_slug("//"), "");
+    }
+
+    /// A sample picked under another app's tile is refused with an error and
+    /// writes nothing, so a wrong file never adds half-read servers.
+    #[test]
+    fn a_sample_under_the_wrong_tile_is_refused() {
+        let samples = [
+            ("portix-profile.json", Source::Portix),
+            ("ssh_config", Source::SshConfig),
+            ("servers.csv", Source::Csv),
+            ("putty-sessions.reg", Source::Putty),
+            ("mobaxterm.mxtsessions", Source::MobaXterm),
+            ("securecrt-settings.xml", Source::SecureCrt),
+        ];
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import");
+        let d = std::env::temp_dir().join(format!("portix-import-wrong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let store_path = d.join("profiles.json");
+        for (file, own) in samples {
+            for source in Source::ALL.into_iter().filter(|s| *s != own) {
+                std::fs::write(&store_path, "[]").unwrap();
+                let got = import_file(fixtures.join(file), store_path.clone(), source).map(|(list, _)| list.len());
+                assert!(got.is_err(), "{file} under {}: {got:?}", source.label());
+                assert_eq!(std::fs::read_to_string(&store_path).unwrap(), "[]", "{file} under {}", source.label());
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

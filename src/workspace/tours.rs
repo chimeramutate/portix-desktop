@@ -21,7 +21,7 @@ fn tour(id: &'static str) -> Tour {
     let step = |anchor: &'static str, title: &'static str, body: &'static str| Step { anchor: anchor.into(), title: title.into(), body: body.into() };
     let steps = match id {
         "gallery" => vec![
-            step("tour-new-profile", "Add a server", "New profile asks for a name, the host, the user, and how to sign in: a password or an SSH key."),
+            step("tour-new-profile", "Add a server", "New profile adds an SSH server, or S3 or WebDAV storage, then asks for a name, where it is and how to sign in."),
             step("tour-profile-files", "Import and export", "Bring profiles in from a file, or save them to one for another computer."),
             step("tour-layout", "Gallery or list", "Show the profiles as cards or as rows."),
             step("tour-groups", "Groups", "Profiles sorted by group. Pick one to see only its profiles."),

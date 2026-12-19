@@ -130,6 +130,9 @@ impl Workspace {
     }
 
     pub(crate) fn connect_profile_as(&mut self, target: Profile, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
+        if target.storage.is_some() {
+            return self.open_storage(target, kind, window, cx);
+        }
         self.open_error = None;
         self.connect_failed = None;
         cx.notify();

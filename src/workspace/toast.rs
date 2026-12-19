@@ -1,7 +1,7 @@
 //! A short note in the window's bottom-right corner when something worked:
 //! what happened, the file it touched, and a way to see that file. It goes
-//! after a few seconds. Failures and warnings stay in the banner instead,
-//! where they wait to be read.
+//! after a few seconds. A failure or warning shows in the same corner, red,
+//! and stays until it is closed or the next action clears it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -120,63 +120,85 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn toast_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = self.toast.as_ref()?;
-        let file = t.file.clone();
-        let close = div()
-            .id("toast-close")
-            .px_1()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_color(rgb(p.muted))
-            .hover(|h| h.bg(rgb(p.surface_card)))
-            .tooltip(ui::tooltip("Dismiss".into()))
-            .child("\u{d7}")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toast = None;
+    /// The corner notes: a failure above, a toast below, newest at the bottom.
+    pub(super) fn notes_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let failed = self.open_error.clone().map(|(title, detail)| {
+            let close = close_button(p, "error-close").on_click(cx.listener(|this, _, _, cx| {
+                this.open_error = None;
                 cx.notify();
             }));
+            let icon = img(glyph(Glyph::Close, p.danger)).size(px(18.)).flex_none().into_any_element();
+            note(p, icon, title, div().text_xs().text_color(rgb(p.muted)).child(detail).into_any_element(), None, close)
+        });
+        let toast = self.toast_view(p, cx);
+        (failed.is_some() || toast.is_some()).then(|| {
+            div().absolute().right_4().bottom_4().w(px(340.)).flex().flex_col().gap_2().children(failed).children(toast).into_any_element()
+        })
+    }
+
+    fn toast_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.toast.as_ref()?;
+        let file = t.file.clone();
+        let close = close_button(p, "toast-close").on_click(cx.listener(|this, _, _, cx| {
+            this.toast = None;
+            cx.notify();
+        }));
         let detail = div().text_xs().text_color(rgb(p.muted)).child(t.detail.clone());
         let detail = match &t.file {
             Some(f) => detail.id("toast-detail").tooltip(ui::tooltip(f.display().to_string().into())).into_any_element(),
             None => detail.into_any_element(),
         };
-        Some(
-            div()
-                .absolute()
-                .right_4()
-                .bottom_4()
-                .w(px(340.))
-                .occlude()
-                .flex()
-                .items_start()
-                .gap_2()
-                .p_3()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.surface))
-                // Floats over the content, so it needs an edge to read as on top.
-                .shadow_md()
-                .child(img(glyph(Glyph::Check, p.green)).size(px(18.)).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t.title.clone()))
-                        .child(detail)
-                        .when_some(file, |d, f| {
-                            d.child(div().pt_1().child(small_button(p, "toast-reveal", if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in folder" }).on_click(move |_, _, _| {
-                                let f = f.clone();
-                                runtime().spawn_blocking(move || apps::reveal(&f));
-                            })))
-                        }),
-                )
-                .child(close)
-                .into_any_element(),
-        )
+        let file_button = file.map(|f| {
+            div().pt_1().child(small_button(p, "toast-reveal", if cfg!(target_os = "macos") { "Show in Finder" } else if cfg!(windows) { "Show in Explorer" } else { "Show in folder" }).on_click(move |_, _, _| {
+                let f = f.clone();
+                runtime().spawn_blocking(move || apps::reveal(&f));
+            }))
+            .into_any_element()
+        });
+        let icon = img(glyph(Glyph::Check, p.green)).size(px(18.)).flex_none().into_any_element();
+        Some(note(p, icon, t.title.clone(), detail, file_button, close))
     }
+}
+
+fn close_button(p: &'static Palette, id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_1()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(rgb(p.muted))
+        .hover(|h| h.bg(rgb(p.surface_card)))
+        .tooltip(ui::tooltip("Dismiss".into()))
+        .child("\u{d7}")
+}
+
+/// A card for the corner: icon, title over detail and anything under it, and its close button.
+fn note(p: &'static Palette, icon: AnyElement, title: String, detail: AnyElement, more: Option<AnyElement>, close: impl IntoElement) -> AnyElement {
+    div()
+        .w_full()
+        .occlude()
+        .flex()
+        .items_start()
+        .gap_2()
+        .p_3()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.surface))
+        // Floats over the content, so it needs an edge to read as on top.
+        .shadow_md()
+        .child(icon)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                .child(detail)
+                .children(more),
+        )
+        .child(close)
+        .into_any_element()
 }

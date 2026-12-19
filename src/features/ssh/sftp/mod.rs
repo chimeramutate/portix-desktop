@@ -294,6 +294,44 @@ type Listing = Result<(String, Vec<Entry>), (String, bool)>;
 
 impl Workspace {
     /// Adds a Files tab for a new SFTP session, or swaps the session of the tab being reconnected.
+    /// An S3 or WebDAV connection: no SSH, so straight to its Files tab once
+    /// it answers. Any kind but a Files one opens a new tab.
+    pub(crate) fn open_storage(&mut self, target: Profile, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = match kind {
+            ConnectKind::Sftp { .. } => kind,
+            _ => ConnectKind::Sftp { reconnect: None, from: None },
+        };
+        let label = format!("Opening {}\u{2026}", target.name);
+        let shows_bar = self.profile_busy.is_none() && !matches!(kind, ConnectKind::Sftp { reconnect: Some(_), .. });
+        if shows_bar {
+            self.open_error = None;
+            self.profile_busy = Some(label.clone());
+            cx.notify();
+        }
+        let id = target.id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let home = crate::infra::ssh::backend::home().unwrap_or_default();
+            let result = runtime().spawn_blocking(move || crate::infra::storage::open(&home, &id)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if shows_bar && this.profile_busy.as_ref() == Some(&label) {
+                    this.profile_busy = None;
+                }
+                match (result, kind) {
+                    (Ok(sid), kind) => this.open_files(&target, sid, kind, window, cx),
+                    (Err(e), ConnectKind::Sftp { reconnect: Some(tab), .. }) => {
+                        for t in this.files.iter_mut().filter(|t| t.id == tab) {
+                            t.reconnecting = false;
+                            t.reconnect_error = Some(e.clone());
+                        }
+                    }
+                    (Err(e), _) => this.open_error = Some((format!("Couldn't open {}", target.name), e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_files(&mut self, target: &Profile, sftp_id: String, kind: ConnectKind, window: &mut Window, cx: &mut Context<Self>) {
         let start = if target.default_path.is_empty() { "~".to_string() } else { target.default_path.clone() };
         if let ConnectKind::Sftp { reconnect: Some(tab_id), .. } = kind {
@@ -532,8 +570,12 @@ impl Workspace {
 
     pub(crate) fn files_view(&self, tab: &FilesTab, p: &'static Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let id = tab.id;
         div()
+            .key_context("FilesView")
             .track_focus(&self.files_focus)
+            // Enter opens the selected row, as the menu's Open does.
+            .on_action(cx.listener(move |this, _: &crate::app::actions::Open, window, cx| this.open_selected_row(id, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -547,8 +589,9 @@ impl Workspace {
                     .child(div().w(px(1.)).bg(rgb(p.border)))
                     .child(portix_tour::anchor("tour-files-remote", pane_view(tab, true, self.reconnect_progress(crate::features::ssh::connecting::Place::Files(tab.id), p, cx), p, now, cx)).flex_1().min_w_0().flex()),
             )
-            .child(portix_tour::anchor("tour-files-actions", actions_row(tab, p, cx)))
+            // The queue opens above the actions, so their buttons stay put when it comes and goes.
             .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))
+            .child(portix_tour::anchor("tour-files-actions", actions_row(tab, p, cx)))
             .children(self.file_menu_view(tab, p, cx))
             .into_any_element()
     }

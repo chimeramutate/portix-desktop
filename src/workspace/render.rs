@@ -182,9 +182,12 @@ impl Render for Workspace {
                                     .occlude()
                                     .h(px(26.))
                                     .text_xs()
-                                    .tooltip(ui::tooltip(format!("New profile ({})", super::app_menu::keys(&NewProfile, cx)).into()))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.request_panel(None, window, cx)
+                                    .tooltip(ui::tooltip("Add an SSH server or cloud storage".into()))
+                                    // Asks what to add: an SSH server or a storage connection.
+                                    .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                                        // Under the button, not over it.
+                                        let at = gpui::point(e.position().x, e.position().y + px(18.));
+                                        this.open_card_menu(MenuFor::New, at, window, cx)
                                     })),
                             )),
                         )
@@ -202,8 +205,8 @@ impl Render for Workspace {
                     )
                     .when(show_panel && profiles_view, |row| row.child(portix_tour::anchor("tour-groups", self.side_panel(p, cx)).flex()))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
-                    // The banner sits above either view: a Keychain error comes
-                    // after a connect, when Terminals is showing.
+                    // The connect-failed banner sits above either view; other
+                    // failures show in the corner, with the toasts.
                     .child(
                         div()
                             .relative()
@@ -212,7 +215,6 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .children(self.profile_busy_bar(p))
-                            .children(self.open_error.clone().map(|(t, d)| ui::message(p, t, d)))
                             .children(self.connect_failed_view(p, cx))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(_) if terminals => self.terminals_view(p, cx),
@@ -231,7 +233,7 @@ impl Render for Workspace {
             )
             .children(file_dialog)
             .children(card_menu)
-            .children(self.toast_view(p, cx))
+            .children(self.notes_view(p, cx))
             .children(theme_picker)
             .children(extension_dialog)
             .children(tunnels_dialog)
