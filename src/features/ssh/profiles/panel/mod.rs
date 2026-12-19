@@ -67,8 +67,6 @@ pub enum Type {
 }
 
 impl Type {
-    pub const ALL: [Type; 3] = [Type::Ssh, Type::S3, Type::WebDav];
-
     pub fn label(self) -> &'static str {
         match self {
             Type::Ssh => "SSH server",
