@@ -34,15 +34,27 @@ impl Source {
         }
     }
 
-    /// What to pick, for the tile's tooltip and the file dialog's button.
+    /// The file it reads, shown under the tile: the file dialog cannot filter by type.
+    pub fn file(self) -> &'static str {
+        match self {
+            Source::Portix => ".json",
+            Source::SshConfig => "config",
+            Source::Csv => ".csv",
+            Source::Putty => ".reg",
+            Source::MobaXterm => ".mxtsessions",
+            Source::SecureCrt => ".xml",
+        }
+    }
+
+    /// Where that file comes from, for the tile's tooltip and the error when a file has no sessions.
     pub fn hint(self) -> &'static str {
         match self {
-            Source::Portix => "A file exported from Portix (.json)",
-            Source::SshConfig => "Hosts in ~/.ssh/config, read directly",
-            Source::Csv => "A sheet with name, host, port, username, group and tags columns",
-            Source::Putty => "A registry export of PuTTY sessions (.reg)",
-            Source::MobaXterm => "A MobaXterm sessions export (.mxtsessions or MobaXterm.ini)",
-            Source::SecureCrt => "A SecureCRT settings export (.xml)",
+            Source::Portix => "A file from Export in Portix, on this computer or another (.json).",
+            Source::SshConfig => "Reads ~/.ssh/config directly; without one, pick an OpenSSH config file.",
+            Source::Csv => "A sheet whose first row names the columns: name, host, port, username, group, tags.",
+            Source::Putty => "On Windows, run regedit and export HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions (.reg).",
+            Source::MobaXterm => "In MobaXterm, right-click User sessions and choose Export all sessions (.mxtsessions).",
+            Source::SecureCrt => "In SecureCRT, choose Tools, Export Settings, and save as XML (.xml).",
         }
     }
 

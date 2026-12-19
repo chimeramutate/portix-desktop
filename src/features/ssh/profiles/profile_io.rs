@@ -179,12 +179,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// ~/.ssh/config is read where it is; every other source is a file the user picks.
+    /// ~/.ssh/config is read where it is when there is one; every other source is a file the user picks.
     fn import_profiles(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         self.close_io(window, cx);
-        let picked = (source != Source::SshConfig)
+        let config = backend::home().map(|h| h.join(".ssh").join("config")).filter(|c| c.is_file());
+        let picked = (source != Source::SshConfig || config.is_none())
             .then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(format!("Import from {}", source.label()).into()) }));
-        let config = backend::home().map(|h| h.join(".ssh").join("config"));
         let store_path = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let path = match picked {
@@ -193,15 +193,9 @@ impl Workspace {
                     let Some(path) = paths.into_iter().next() else { return };
                     path
                 }
-                None => match config.filter(|c| c.is_file()) {
+                None => match config {
                     Some(c) => c,
-                    None => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.open_error = Some(("Nothing imported".into(), "There is no ~/.ssh/config on this computer.".into()));
-                            cx.notify();
-                        });
-                        return;
-                    }
+                    None => return,
                 },
             };
             let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -281,7 +275,7 @@ impl Workspace {
     /// click outside closes it.
     pub(crate) fn io_dialog_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let which = self.io_dialog?;
-        let tile = |id: &'static str, mark: (Glyph, u32), label: &'static str, hint: &'static str| {
+        let tile = |id: &'static str, mark: (Glyph, u32), label: &'static str, file: &'static str, hint: &'static str| {
             div()
                 .id(id)
                 .tab_index(0)
@@ -306,16 +300,16 @@ impl Workspace {
                         .hover(|h| h.border_color(rgb(p.accent)))
                         .child(img(glyph(mark.0, mark.1)).size(px(38.))),
                 )
-                .child(div().text_sm().text_center().child(label))
+                .child(div().flex().flex_col().items_center().child(div().text_sm().child(label)).child(div().text_xs().text_color(rgb(p.muted)).child(file)))
         };
         let (title, subtitle, tiles): (&str, String, Vec<_>) = match which {
             IoDialog::Import => (
                 "Import profiles",
-                "Bring in servers from a Portix file or another app. Passwords are never read; sign in once after importing.".into(),
+                "Pick where your servers are; hover a tile to see how to get its file. Passwords are never read: sign in once after importing.".into(),
                 Source::ALL
                     .into_iter()
                     .map(|s| {
-                        tile(s.label(), source_mark(s), s.label(), s.hint())
+                        tile(s.label(), source_mark(s), s.label(), s.file(), s.hint())
                             .on_click(cx.listener(move |this, _, window, cx| this.import_profiles(s, window, cx)))
                             .into_any_element()
                     })
@@ -327,10 +321,10 @@ impl Workspace {
                     "Export profiles",
                     format!("Writes {scope}. Passwords are never in the file."),
                     vec![
-                        tile("export-portix", (Glyph::Description, 0x4ade80), "Portix", "For Portix on another computer (.json)")
+                        tile("export-portix", (Glyph::Description, 0x4ade80), "Portix", ".json", "For Portix on another computer")
                             .on_click(cx.listener(|this, _, window, cx| this.export_profiles(Format::Portix, window, cx)))
                             .into_any_element(),
-                        tile("export-csv", (Glyph::TableChart, 0x86efac), "CSV", "For a spreadsheet or another app")
+                        tile("export-csv", (Glyph::TableChart, 0x86efac), "CSV", ".csv", "For a spreadsheet or another app")
                             .on_click(cx.listener(|this, _, window, cx| this.export_profiles(Format::Csv, window, cx)))
                             .into_any_element(),
                     ],
