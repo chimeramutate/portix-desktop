@@ -201,6 +201,21 @@ impl Workspace {
             .into_any_element(),
         ));
 
+        // Terminal colors: the app's theme, or one of its own for this server.
+        let card = crate::features::ssh::terminals::themes::theme_card;
+        let pick = |name: String| cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let name = name.clone();
+            this.edit_panel(cx, move |p| p.draft.terminal_theme = name)
+        });
+        let follow = card(("profile-theme", 0), &self.theme, "App theme".into(), Some(self.theme.name.into()), draft.terminal_theme.is_empty(), p)
+            .on_click(pick(String::new()));
+        let terminal = section(p, "Terminal", "Background and text colors for this server's terminals.")
+            .child(
+                div().grid().grid_cols(2).gap_2().child(follow).children(self.all_themes().enumerate().map(|(ix, t)| {
+                    card(("profile-theme", ix + 1), &t, t.name.into(), None, draft.terminal_theme == t.name, p).on_click(pick(t.name.into()))
+                })),
+            );
+
         let advanced = div()
             .flex()
             .flex_col()
@@ -366,6 +381,8 @@ impl Workspace {
                         .child(portix_tour::anchor("tour-endpoint", endpoint))
                         .child(rule())
                         .child(portix_tour::anchor("tour-auth", auth))
+                        .child(rule())
+                        .child(terminal)
                         .child(rule())
                         .child(advanced),
                 )

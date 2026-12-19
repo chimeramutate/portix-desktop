@@ -61,6 +61,7 @@ pub fn export(profiles: &[Value], exported_at: &str) -> Value {
                 "color": text(p.get("color")),
                 "startupCommand": text(p.get("startupCommand")),
                 "terminalFontSize": p.get("terminalFontSize").cloned().unwrap_or(json!(14)),
+                "terminalTheme": text(p.get("terminalTheme")),
                 "lastUsedLabel": text(p.get("lastUsedLabel")),
                 "osIconAsset": text(p.get("osIconAsset")),
                 "jumpProfileId": text(p.get("jumpProfileId")),
@@ -116,6 +117,8 @@ fn profile(raw: &Map<String, Value>) -> Option<Map<String, Value>> {
         "color": if COLORS.contains(&color.as_str()) { color } else { "green".into() },
         "startupCommand": text(raw.get("startupCommand")),
         "terminalFontSize": font,
+        // A name looked up among the themes; an unknown one follows the app's theme.
+        "terminalTheme": text(raw.get("terminalTheme")).trim().chars().take(64).collect::<String>(),
         "lastUsedLabel": if label.is_empty() { "recently".into() } else { label },
         "osIconAsset": text(raw.get("osIconAsset")),
         "jumpProfileId": text(raw.get("jumpProfileId")),

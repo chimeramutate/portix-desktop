@@ -388,6 +388,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((saved, list)) => {
                     this.profiles = list;
+                    this.restyle_terminals(cx);
                     this.close_panel(window, cx);
                     this.select_id(&id);
                     if saved == Saved::Recreated {

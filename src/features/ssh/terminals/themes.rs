@@ -1,5 +1,6 @@
 //! Terminal color schemes, as in the Flutter app: a picker of the presets,
 //! each card drawn in its own colors. The choice applies to every terminal
+//! whose profile does not pick its own (`terminalTheme` in profiles.json)
 //! and is saved in settings.json.
 
 use portix_terminal::portix::theme::{PRESETS, Theme};
@@ -27,10 +28,28 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Colors every terminal with `theme`; nothing is saved.
+    /// Makes `theme` the app's: every terminal whose profile names none takes it; nothing is saved.
     pub(crate) fn apply_terminal_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        self.restyle_terminals(cx);
+    }
+
+    /// Built-in themes, then those switched-on extensions add.
+    pub(crate) fn all_themes(&self) -> impl Iterator<Item = Theme> + '_ {
+        PRESETS.iter().copied().chain(self.extensions.themes.iter().copied())
+    }
+
+    /// What `profile_id`'s terminals show: the theme the profile names, or the
+    /// app's when it names none or one that is not installed.
+    pub(crate) fn theme_for(&self, profile_id: &str) -> Theme {
+        let name = self.profiles.iter().find(|p| p.id == profile_id).map_or("", |p| p.terminal_theme.as_str());
+        self.all_themes().find(|t| !name.is_empty() && t.name == name).unwrap_or(self.theme)
+    }
+
+    /// Recolors every open terminal after the app's theme, a profile or the extensions changed.
+    pub(crate) fn restyle_terminals(&mut self, cx: &mut Context<Self>) {
         for s in &self.sessions {
+            let theme = self.theme_for(&s.profile_id);
             s.view.update(cx, |v, cx| v.set_theme(theme, cx));
         }
         cx.notify();
@@ -111,7 +130,7 @@ impl Workspace {
         }
         // Dark and light apart: a light theme is a different decision, not one more row.
         // Built-in themes first, then those switched-on extensions add; ids keep rows apart.
-        let all: Vec<(usize, Theme)> = PRESETS.iter().copied().chain(self.extensions.themes.iter().copied()).enumerate().collect();
+        let all: Vec<(usize, Theme)> = self.all_themes().enumerate().collect();
         let builtin = PRESETS.len();
         let group = |title: &'static str, keep: &dyn Fn(usize, &Theme) -> bool, cx: &mut Context<Self>| {
             let rows = all
@@ -130,6 +149,12 @@ impl Workspace {
         let dark = group("Dark", &|i, t| i < builtin && !t.is_light(), cx);
         let light = group("Light", &|i, t| i < builtin && t.is_light(), cx);
         let from_extensions = group("From extensions", &|i, _| i >= builtin, cx);
+        // The list sets the app's theme; say so when this tab's profile has its own.
+        let own = self.sessions.get(self.active_session).and_then(|s| {
+            let t = self.theme_for(&s.profile_id);
+            self.profiles.iter().any(|p| p.id == s.profile_id && p.terminal_theme == t.name)
+                .then(|| format!("{} uses {} from its profile. This list sets the theme for the others.", s.name, t.name))
+        });
         let close = div()
             .id("theme-close")
             .size(px(22.))
@@ -171,6 +196,7 @@ impl Workspace {
                     .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Terminal theme"))
                     .child(close),
             )
+            .children(own.map(|n| div().px_3().pt_1().text_xs().text_color(rgb(p.muted)).child(n)))
             .child(div().px_3().py_2().child(self.opacity_row(p, cx)))
             .child(div().px_3().pb_2().child(self.log_colors_row(p, cx)))
             .when(cfg!(target_os = "macos"), |d| d.child(div().px_3().pb_2().child(self.option_meta_row(p, cx))))
@@ -237,4 +263,63 @@ fn row(i: usize, t: &Theme, selected: bool, p: &Palette) -> gpui::Stateful<gpui:
         .child(chip)
         .child(div().flex_1().min_w_0().truncate().child(t.name))
         .when(selected, |d| d.child(div().text_color(rgb(p.accent)).font_weight(FontWeight::SEMIBOLD).child("\u{2713}")))
+}
+
+/// A theme as a card: a small terminal drawn in its colors, with its ANSI
+/// colors along the bottom, and the name beside it.
+pub(crate) fn theme_card(id: (&'static str, usize), t: &Theme, name: String, note: Option<String>, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
+    let bar = |w: f32, c: u32| div().h(px(4.)).w(relative(w)).rounded_full().bg(rgb(c));
+    let preview = div()
+        .flex_none()
+        .w(px(72.))
+        .h(px(50.))
+        .relative()
+        .overflow_hidden()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if selected { p.accent } else { p.border }))
+        .bg(rgb(t.background))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .px(px(6.))
+        .pt(px(7.))
+        .child(bar(1., t.foreground))
+        .child(bar(0.7, t.ansi[2]))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .child(bar(0.3, t.ansi[4]))
+                .child(bar(0.25, t.ansi[3]))
+                .child(div().w(px(3.)).h(px(7.)).bg(rgb(t.foreground))),
+        )
+        // Red, green, yellow, blue, magenta, cyan.
+        .child(div().absolute().bottom_0().left_0().right_0().h(px(6.)).flex().children((1..7).map(|ix| div().flex_1().h_full().bg(rgb(t.ansi[ix])))));
+    div()
+        .id(id)
+        .tab_index(0)
+        .min_w_0()
+        .p(px(6.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(if selected { p.accent } else { p.border }))
+        .bg(rgb(p.surface_card))
+        .cursor_pointer()
+        .when(!selected, |d| d.hover(|h| h.bg(rgb(p.selected_soft))))
+        .focus(|f| f.border_color(rgb(p.accent)))
+        .child(preview)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text_sm().text_color(rgb(if selected { p.accent } else { p.text })).child(name))
+                .children(note.map(|n| div().text_xs().text_color(rgb(p.muted)).truncate().child(n))),
+        )
 }
