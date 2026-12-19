@@ -66,7 +66,8 @@ impl Render for Workspace {
         let tunnels_dialog = self.tunnels_dialog(p, cx);
         let tour = self.tour_view(p, window, cx);
         let appearance = self.appearance_view(p, cx);
-        let covered = file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tunnels_dialog.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
+        let io_dialog = self.io_dialog_view(p, cx);
+        let covered = io_dialog.is_some() || file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tunnels_dialog.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -236,6 +237,7 @@ impl Render for Workspace {
             .children(tunnels_dialog)
             .children(tour)
             .children(appearance)
+            .children(io_dialog)
             // Last child, so the overlay covers the whole window.
             .children(self.asking.as_ref().map(|asking| {
                 let (cancel, primary) = session::dialog_keys(asking);

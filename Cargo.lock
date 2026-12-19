@@ -5585,6 +5585,7 @@ dependencies = [
  "portix-terminal",
  "portix-tour",
  "portix-ui",
+ "roxmltree",
  "security-framework",
  "serde",
  "serde_json",

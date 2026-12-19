@@ -142,6 +142,11 @@ pub fn import(text_in: &str, existing: &[Value], now_micros: u128) -> Result<Imp
         o @ Value::Object(_) => vec![o],
         _ => return Err("Not a Portix profile file.".into()),
     };
+    import_raws(raws, existing, now_micros)
+}
+
+/// Checks and adds `raws` (profile objects from any source) against `existing`.
+pub fn import_raws(raws: Vec<Value>, existing: &[Value], now_micros: u128) -> Result<Imported, String> {
     if raws.len() > MAX_PROFILES {
         return Err(format!("The file has {} profiles; Portix imports at most {MAX_PROFILES} at once.", raws.len()));
     }

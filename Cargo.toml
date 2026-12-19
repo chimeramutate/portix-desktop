@@ -17,6 +17,7 @@ default = ["webview"]
 webview = ["dep:wry", "dep:gtk"]
 
 [dependencies]
+roxmltree = "0.20"
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
 portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "dffda9422144182ae185b27a46ccf191b158e81e" }
 # First-run tours.

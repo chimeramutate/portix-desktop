@@ -4,15 +4,46 @@
 
 use std::path::PathBuf;
 
-use portix_ui::{Palette, gpui};
-use gpui::{Context, PathPromptOptions, Window, div, prelude::*, rgb};
+use portix_ui::{self as ui, Palette, gpui};
+use gpui::{AnyElement, Context, FontWeight, PathPromptOptions, Window, div, img, prelude::*, px, rgb};
 
 use crate::features::ssh::connecting::spinner;
 
+use crate::app::actions::DialogCancel;
+use crate::domain::ssh::import_formats::{self, Source};
 use crate::domain::ssh::profile_file::{self, FILE_NAME, MAX_BYTES};
+use crate::ui::icons::{Glyph, glyph};
 use crate::infra::runtime::runtime;
 use crate::infra::ssh::{backend, store};
 use crate::workspace::Workspace;
+
+/// Which dialog is open: where profiles come from, or what file to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoDialog {
+    Import,
+    Export,
+}
+
+/// What Export writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Read back by Portix here or in the Flutter app.
+    Portix,
+    /// A sheet for a spreadsheet or another app.
+    Csv,
+}
+
+/// A tile's mark and its color.
+fn source_mark(s: Source) -> (Glyph, u32) {
+    match s {
+        Source::Portix => (Glyph::Description, 0x4ade80),
+        Source::SshConfig => (Glyph::Folder, 0x7cc4fa),
+        Source::Csv => (Glyph::TableChart, 0x86efac),
+        Source::Putty => (Glyph::Terminal, 0xfbbf24),
+        Source::MobaXterm => (Glyph::Terminal, 0x5eead4),
+        Source::SecureCrt => (Glyph::Lock, 0xa5b4fc),
+    }
+}
 
 fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
@@ -28,6 +59,8 @@ struct Report {
     startup: Vec<String>,
     /// Some imported profile signs in with a password, which the file cannot carry.
     passwords: bool,
+    /// What the source's reader left out, such as PuTTY's .ppk keys.
+    note: Option<&'static str>,
 }
 
 impl Report {
@@ -49,7 +82,11 @@ impl Report {
         if !self.startup.is_empty() {
             notes.push(format!("check the startup command of {} in Edit before connecting", self.startup.join(", ")));
         }
-        if notes.is_empty() { "Agent forwarding is off for every imported profile.".into() } else { capitalize(&notes.join("; ")) + "." }
+        let text = if notes.is_empty() { "Agent forwarding is off for every imported profile.".into() } else { capitalize(&notes.join("; ")) + "." };
+        match self.note {
+            Some(n) => format!("{text} {n}"),
+            None => text,
+        }
     }
 }
 
@@ -58,22 +95,37 @@ fn capitalize(s: &str) -> String {
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
-/// Reads, checks and appends the file at `path`.
-fn import_file(path: PathBuf, store_path: PathBuf) -> Result<(Vec<crate::domain::ssh::profiles::Profile>, Report), String> {
+/// Reads `path` as `source` writes it, checks it and appends what is new.
+fn import_file(path: PathBuf, store_path: PathBuf, source: Source) -> Result<(Vec<crate::domain::ssh::profiles::Profile>, Report), String> {
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if size > MAX_BYTES {
         return Err(format!("{} is {} MB; a profile file is far smaller.", path.display(), size >> 20));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = import_formats::decode(&std::fs::read(&path).map_err(|e| e.to_string())?);
     let existing = store::read_raw(&store_path)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
-    let got = profile_file::import(&text, &existing, now)?;
+    let home = backend::home().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+    let parsed = match source {
+        Source::Portix => None,
+        Source::SshConfig => Some(import_formats::ssh_config(&text, &home)),
+        Source::Csv => Some(import_formats::csv(&text)?),
+        Source::Putty => Some(import_formats::putty_reg(&text)),
+        Source::MobaXterm => Some(import_formats::mobaxterm(&text)),
+        Source::SecureCrt => Some(import_formats::securecrt(&text)?),
+    };
+    let note = parsed.as_ref().and_then(|p| p.note);
+    let got = match parsed {
+        None => profile_file::import(&text, &existing, now)?,
+        Some(p) if p.raws.is_empty() => return Err(format!("No SSH sessions found in {}. {}", path.display(), source.hint())),
+        Some(p) => profile_file::import_raws(p.raws, &existing, now)?,
+    };
     let report = Report {
         added: got.profiles.len(),
         duplicates: got.duplicates,
         invalid: got.invalid,
         passwords: got.profiles.iter().any(|p| p.get("authMethod").and_then(|v| v.as_str()) == Some("password")),
         startup: got.startup,
+        note,
     };
     let list = if got.profiles.is_empty() { store::load_profiles(&store_path)? } else { store::append(&store_path, got.profiles)? };
     Ok((list, report))
@@ -108,18 +160,53 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn import_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_io(&mut self, which: IoDialog, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile_busy.is_some() {
             return;
         }
-        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Import".into()) });
+        if which == IoDialog::Export && self.profiles.is_empty() {
+            self.open_error = Some(("Nothing to export".into(), "There are no profiles yet.".into()));
+            return cx.notify();
+        }
+        self.io_dialog = Some(which);
+        window.focus(&self.dialog_focus);
+        cx.notify();
+    }
+
+    fn close_io(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.io_dialog = None;
+        window.focus(&self.grid_focus);
+        cx.notify();
+    }
+
+    /// ~/.ssh/config is read where it is; every other source is a file the user picks.
+    fn import_profiles(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_io(window, cx);
+        let picked = (source != Source::SshConfig)
+            .then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(format!("Import from {}", source.label()).into()) }));
+        let config = backend::home().map(|h| h.join(".ssh").join("config"));
         let store_path = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let path = match picked {
+                Some(picked) => {
+                    let Ok(Ok(Some(paths))) = picked.await else { return };
+                    let Some(path) = paths.into_iter().next() else { return };
+                    path
+                }
+                None => match config.filter(|c| c.is_file()) {
+                    Some(c) => c,
+                    None => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.open_error = Some(("Nothing imported".into(), "There is no ~/.ssh/config on this computer.".into()));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                },
+            };
             let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             let _ = this.update(cx, |this, cx| this.set_busy(Some(format!("Importing {name}\u{2026}")), cx));
-            let result = runtime().spawn_blocking(move || import_file(path, store_path)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let result = runtime().spawn_blocking(move || import_file(path, store_path, source)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.set_busy(None, cx);
                 match result {
@@ -141,22 +228,20 @@ impl Workspace {
     }
 
     /// The group on screen, or every profile when it is empty.
-    pub(crate) fn export_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profile_busy.is_some() {
-            return;
-        }
+    fn export_profiles(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_io(window, cx);
         let ids: Vec<String> = self.visible().iter().map(|p| p.id.clone()).collect();
-        if self.profiles.is_empty() {
-            self.open_error = Some(("Nothing to export".into(), "There are no profiles yet.".into()));
-            return cx.notify();
-        }
+        let (name, ext) = match format {
+            Format::Portix => (FILE_NAME, "json"),
+            Format::Csv => ("portix-profiles.csv", "csv"),
+        };
         let dir = backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(backend::home).unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&dir, Some(FILE_NAME));
+        let picked = cx.prompt_for_new_path(&dir, Some(name));
         let store_path = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut path))) = picked.await else { return };
-            if path.extension().is_none_or(|e| e != "json") {
-                path.set_extension("json");
+            if path.extension().is_none_or(|e| e != ext) {
+                path.set_extension(ext);
             }
             let file = path.clone();
             let count = if ids.is_empty() { "all profiles".to_owned() } else { plural(ids.len(), "profile") };
@@ -166,7 +251,10 @@ impl Workspace {
                     let all = store::read_raw(&store_path)?;
                     let chosen: Vec<_> =
                         all.into_iter().filter(|p| ids.is_empty() || p.get("id").and_then(|v| v.as_str()).is_some_and(|id| ids.iter().any(|i| i == id))).collect();
-                    store::write_atomic(&path, &profile_file::export(&chosen, &store::utc_now()))?;
+                    match format {
+                        Format::Portix => store::write_atomic(&path, &profile_file::export(&chosen, &store::utc_now()))?,
+                        Format::Csv => store::write_text_atomic(&path, &import_formats::to_csv(&chosen))?,
+                    }
                     Ok::<_, String>(chosen.len())
                 })
                 .await
@@ -188,6 +276,123 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Import: a tile per source. Export: a tile per format. Escape or a
+    /// click outside closes it.
+    pub(crate) fn io_dialog_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let which = self.io_dialog?;
+        let tile = |id: &'static str, mark: (Glyph, u32), label: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .tab_index(0)
+                .w(px(96.))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .tooltip(ui::tooltip(hint.into()))
+                .child(
+                    div()
+                        .size(px(84.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.surface_card))
+                        .hover(|h| h.border_color(rgb(p.accent)))
+                        .child(img(glyph(mark.0, mark.1)).size(px(38.))),
+                )
+                .child(div().text_sm().text_center().child(label))
+        };
+        let (title, subtitle, tiles): (&str, String, Vec<_>) = match which {
+            IoDialog::Import => (
+                "Import profiles",
+                "Bring in servers from a Portix file or another app. Passwords are never read; sign in once after importing.".into(),
+                Source::ALL
+                    .into_iter()
+                    .map(|s| {
+                        tile(s.label(), source_mark(s), s.label(), s.hint())
+                            .on_click(cx.listener(move |this, _, window, cx| this.import_profiles(s, window, cx)))
+                            .into_any_element()
+                    })
+                    .collect(),
+            ),
+            IoDialog::Export => {
+                let scope = if self.visible().len() == self.profiles.len() { "every profile".to_owned() } else { format!("the {} shown", plural(self.visible().len(), "profile")) };
+                (
+                    "Export profiles",
+                    format!("Writes {scope}. Passwords are never in the file."),
+                    vec![
+                        tile("export-portix", (Glyph::Description, 0x4ade80), "Portix", "For Portix on another computer (.json)")
+                            .on_click(cx.listener(|this, _, window, cx| this.export_profiles(Format::Portix, window, cx)))
+                            .into_any_element(),
+                        tile("export-csv", (Glyph::TableChart, 0x86efac), "CSV", "For a spreadsheet or another app")
+                            .on_click(cx.listener(|this, _, window, cx| this.export_profiles(Format::Csv, window, cx)))
+                            .into_any_element(),
+                    ],
+                )
+            }
+        };
+        Some(
+            div()
+                .id("io-overlay")
+                .key_context("Dialog")
+                .track_focus(&self.dialog_focus)
+                .on_action(cx.listener(|this, _: &DialogCancel, window, cx| this.close_io(window, cx)))
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ui::alpha(0x000000, 0.6))
+                .on_click(cx.listener(|this, _, window, cx| this.close_io(window, cx)))
+                .child(
+                    div()
+                        .id("io-dialog")
+                        .w(px(720.))
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.surface))
+                        .text_color(rgb(p.text))
+                        .shadow_lg()
+                        // A click on the dialog itself is not a click outside it.
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_sm().text_color(rgb(p.muted)).child(subtitle))
+                        .child(div().py_2().flex().flex_wrap().justify_center().gap_4().children(tiles))
+                        .child(
+                            div().flex().justify_end().child(
+                                div()
+                                    .id("io-cancel")
+                                    .tab_index(0)
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .hover(|h| h.bg(rgb(p.surface_card)))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_io(window, cx))),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +406,7 @@ mod tests {
         std::fs::write(&store_path, r#"[{"id":"a","name":"web","host":"web","username":"u"}]"#).unwrap();
         let file = d.join("in.json");
         std::fs::write(&file, r#"[{"name":"web","host":"web","username":"u"},{"name":"db","host":"db","startupCommand":"uptime"}]"#).unwrap();
-        let (list, report) = import_file(file, store_path.clone()).unwrap();
+        let (list, report) = import_file(file, store_path.clone(), Source::Portix).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(report.title(), "Imported 1 profile");
         let text = report.detail();
