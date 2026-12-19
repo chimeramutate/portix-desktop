@@ -77,6 +77,15 @@ impl Type {
         }
     }
 
+    pub fn glyph(self) -> crate::ui::icons::Glyph {
+        use crate::ui::icons::Glyph;
+        match self {
+            Type::Ssh => Glyph::Dns,
+            Type::S3 => Glyph::S3,
+            Type::WebDav => Glyph::WebDav,
+        }
+    }
+
     fn of(kind: Option<&Kind>) -> Type {
         match kind {
             None => Type::Ssh,

@@ -51,8 +51,8 @@ const PROFILES: [Row; 2] = [
 
 const NEW: [Row; 3] = [
     (Item::New(Type::Ssh), Glyph::Dns, "SSH server", if cfg!(target_os = "macos") { "\u{2318}N" } else { "Ctrl+N" }),
-    (Item::New(Type::S3), Glyph::Cloud, "S3 storage", ""),
-    (Item::New(Type::WebDav), Glyph::Folder, "WebDAV", ""),
+    (Item::New(Type::S3), Glyph::S3, "S3 storage", ""),
+    (Item::New(Type::WebDav), Glyph::WebDav, "WebDAV", ""),
 ];
 
 fn items(target: &MenuFor) -> &'static [Row] {

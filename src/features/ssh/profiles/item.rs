@@ -41,13 +41,19 @@ pub fn row_columns(width: f32) -> (bool, bool) {
     (width >= 620., width >= 830.)
 }
 
-/// Stands in for an OS logo on a storage connection's card.
-const CLOUD: &str = "portix:cloud";
+/// Stand in for an OS logo on a storage connection's card.
+const S3_ICON: &str = "portix:s3";
+const WEBDAV_ICON: &str = "portix:webdav";
 
 /// Flutter's ProfileOsIcon: the OS logo on a tile, or the colored server icon;
-/// a cloud in the profile's color for a storage connection.
+/// the S3 or WebDAV mark in the profile's color for a storage connection.
 fn profile_icon(p: &Palette, asset: &str, color: u32, size: f32) -> gpui::AnyElement {
-    if asset == CLOUD {
+    let mark = match asset {
+        S3_ICON => Some(Glyph::S3),
+        WEBDAV_ICON => Some(Glyph::WebDav),
+        _ => None,
+    };
+    if let Some(mark) = mark {
         return div()
             .size(px(size))
             .flex_none()
@@ -58,7 +64,7 @@ fn profile_icon(p: &Palette, asset: &str, color: u32, size: f32) -> gpui::AnyEle
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.surface_card))
-            .child(img(glyph(Glyph::Cloud, color)).size(px(size * 0.62)))
+            .child(img(glyph(mark, color)).size(px(size * 0.62)))
             .into_any_element();
     }
     match os_logo(asset) {
@@ -167,7 +173,11 @@ impl Workspace {
             name,
             group,
             color,
-            os_icon: if profile.storage.is_some() { CLOUD.into() } else { profile.os_icon_asset.clone() },
+            os_icon: match &profile.storage {
+                Some(crate::domain::storage::Kind::S3 { .. }) => S3_ICON.into(),
+                Some(crate::domain::storage::Kind::WebDav { .. }) => WEBDAV_ICON.into(),
+                None => profile.os_icon_asset.clone(),
+            },
             via,
             tags: profile.tags.iter().take(2).cloned().collect(),
             auth,

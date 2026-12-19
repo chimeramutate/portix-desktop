@@ -300,6 +300,8 @@ pub(super) fn pane_view(tab: &FilesTab, remote: bool, progress: Option<gpui::Div
                     if event.click_count() == 2 {
                         return this.open_file(id, remote, entry.clone(), None, false, window, cx);
                     }
+                    // Enter then opens the row, not whatever text field had the keys.
+                    window.focus(&this.files_focus);
                     if let Some(pane) = this.pane_mut(id, remote) {
                         select(&mut pane.selected, &entry, event.modifiers().platform);
                         cx.notify();

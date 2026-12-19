@@ -306,7 +306,15 @@ impl Workspace {
             });
 
         // Picked from New profile's menu; fixed from then on.
-        let type_field = div().text_sm().py(px(7.)).child(panel.kind.label()).into_any_element();
+        let type_field = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .py(px(7.))
+            .child(gpui::img(crate::ui::icons::glyph(panel.kind.glyph(), p.accent)).size(px(18.)).flex_none())
+            .child(panel.kind.label())
+            .into_any_element();
         let type_row = field(p, "Type", type_field);
 
         let secret_input = |label: &'static str, cx: &mut Context<Self>| {

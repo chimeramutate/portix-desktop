@@ -570,8 +570,12 @@ impl Workspace {
 
     pub(crate) fn files_view(&self, tab: &FilesTab, p: &'static Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let id = tab.id;
         div()
+            .key_context("FilesView")
             .track_focus(&self.files_focus)
+            // Enter opens the selected row, as the menu's Open does.
+            .on_action(cx.listener(move |this, _: &crate::app::actions::Open, window, cx| this.open_selected_row(id, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -585,8 +589,9 @@ impl Workspace {
                     .child(div().w(px(1.)).bg(rgb(p.border)))
                     .child(portix_tour::anchor("tour-files-remote", pane_view(tab, true, self.reconnect_progress(crate::features::ssh::connecting::Place::Files(tab.id), p, cx), p, now, cx)).flex_1().min_w_0().flex()),
             )
-            .child(portix_tour::anchor("tour-files-actions", actions_row(tab, p, cx)))
+            // The queue opens above the actions, so their buttons stay put when it comes and goes.
             .when(!self.queue.jobs.is_empty(), |d| d.child(self.queue_panel(p, cx)))
+            .child(portix_tour::anchor("tour-files-actions", actions_row(tab, p, cx)))
             .children(self.file_menu_view(tab, p, cx))
             .into_any_element()
     }
