@@ -4,6 +4,7 @@ use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable, FontWeight, div, prelude::*, px, rgb};
 
 use super::{Row, Status};
+use crate::features::ssh::connecting::{Place, Stage, spinner};
 use crate::domain::tunnels::{KINDS, Kind, Rule, SERVICES, default_name, preferred_listen};
 use crate::app::actions::{DialogCancel, DialogConfirm};
 use crate::ui::dialogs;
@@ -64,17 +65,26 @@ impl Workspace {
         let server = profile_for(&r.profile_id, &self.profiles).map_or_else(|| "a deleted profile".to_owned(), |pr| pr.name.clone());
         // While running, the port it really got; else the one it will try first.
         let at = match &row.status {
-            Status::Running { port, .. } => *port,
-            _ => preferred_listen(r),
+            Status::Running { port, .. } => port.to_string(),
+            // An automatic port may yet be swapped for a free one.
+            _ if r.listen_port == 0 && r.kind.listens_here() => format!("{} (auto)", preferred_listen(r)),
+            _ => preferred_listen(r).to_string(),
         };
         let route = match r.kind {
             Kind::Local => format!("Local \u{b7} 127.0.0.1:{at} \u{2192} {}:{} via {server}", r.host, r.service_port),
             Kind::Remote => format!("Remote \u{b7} {server} localhost:{at} \u{2192} {}:{} on this computer", r.host, r.service_port),
             Kind::Dynamic => format!("Dynamic \u{b7} SOCKS proxy at 127.0.0.1:{at} via {server}"),
         };
+        // What a start is doing: a dialog may be waiting for an answer, or it may be queued.
+        let starting = match self.connects.at(Place::Tunnel(key)).map(|c| c.stage) {
+            Some(Stage::Credentials) => "Reading saved credentials\u{2026}",
+            Some(Stage::Connecting) => "Connecting\u{2026}",
+            Some(Stage::Waiting) => "Waiting for your answer\u{2026}",
+            None => "Waiting for another connect to this server\u{2026}",
+        };
         let (dot, label) = match &row.status {
             Status::Stopped => (p.muted, "Stopped".to_owned()),
-            Status::Starting => (p.accent, "Starting\u{2026}".to_owned()),
+            Status::Starting => (p.accent, starting.to_owned()),
             Status::Running { .. } => (p.green, "Running".to_owned()),
             Status::Failed(e) => (p.danger, e.clone()),
         };
@@ -94,7 +104,7 @@ impl Workspace {
                     }))
                     .child(small_button(p, ("tunnel-stop", ix), "Stop").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_tunnel(key, cx))))
             }
-            Status::Starting => actions,
+            Status::Starting => actions.child(small_button(p, ("tunnel-cancel", ix), "Cancel").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.cancel_tunnel(key, window, cx)))),
             _ => actions.child(button(p, ("tunnel-start", ix), "Start", true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.start_tunnel(key, window, cx)))),
         };
         // Changed only while stopped, and never while tunnels.json cannot be read.
@@ -132,7 +142,11 @@ impl Workspace {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(dot)))
+                            .child(if row.status == Status::Starting {
+                                spinner("tunnel-spinner", 10., p.accent).into_any_element()
+                            } else {
+                                div().flex_none().size(px(7.)).rounded_full().bg(rgb(dot)).into_any_element()
+                            })
                             .child(div().min_w_0().truncate().text_color(rgb(if matches!(row.status, Status::Failed(_)) { p.danger } else { p.muted })).child(label)),
                     ),
             )
