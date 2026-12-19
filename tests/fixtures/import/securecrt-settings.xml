@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<VanDyke version="3.0">
+  <key name="Sessions">
+    <key name="Default">
+      <string name="Hostname"></string>
+    </key>
+    <key name="Production">
+      <key name="billing">
+        <string name="Hostname">billing.crt.example</string>
+        <dword name="[SSH2] Port">2201</dword>
+        <string name="Protocol Name">SSH2</string>
+        <string name="Username">ops</string>
+      </key>
+    </key>
+    <key name="switch">
+      <string name="Hostname">10.0.0.1</string>
+      <string name="Protocol Name">Telnet</string>
+    </key>
+  </key>
+</VanDyke>

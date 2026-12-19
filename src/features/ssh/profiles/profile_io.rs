@@ -407,4 +407,39 @@ mod tests {
         assert!(text.starts_with("1 profile already here") && text.contains("startup command of db"), "{text}");
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    /// Each sample in tests/fixtures/import, read from disk as the Import dialog
+    /// reads it, into an empty profiles.json: names, groups, ports and users as
+    /// the other app had them, and nothing secret written.
+    #[test]
+    fn every_sample_file_imports() {
+        let samples: [(&str, Source, &[(&str, &str, u32, &str, &str)], Option<&str>); 6] = [
+            ("portix-profile.json", Source::Portix, &[("web (Portix)", "web.portix.example", 22, "deploy", "Portix"), ("db (Portix)", "db.portix.example", 5022, "postgres", "Portix")], None),
+            ("ssh_config", Source::SshConfig, &[("gateway", "gw.sshconfig.example", 2201, "ops", "SSH config"), ("app-1", "10.20.0.11", 22, "deploy", "SSH config")], None),
+            ("servers.csv", Source::Csv, &[("api, primary", "api.csv.example", 22, "ubuntu", "CSV"), ("cache", "cache.csv.example", 6022, "redis", "CSV")], None),
+            ("putty-sessions.reg", Source::Putty, &[("Build Server", "build.putty.example", 22, "builder", "PuTTY")], Some(".ppk")),
+            ("mobaxterm.mxtsessions", Source::MobaXterm, &[("mail (admin)", "mail.moba.example", 22, "admin", "MobaXterm"), ("acme-web", "web.acme.moba.example", 2222, "www", "Clients / Acme")], None),
+            ("securecrt-settings.xml", Source::SecureCrt, &[("billing", "billing.crt.example", 2201, "ops", "Production")], None),
+        ];
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import");
+        for (file, source, want, note) in samples {
+            let d = std::env::temp_dir().join(format!("portix-import-{}-{file}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let store_path = d.join("profiles.json");
+            std::fs::write(&store_path, "[]").unwrap();
+            let (list, report) = import_file(fixtures.join(file), store_path.clone(), source).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let got: Vec<_> = list.iter().map(|p| (p.name.as_str(), p.host.as_str(), p.port.unwrap_or(22), p.username.as_str(), p.group.as_str())).collect();
+            assert_eq!(got, want, "{file}");
+            assert_eq!(report.added, want.len(), "{file}");
+            assert_eq!(note.is_some(), report.detail().contains(note.unwrap_or("\u{0}")), "{file}: {}", report.detail());
+            let saved = std::fs::read_to_string(&store_path).unwrap();
+            assert!(!saved.contains("never-read") && !saved.contains("\"forwardAgent\": true"), "{file}");
+            if source == Source::SshConfig {
+                assert_eq!(list[1].jump_profile_id.as_deref(), Some(list[0].id.as_str()));
+                assert!(list[1].credential_label.ends_with("/.ssh/id_ed25519"));
+            }
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
 }

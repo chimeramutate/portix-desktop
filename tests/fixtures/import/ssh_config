@@ -1,0 +1,14 @@
+# OpenSSH client config: pick it from the ~/.ssh tile when there is no ~/.ssh/config.
+Host *
+  ServerAliveInterval 30
+
+Host gateway
+  HostName gw.sshconfig.example
+  User ops
+  Port 2201
+
+Host app-1
+  HostName 10.20.0.11
+  User deploy
+  ProxyJump gateway
+  IdentityFile ~/.ssh/id_ed25519

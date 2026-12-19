@@ -1,0 +1,9 @@
+{
+  "schema": "portix.ssh_profiles",
+  "version": 1,
+  "exportedAt": "2026-12-19T10:00:00Z",
+  "profiles": [
+    {"id": "p-web", "name": "web (Portix)", "host": "web.portix.example", "port": 22, "username": "deploy", "group": "Portix", "tags": ["web"], "authMethod": "sshKey", "credentialLabel": ""},
+    {"id": "p-db", "name": "db (Portix)", "host": "db.portix.example", "port": 5022, "username": "postgres", "group": "Portix", "tags": [], "authMethod": "password", "credentialLabel": ""}
+  ]
+}
