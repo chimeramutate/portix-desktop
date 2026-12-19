@@ -201,20 +201,55 @@ impl Workspace {
             .into_any_element(),
         ));
 
-        // Terminal colors: the app's theme, or one of its own for this server.
-        let card = crate::features::ssh::terminals::themes::theme_card;
-        let pick = |name: String| cx.listener(move |this, _: &ClickEvent, _, cx| {
-            let name = name.clone();
-            this.edit_panel(cx, move |p| p.draft.terminal_theme = name)
+        // Terminal colors: the theme in use, a click away from the list of all.
+        let row = crate::features::ssh::terminals::themes::theme_row;
+        let chosen = self.all_themes().find(|t| t.name == draft.terminal_theme);
+        let current = match chosen {
+            Some(t) => row(("profile-theme", 0), &t, t.name.into(), Some("Change".into()), false, p),
+            None => row(("profile-theme", 0), &self.theme, "App theme".into(), Some(format!("{} \u{b7} Change", self.theme.name)), false, p),
+        }
+        .border_1()
+        .border_color(rgb(p.border))
+        .child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::ArrowRight, p.muted)).size(px(18.)).flex_none())
+        .on_click(cx.listener(|this, _, _, cx| this.edit_panel(cx, |p| p.theme_list = true)));
+        let terminal = section(p, "Terminal", "Background and text colors for this server's terminals.").child(current);
+        let theme_list = panel.theme_list.then(|| {
+            let pick = |name: String| cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let name = name.clone();
+                this.edit_panel(cx, move |p| {
+                    p.draft.terminal_theme = name;
+                    p.theme_list = false;
+                })
+            });
+            let back = div()
+                .id("theme-list-back")
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .gap_2()
+                .pb_2()
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .rounded(px(6.))
+                .focus(|f| f.bg(rgb(p.surface_dark)))
+                .child(gpui::img(crate::ui::icons::glyph(crate::ui::icons::Glyph::ArrowBack, p.text)).size(px(18.)))
+                .child("Terminal theme")
+                .on_click(cx.listener(|this, _, _, cx| this.edit_panel(cx, |p| p.theme_list = false)));
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(back)
+                .child(
+                    row(("profile-theme", 0), &self.theme, "App theme".into(), Some(format!("{}, changes with the footer picker", self.theme.name)), draft.terminal_theme.is_empty(), p)
+                        .on_click(pick(String::new())),
+                )
+                .children(self.all_themes().enumerate().map(|(ix, t)| {
+                    let note = if t.is_light() { "Light" } else { "Dark" };
+                    row(("profile-theme", ix + 1), &t, t.name.into(), Some(note.into()), draft.terminal_theme == t.name, p).on_click(pick(t.name.into()))
+                }))
         });
-        let follow = card(("profile-theme", 0), &self.theme, "App theme".into(), Some(self.theme.name.into()), draft.terminal_theme.is_empty(), p)
-            .on_click(pick(String::new()));
-        let terminal = section(p, "Terminal", "Background and text colors for this server's terminals.")
-            .child(
-                div().grid().grid_cols(2).gap_2().child(follow).children(self.all_themes().enumerate().map(|(ix, t)| {
-                    card(("profile-theme", ix + 1), &t, t.name.into(), None, draft.terminal_theme == t.name, p).on_click(pick(t.name.into()))
-                })),
-            );
 
         let advanced = div()
             .flex()
@@ -368,7 +403,8 @@ impl Workspace {
                 .children(bar)
                 .child(
                     div()
-                        .id("profile-panel-scroll")
+                        // Its own scroll position, so the list opens at the top and the form keeps its place.
+                        .id(if theme_list.is_some() { "profile-theme-scroll" } else { "profile-panel-scroll" })
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
@@ -376,15 +412,19 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(portix_tour::anchor("tour-identity", identity))
-                        .child(rule())
-                        .child(portix_tour::anchor("tour-endpoint", endpoint))
-                        .child(rule())
-                        .child(portix_tour::anchor("tour-auth", auth))
-                        .child(rule())
-                        .child(terminal)
-                        .child(rule())
-                        .child(advanced),
+                        .map(|d| match theme_list {
+                            Some(list) => d.child(list),
+                            None => d
+                                .child(portix_tour::anchor("tour-identity", identity))
+                                .child(rule())
+                                .child(portix_tour::anchor("tour-endpoint", endpoint))
+                                .child(rule())
+                                .child(portix_tour::anchor("tour-auth", auth))
+                                .child(rule())
+                                .child(terminal)
+                                .child(rule())
+                                .child(advanced),
+                        }),
                 )
                 .children(panel.notice.clone().map(|n| div().px_4().py_2().text_sm().text_color(rgb(p.text)).child(n)))
                 .child(footer),

@@ -88,6 +88,8 @@ pub struct ProfilePanel {
     pub notice: Option<String>,
     pub busy: bool,
     pub advanced: bool,
+    /// The terminal theme list is showing in place of the form.
+    pub theme_list: bool,
     /// `list_keypairs(~/.ssh)`, filled off-thread after opening.
     pub keypairs: Vec<String>,
     _observe: Vec<Subscription>,
@@ -288,6 +290,7 @@ impl Workspace {
             notice,
             busy: false,
             advanced: false,
+            theme_list: false,
             keypairs: Vec::new(),
             _observe: observe,
         });
@@ -330,7 +333,7 @@ impl Workspace {
     /// Escape: closes an open dropdown or bar first, then the panel.
     fn panel_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.panel else { return };
-        if panel.open_dropdown.take().is_some() || panel.confirm.take().is_some() {
+        if panel.open_dropdown.take().is_some() || panel.confirm.take().is_some() || std::mem::take(&mut panel.theme_list) {
             return cx.notify();
         }
         self.request_close_panel(window, cx);

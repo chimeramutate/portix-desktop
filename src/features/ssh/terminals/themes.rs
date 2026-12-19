@@ -136,7 +136,7 @@ impl Workspace {
             let rows = all
                 .iter()
                 .filter(|(i, t)| keep(*i, t))
-                .map(|&(i, t)| row(i, &t, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx))))
+                .map(|&(i, t)| theme_row(("theme", i), &t, t.name.into(), None, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx))))
                 .collect::<Vec<_>>();
             (!rows.is_empty()).then(|| {
                 div()
@@ -229,50 +229,15 @@ impl Workspace {
     }
 }
 
-/// One theme as a row: a chip in its own background with its colors, its name, and a check when chosen.
-fn row(i: usize, t: &Theme, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
-    let chip = div()
-        .flex_none()
-        .w(px(58.))
-        .h(px(20.))
-        .px(px(5.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(rgb(p.border))
-        .bg(rgb(t.background))
-        // Red, green, yellow, blue, magenta, cyan: what a listing and a log show most.
-        .children((1..7).map(|ix| div().size(px(6.)).rounded_full().bg(rgb(t.ansi[ix]))));
-    div()
-        .id(("theme", i))
-        .tab_index(0)
-        .h(px(32.))
-        .px_2()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_3()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .text_sm()
-        .when(selected, |d| d.bg(rgb(p.selected)))
-        .when(!selected, |d| d.hover(|h| h.bg(rgb(p.selected_soft))))
-        .focus(|f| f.bg(rgb(p.selected)))
-        .child(chip)
-        .child(div().flex_1().min_w_0().truncate().child(t.name))
-        .when(selected, |d| d.child(div().text_color(rgb(p.accent)).font_weight(FontWeight::SEMIBOLD).child("\u{2713}")))
-}
-
-/// A theme as a card: a small terminal drawn in its colors, with its ANSI
-/// colors along the bottom, and the name beside it.
-pub(crate) fn theme_card(id: (&'static str, usize), t: &Theme, name: String, note: Option<String>, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
+/// A theme as a list row, as in a theme gallery: a small terminal drawn in
+/// its colors with its ANSI colors along the bottom, the name beside it, and
+/// a note under the name.
+pub(crate) fn theme_row(id: (&'static str, usize), t: &Theme, name: String, note: Option<String>, selected: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
     let bar = |w: f32, c: u32| div().h(px(4.)).w(relative(w)).rounded_full().bg(rgb(c));
     let preview = div()
         .flex_none()
-        .w(px(72.))
-        .h(px(50.))
+        .w(px(68.))
+        .h(px(46.))
         .relative()
         .overflow_hidden()
         .rounded(px(6.))
@@ -296,22 +261,20 @@ pub(crate) fn theme_card(id: (&'static str, usize), t: &Theme, name: String, not
                 .child(div().w(px(3.)).h(px(7.)).bg(rgb(t.foreground))),
         )
         // Red, green, yellow, blue, magenta, cyan.
-        .child(div().absolute().bottom_0().left_0().right_0().h(px(6.)).flex().children((1..7).map(|ix| div().flex_1().h_full().bg(rgb(t.ansi[ix])))));
+        .child(div().absolute().bottom_0().left_0().right_0().h(px(5.)).flex().children((1..7).map(|ix| div().flex_1().h_full().bg(rgb(t.ansi[ix])))));
     div()
         .id(id)
         .tab_index(0)
-        .min_w_0()
+        .flex_none()
         .p(px(6.))
         .flex()
         .items_center()
-        .gap_2()
+        .gap_3()
         .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(if selected { p.accent } else { p.border }))
-        .bg(rgb(p.surface_card))
         .cursor_pointer()
+        .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|h| h.bg(rgb(p.selected_soft))))
-        .focus(|f| f.border_color(rgb(p.accent)))
+        .focus(|f| f.bg(rgb(p.selected)))
         .child(preview)
         .child(
             div()
@@ -319,7 +282,8 @@ pub(crate) fn theme_card(id: (&'static str, usize), t: &Theme, name: String, not
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().text_sm().text_color(rgb(if selected { p.accent } else { p.text })).child(name))
+                .gap(px(2.))
+                .child(div().text_sm().truncate().text_color(rgb(if selected { p.accent } else { p.text })).child(name))
                 .children(note.map(|n| div().text_xs().text_color(rgb(p.muted)).truncate().child(n))),
         )
 }
