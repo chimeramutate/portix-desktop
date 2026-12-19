@@ -138,6 +138,8 @@ pub struct Workspace {
     /// Colors of every terminal, from settings.json.
     pub(crate) theme: Theme,
     pub(crate) theme_picker: bool,
+    /// The Import or Export dialog is open: where profiles come from, or what file to write.
+    pub(crate) io_dialog: Option<crate::features::ssh::profiles::profile_io::IoDialog>,
     /// Terminal background opacity; below 1 the window blurs what is behind it.
     pub(crate) opacity: f32,
     pub(crate) slider: opacity::Slider,
@@ -350,6 +352,7 @@ impl Workspace {
             tour_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             appearance_open: false,
+            io_dialog: None,
             appearance_focus: cx.focus_handle(),
             tour_return: None,
             connect_failed: None,

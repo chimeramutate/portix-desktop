@@ -1,0 +1,10 @@
+[Bookmarks]
+SubRep=
+ImgNum=42
+mail (admin)= #109#0%mail.moba.example%22%admin%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%0%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%1%-1#0# #-1
+desktop= #91#4%win.moba.example%3389%admin%0%-1%-1
+
+[Bookmarks_1]
+SubRep=Clients\Acme
+ImgNum=41
+acme-web= #109#0%web.acme.moba.example%2222%www%%-1%-1

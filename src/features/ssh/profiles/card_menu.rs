@@ -80,8 +80,8 @@ impl Workspace {
             Some(Item::Edit) => self.request_target(Target::Edit(id), window, cx),
             Some(Item::Duplicate) => self.request_target(Target::Copy(id), window, cx),
             Some(Item::Delete) => self.request_delete(id, window, cx),
-            Some(Item::Import) => self.import_profiles(window, cx),
-            Some(Item::Export) => self.export_profiles(window, cx),
+            Some(Item::Import) => self.open_io(super::profile_io::IoDialog::Import, window, cx),
+            Some(Item::Export) => self.open_io(super::profile_io::IoDialog::Export, window, cx),
             None => {}
         }
     }

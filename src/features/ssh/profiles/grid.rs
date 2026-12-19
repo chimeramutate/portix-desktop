@@ -85,7 +85,7 @@ impl Workspace {
                     p,
                     "No SSH profiles yet",
                     format!(
-                        "Add one with New profile, or bring in a file from another Portix with Import / Export. They are saved to {}.",
+                        "Add one with New profile, or bring them in from Portix, ~/.ssh, CSV, PuTTY, MobaXterm or SecureCRT with Import / Export. They are saved to {}.",
                         self.store.display()
                     ),
                 ))
