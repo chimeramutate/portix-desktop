@@ -3,7 +3,8 @@
 //! and a host key nobody trusted yet is handed to the UI to ask about.
 //! The profiles themselves are only read.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 #[cfg(not(test))]
 use std::time::Duration;
 
@@ -57,22 +58,54 @@ fn said(e: &anyhow::Error, profile: &SshProfile) -> String {
 }
 
 /// Runs `command args` on the server `profile` reaches, Portix's own way.
-#[cfg_attr(test, allow(unused_variables))]
 pub fn run(profile: SshProfile, command: &str, args: &[String]) -> Result<String, String> {
     if crate::infra::ssh::backend::on() {
         return Err(format!("Extensions do not connect to servers in demo mode, so {command} did not run."));
     }
-    let line = command_line(command, args);
-    #[cfg(test)]
-    return test_server(&line);
-    #[cfg(not(test))]
-    {
-        let ran = crate::infra::runtime::runtime().block_on(async { tokio::time::timeout(TIMEOUT, portix_ssh::api::ssh::exec_on_profile(profile.clone(), line, None)).await });
-        match ran {
-            Ok(r) => r.map_err(|e| said(&e, &profile)),
-            Err(_) => Err(format!("The server did not answer within {} s.", TIMEOUT.as_secs())),
-        }
+    if !quoting_holds(&profile).map_err(|e| said(&e, &profile))? {
+        return Err(format!("{command} did not run: this server's shell is not sh, bash, zsh or fish, so Portix cannot hand it an extension's arguments safely."));
     }
+    exec(&profile, command_line(command, args)).map_err(|e| said(&e, &profile))
+}
+
+/// An argument cmd.exe or PowerShell would act on (`&`, `|`, `;`, `%y%`,
+/// backticks) but a POSIX shell, quoted by `command_line`, echoes as is.
+const PROBE: &str = "it's &|;$x%y%^\"z\"`w`";
+
+/// Each server's verdict, asked once per profile.
+// ponytail: kept until quit, so a server whose shell changes meanwhile is asked again only after a restart.
+static POSIX: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+
+/// Whether the server's shell takes `command_line`'s quoting as plain text:
+/// it is asked to echo `PROBE`. Only an echo that comes back whole says yes;
+/// a command that failed on the server says no, a connection that failed is the error.
+fn quoting_holds(profile: &SshProfile) -> anyhow::Result<bool> {
+    let key = format!("{profile:?}");
+    if let Some(&ok) = POSIX.lock().unwrap().get(&key) {
+        return Ok(ok);
+    }
+    let ok = match exec(profile, command_line("echo", &[PROBE.to_owned()])) {
+        Ok(out) => echoed(&out),
+        Err(e) if matches!(e.downcast_ref::<PortixError>(), Some(PortixError::InvalidRequest(m)) if m.starts_with("remote command exited")) => false,
+        Err(e) => return Err(e),
+    };
+    POSIX.lock().unwrap().insert(key, ok);
+    Ok(ok)
+}
+
+fn echoed(out: &str) -> bool {
+    out.trim_end_matches(['\r', '\n']) == PROBE
+}
+
+#[cfg(not(test))]
+fn exec(profile: &SshProfile, line: String) -> anyhow::Result<String> {
+    let ran = crate::infra::runtime::runtime().block_on(async { tokio::time::timeout(TIMEOUT, portix_ssh::api::ssh::exec_on_profile(profile.clone(), line, None)).await });
+    ran.unwrap_or_else(|_| Err(anyhow::anyhow!("The server did not answer within {} s.", TIMEOUT.as_secs())))
+}
+
+#[cfg(test)]
+fn exec(_: &SshProfile, line: String) -> anyhow::Result<String> {
+    test_server(&line).map_err(|e| PortixError::InvalidRequest(format!("remote command exited with 1: {e}")).into())
 }
 
 /// Tests run the command line with this computer's `sh` in place of a
@@ -92,6 +125,15 @@ mod tests {
     fn arguments_reach_the_server_as_plain_text() {
         let args: Vec<String> = ["a b", "it's", "$(id)", "`x`;rm -rf ~", "--context=prod"].iter().map(|s| s.to_string()).collect();
         assert_eq!(test_server(&command_line("printf '%s|'", &args)).unwrap(), "a b|it's|$(id)|`x`;rm -rf ~|--context=prod|");
+    }
+
+    #[test]
+    fn only_a_posix_shell_gets_an_extension_s_arguments() {
+        assert!(echoed(&test_server(&command_line("echo", &[PROBE.to_owned()])).unwrap()), "sh echoes the probe whole");
+        // cmd.exe runs `echo 'it'\''s ` and then fails on `|`; PowerShell keeps the quotes.
+        assert!(!echoed("'it'\\''s \r\n"));
+        assert!(!echoed("it'\\''s &|;$x%y%^\"z\"`w`\r\n"));
+        assert!(quoting_holds(&profile("h", "u")).unwrap());
     }
 
     fn profile(host: &str, user: &str) -> SshProfile {

@@ -119,6 +119,9 @@ impl Workspace {
             let opened = runtime()
                 .spawn(async move {
                     let local = if remote {
+                        if crate::infra::storage::is_store(&sftp_id) && !crate::domain::storage::safe_entry_name(&file.name) {
+                            return Err("The storage server sent a file name Portix cannot safely open.".into());
+                        }
                         let dir = open_copies::new_dir(&open_copies::root()).map_err(|e| e.to_string())?;
                         // The engine already refuses listed names with a slash or "..".
                         let local = dir.join(&file.name);

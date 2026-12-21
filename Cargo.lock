@@ -5597,6 +5597,7 @@ dependencies = [
  "toml 0.8.23",
  "tungstenite",
  "ureq",
+ "url",
  "wasmtime",
  "wasmtime-wasi",
  "webpki-roots 1.0.12",

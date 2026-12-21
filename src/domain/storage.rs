@@ -160,6 +160,13 @@ pub fn trim_path(path: &str) -> &str {
     path.trim_matches('/')
 }
 
+/// One remote entry name that can safely become a single local path component.
+/// Backslashes and drive separators are rejected on every platform so the
+/// same storage listing stays safe when copied on Windows.
+pub fn safe_entry_name(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', '\0', ':'])
+}
+
 /// `/bucket/key/…` split for an S3 connection: with a fixed bucket every path
 /// is a key in it; without one the first part names the bucket.
 pub fn s3_locate<'a>(fixed_bucket: &'a str, path: &'a str) -> (&'a str, &'a str) {
@@ -173,6 +180,14 @@ pub fn s3_locate<'a>(fixed_bucket: &'a str, path: &'a str) -> (&'a str, &'a str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_entry_names_are_refused() {
+        assert!(safe_entry_name("report.pdf"));
+        for bad in ["", ".", "..", "a/b", "..\\..\\Startup\\x.bat", "C:x.dll", "x\0y"] {
+            assert!(!safe_entry_name(bad), "{bad:?}");
+        }
+    }
 
     fn s3(endpoint: &str) -> Conn {
         Conn { id: "a".into(), name: "Backups".into(), group: String::new(), color: String::new(), tags: Vec::new(), kind: Kind::S3 { endpoint: endpoint.into(), region: "us-east-1".into(), bucket: String::new(), access_key_id: "AK".into(), path_style: true } }

@@ -95,7 +95,8 @@ fn download(asset: &Asset) -> Result<Vec<u8>, String> {
     let response = ureq::get(&asset.browser_download_url).header("User-Agent", "Portix").call().map_err(|e| why(&e))?;
     let mut bytes = Vec::new();
     response.into_body().into_reader().take(asset.size + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    let sha_ok = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).is_none_or(|want| portix_extension::package::sha256(&bytes) == want);
+    // No digest, no install: a size alone does not say the file is the release's.
+    let sha_ok = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).is_some_and(|want| portix_extension::package::sha256(&bytes) == want);
     if bytes.len() as u64 != asset.size || !sha_ok {
         return Err(format!("The download of {} does not match the release, so it was not used.", asset.name));
     }
