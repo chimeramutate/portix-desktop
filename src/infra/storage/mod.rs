@@ -129,10 +129,12 @@ pub fn run<T>(id: &str, f: impl FnOnce(&Store) -> Result<T, String>) -> anyhow::
 
 impl Store {
     pub fn list(&self, path: &str) -> Result<Vec<RemoteFileEntry>, String> {
-        match self {
+        let mut entries = match self {
             Store::S3(s) => s.list(path),
             Store::Dav(d) => d.list(path),
-        }
+        }?;
+        entries.retain(|entry| crate::domain::storage::safe_entry_name(&entry.name));
+        Ok(entries)
     }
 
     pub fn stat(&self, path: &str) -> Result<RemoteFileEntry, String> {
