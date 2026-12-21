@@ -97,8 +97,10 @@ struct State {
     streams: std::collections::HashMap<u32, stream_run::Stream>,
     next_stream: u32,
     /// Requests `http::start` sent whose answers are not taken yet, by id.
-    sending: std::collections::HashMap<u32, std::sync::mpsc::Receiver<Result<http::ResponseBytes, String>>>,
+    sending: std::collections::HashMap<u32, std::sync::mpsc::Receiver<Result<http_send::Timed, String>>>,
     next_sending: u32,
+    /// How long the last answer given took, in nanoseconds, for `took-nanos`.
+    took: u64,
     /// `http::start` sends not finished yet, cancelled ones too.
     running: Arc<AtomicUsize>,
 }
@@ -263,7 +265,8 @@ impl http::Host for State {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
         let capabilities = self.capabilities.clone();
-        http_send::send(request, http_send::plain(), None, |_| false, move |url| may_connect(&capabilities, url), &self.stop).map(http_send::text)
+        let sent = http_send::send(request, http_send::plain(), None, |_| false, move |url| may_connect(&capabilities, url), &self.stop);
+        self.timed(sent).map(http_send::text)
     }
 
     fn send_with(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::Response, String> {
@@ -274,7 +277,8 @@ impl http::Host for State {
         self.may_send(&request, &settings)?;
         let data = self.data.clone();
         let capabilities = self.capabilities.clone();
-        http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.stop)
+        let sent = http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.stop);
+        self.timed(sent)
     }
 
     fn start(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<u32, String> {
@@ -299,15 +303,27 @@ impl http::Host for State {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("The request stopped.".into()),
         };
         self.sending.remove(&id);
-        Some(got)
+        Some(self.timed(got))
     }
 
     fn cancel(&mut self, id: u32) {
         self.sending.remove(&id);
     }
+
+    fn took_nanos(&mut self) -> u64 {
+        self.took
+    }
 }
 
 impl State {
+    /// The answer, its time kept for `took-nanos`.
+    fn timed(&mut self, sent: Result<http_send::Timed, String>) -> Result<http::ResponseBytes, String> {
+        sent.map(|(r, took)| {
+            self.took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            r
+        })
+    }
+
     /// Whether it may send `request`, through the proxy its settings name.
     fn may_send(&self, request: &http::Request, settings: &http::Settings) -> Result<(), String> {
         let may = |url: &str| portix_extension::manifest::may_connect(&self.capabilities, url);
@@ -470,6 +486,7 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         next_stream: 0,
         sending: std::collections::HashMap::new(),
         next_sending: 0,
+        took: 0,
         running: Arc::default(),
     };
     let mut store = Store::new(engine(), state);
