@@ -1925,9 +1925,12 @@ impl Workspace {
                 let (k, name, content) = (key.clone(), name.clone(), content.clone());
                 div().flex().child(fit(button(p, gpui::SharedString::from(format!("x-{}-open-{name}", key.1)), label, false), c, &z)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let dir = std::env::temp_dir().join("portix-pages").join(&k.0);
-                        let path = dir.join(&name);
-                        let opened = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &content)).and_then(|_| crate::infra::sftp::apps::open_url(&path.to_string_lossy()));
+                        let opened = crate::infra::sftp::open_copies::private_dir("portix-pages").and_then(|root| {
+                            let path = root.join(&k.0).join(&name);
+                            std::fs::create_dir_all(root.join(&k.0))?;
+                            std::fs::write(&path, &content)?;
+                            crate::infra::sftp::apps::open_url(&path.to_string_lossy())
+                        });
                         if let Err(e) = opened {
                             this.toast("Could not open the page".into(), e.to_string(), None, cx);
                         }

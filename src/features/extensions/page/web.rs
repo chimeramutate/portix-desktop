@@ -190,7 +190,9 @@ fn with_base(html: &str, base: &str) -> String {
 #[cfg(feature = "webview")]
 fn make(html: &str, capabilities: &[Capability], window: &Window) -> Result<(WebView, WebContext), String> {
     // WebView2 keeps its data beside the exe unless told; that may be read-only.
-    let mut context = WebContext::new(Some(std::env::temp_dir().join("portix-webview")));
+    // Its cookies and storage are this user's alone, never a folder on a shared /tmp.
+    let data = crate::infra::sftp::open_copies::private_dir("portix-webview").map_err(|e| format!("This page is not shown: {e}, so another account may be able to read it. Delete that folder, then open the page again."))?;
+    let mut context = WebContext::new(Some(data));
     let new_window_allowed = capabilities.to_vec();
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_html(html)

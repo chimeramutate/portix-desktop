@@ -32,6 +32,17 @@ pub fn root() -> PathBuf {
     return std::env::temp_dir().join("portix-open");
 }
 
+/// `name` in the temp folder, made this user's alone: `name-<uid>` on a
+/// shared /tmp, refused if someone else made it first.
+pub fn private_dir(name: &str) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    let dir = std::env::temp_dir().join(format!("{name}-{}", uid()));
+    #[cfg(windows)]
+    let dir = std::env::temp_dir().join(name);
+    private(&dir)?;
+    Ok(dir)
+}
+
 fn mkdir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     return DirBuilder::new().mode(0o700).create(path);
