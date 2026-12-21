@@ -56,6 +56,9 @@ pub struct Page {
     sending: Option<(String, String)>,
     /// Goes up with each new tree, so what was made from the last one is known stale.
     drawn: u64,
+    /// Each box's place among the tree's boxes, by its address: its id holds
+    /// across a new tree of the same shape, so a click begun before one lands.
+    pub(super) boxes: HashMap<usize, usize>,
 }
 
 /// A log's rows and find matches, made once per tree and search, not on
@@ -1047,6 +1050,15 @@ impl Workspace {
                     Some(e) => Err(e),
                     None => tree,
                 });
+                page.boxes.clear();
+                if let Some(Ok(t)) = &page.tree {
+                    each(t, &mut |n| {
+                        if matches!(n, Node::Box { .. }) {
+                            let at = page.boxes.len();
+                            page.boxes.insert(n as *const Node as usize, at);
+                        }
+                    });
+                }
                 cx.notify();
                 if let Some(e) = next {
                     this.call(again, Some((e, String::new())), true, cx);

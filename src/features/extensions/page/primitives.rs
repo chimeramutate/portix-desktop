@@ -166,8 +166,10 @@ impl Workspace {
                 if click.is_none() && copy.is_none() && tip.is_none() && keys.is_empty() {
                     return if style.float { gpui::deferred(d.occlude()).with_priority(1).into_any_element() } else { d.into_any_element() };
                 }
-                // Known by where it sits in the tree drawn now.
-                let d = d.id(gpui::SharedString::from(format!("x-{}-box-{:x}", key.1, node as *const Node as usize)));
+                // Known by its place among the tree's boxes, which a redraw of the same shape keeps.
+                let at = node as *const Node as usize;
+                let place = self.extensions.pages.pages.get(key).and_then(|pg| pg.boxes.get(&at)).map_or_else(|| format!("{at:x}"), |n| n.to_string());
+                let d = d.id(gpui::SharedString::from(format!("x-{}-box-{place}", key.1)));
                 let pressable = click.is_some() || copy.is_some();
                 let (k, click, value, copy, pick) = (key.clone(), click.clone(), value.clone(), copy.clone(), *pick);
                 // A box with the find key keeps where it is drawn, so Cmd+F goes where the pointer is.
