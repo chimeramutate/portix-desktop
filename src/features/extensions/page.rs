@@ -2436,6 +2436,7 @@ impl Workspace {
         };
         let at = (key.clone(), format!("{id}-rename"), item.id.clone());
         let (at2, old, typed) = (at.clone(), item.label.clone(), input.clone());
+        let (at3, typed2) = (at.clone(), input.clone());
         Some(
             div()
                 .flex_1()
@@ -2453,6 +2454,8 @@ impl Workspace {
                 }))
                 // A click in the field stays in it, not on the line.
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // A click anywhere else keeps the name typed, as Finder's rename does.
+                .on_mouse_down_out(cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| send(this, typed2.read(cx).text(), cx, &at3)))
                 .child(input)
                 .into_any_element(),
         )
