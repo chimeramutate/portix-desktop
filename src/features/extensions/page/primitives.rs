@@ -349,6 +349,7 @@ impl Workspace {
         let thumb = thumb_of(max, view);
         let top = (-h.offset().y / max).clamp(0., 1.) * (view - thumb);
         let (mine, group) = (id.to_owned(), gpui::SharedString::from(format!("x-{}-bar-{id}", key.1)));
+        let refined = self.refined(key);
         Some(
             div()
                 .id(gpui::SharedString::from(format!("x-{}-scrollbar-{id}", key.1)))
@@ -370,7 +371,8 @@ impl Workspace {
                     h.set_offset(gpui::point(px(0.), -(max * r)));
                     window.refresh();
                 })
-                .child(div().absolute().right(px(3.)).top(top).h(thumb).w(px(6.)).rounded(px(3.)).bg(rgb(p.border)).group_hover(group, |s| s.bg(rgb(p.muted))))
+                // A page with a drawn split line gets a thumb set off from that line.
+                .child(div().absolute().right(px(3.)).top(top).h(thumb).w(px(6.)).rounded(px(3.)).map(|d| if refined { d.bg(portix_ui::alpha(p.muted, 0.45)) } else { d.bg(rgb(p.border)) }).group_hover(group, |s| s.bg(rgb(p.muted))))
                 .into_any_element(),
         )
     }

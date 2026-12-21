@@ -201,6 +201,8 @@ pub struct Pages {
     tab_scroll: RefCell<HashMap<(Key, String), TabScroll>>,
     /// Each `aside` panel's width, by view and aside id.
     aside_width: HashMap<(Key, String), f32>,
+    /// A `split` column's width, once its line was dragged.
+    split_width: HashMap<Key, f32>,
     /// A `panes` grip being dragged: its view, and where it would go (true for below) once known.
     docking: Option<(Key, Option<bool>)>,
     /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
@@ -275,7 +277,7 @@ fn each<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
     f(node);
     match node {
         Node::Column { children } | Node::Row { children } | Node::Box { children, .. } | Node::Scroll { children, .. } | Node::Dialog { children, .. } => children.iter().for_each(|c| each(c, f)),
-        Node::Split { side: a, main: b } | Node::Panes { left: a, right: b, .. } | Node::Aside { main: a, side: b, .. } => a.iter().chain(b).for_each(|c| each(c, f)),
+        Node::Split { side: a, main: b, .. } | Node::Panes { left: a, right: b, .. } | Node::Aside { main: a, side: b, .. } => a.iter().chain(b).for_each(|c| each(c, f)),
         Node::Hotbar { main, .. } => each(main, f),
         _ => {}
     }
@@ -413,6 +415,22 @@ impl Render for DraggedAside {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+/// A `split`'s line, while it is dragged.
+#[derive(Clone)]
+struct DraggedSplit(Key);
+
+impl Render for DraggedSplit {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// A `split` column's width with its line dragged to `at` px from the row's
+/// left, in a row `width` wide: 180 px at least, and 360 px left for the page.
+fn split_width(at: f32, width: f32) -> f32 {
+    at.min(width - 360.).max(180.)
 }
 
 /// The width of an `aside` panel whose edge is `at` px from the right of a
@@ -1087,13 +1105,13 @@ impl Workspace {
         let busy = page.is_some_and(Page::busy);
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
-        if let Some(Ok(Node::Split { side, main })) = tree {
-            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, p, cx).flex_1().min_h_0().px_5().pb_5()).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element();
+        if let Some(Ok(Node::Split { side, main, toggle, icon })) = tree {
+            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, (toggle.as_deref(), icon.as_deref().and_then(Glyph::named)), p, cx).flex_1().min_h_0().px_5().pb_5()).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
             let beside = match main.as_ref() {
-                Node::Split { side, main } => self.split(&key, side, main, p, cx).flex_1().min_w_0().h_full().into_any_element(),
+                Node::Split { side, main, toggle, icon } => self.split(&key, side, main, (toggle.as_deref(), icon.as_deref().and_then(Glyph::named)), p, cx).flex_1().min_w_0().h_full().into_any_element(),
                 other if connecting(other) => self.centred(&key, other, p, cx).flex_1().min_w_0().h_full().into_any_element(),
                 other => div().id("ext-view").flex_1().min_w_0().h_full().overflow_y_scroll().flex().flex_col().gap_4().child(self.ext_node(&key, other, p, cx)).into_any_element(),
             };
@@ -1561,21 +1579,92 @@ impl Workspace {
         list.into_any_element()
     }
 
-    fn split(&self, key: &Key, side: &[Node], main: &[Node], p: &'static Palette, cx: &mut Context<Self>) -> Div {
+    /// Whether the page drew its split with a line to drag (`toggle`): it opted
+    /// into that look, with scrollbars set off from the line and full names
+    /// in the tooltips of cut tree rows. Other pages keep theirs.
+    pub(super) fn refined(&self, key: &Key) -> bool {
+        matches!(self.extensions.pages.pages.get(key).and_then(|p| p.tree.as_ref()), Some(Ok(Node::Split { toggle: Some(_), .. })))
+    }
+
+    fn split(&self, key: &Key, side: &[Node], main: &[Node], (toggle, icon): (Option<&str>, Option<Glyph>), p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let busy = self.extensions.pages.pages.get(key).is_some_and(Page::busy);
-        div()
+        let row = div().id(gpui::SharedString::from(format!("x-{}-split", key.1))).flex();
+        let main_col = {
+            // A log fills the column and scrolls itself; anything else
+            // scrolls the column, so a long page reaches its end.
+            let has_log = fills(main);
+            let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).relative().flex_1().min_w_0().h_full().flex().flex_col().gap_3();
+            let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
+            column.children(main.iter().map(|c| self.ext_node(key, c, p, cx))).when(busy, |d| d.child(loading_bar(p)))
+        };
+        let width = self.extensions.pages.split_width.get(key).copied().unwrap_or(240.);
+        let side_col = div()
+            .id(gpui::SharedString::from(format!("x-{}-side", key.1)))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
             .flex()
-            .gap_5()
+            .flex_col()
+            .gap_3()
+            .map(|d| if toggle.is_some() { d.w(px(width)).pr_5() } else { d.w(px(248.)).pr_5().border_r_1().border_color(rgb(p.border)) })
+            .children(side.iter().map(|c| self.ext_node(key, c, p, cx)));
+        let Some(toggle) = toggle else {
             // With nothing in `side`, as when the extension hides its list, `main` takes the width.
-            .when(!side.is_empty(), |d| d.child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(248.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx)))))
-            .child({
-                // A log fills the column and scrolls itself; anything else
-                // scrolls the column, so a long page reaches its end.
-                let has_log = fills(main);
-                let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).relative().flex_1().min_w_0().h_full().flex().flex_col().gap_3();
-                let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
-                column.children(main.iter().map(|c| self.ext_node(key, c, p, cx))).when(busy, |d| d.child(loading_bar(p)))
-            })
+            return row.gap_5().when(!side.is_empty(), |d| d.child(side_col)).child(main_col);
+        };
+        // The line is dragged: to size the column, to the left to shut it, and
+        // shut, it stays at the left to drag it open again.
+        let open = !side.is_empty();
+        let (k, t, group) = (key.clone(), toggle.to_owned(), gpui::SharedString::from(format!("x-{}-split-line", key.1)));
+        let (border, muted) = (p.border, p.muted);
+        let line = div()
+            .id(gpui::SharedString::from(format!("x-{}-split-edge", key.1)))
+            .group(group.clone())
+            .flex_none()
+            .w(px(16.))
+            .h_full()
+            .flex()
+            .justify_center()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .when(!open, |d| d.tooltip(portix_ui::tooltip("Drag to the right to open".into())))
+            .on_drag(DraggedSplit(key.clone()), |d, _, _, cx| cx.new(|_| d.clone()))
+            .child(div().w(px(1.)).h_full().bg(rgb(border)).group_hover(group, move |h| h.w(px(2.)).bg(rgb(muted))));
+        row.on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedSplit>, _, cx| {
+            if e.drag(cx).0 != k {
+                return;
+            }
+            let at = f32::from(e.event.position.x - e.bounds.origin.x) - 8.;
+            // Near the left it shuts; pulled past it, it opens.
+            let wanted = if open { at >= 120. } else { at > 160. };
+            if wanted {
+                this.extensions.pages.split_width.insert(k.clone(), split_width(at, f32::from(e.bounds.size.width)));
+            }
+            if wanted != open {
+                this.extension_call(k.clone(), Some((t.clone(), if wanted { "open" } else { "shut" }.into())), cx);
+            }
+            cx.notify();
+        }))
+        .when(open, |d| d.child(side_col))
+        .when_some(icon.filter(|_| !open), |d, g| {
+            // Shut, its button stays where the column's top row ended, by the line.
+            let (k, t) = (key.clone(), toggle.to_owned());
+            d.child(
+                div().flex_none().pt(px(4.)).child(
+                    div()
+                        .id(gpui::SharedString::from(format!("x-{}-split-open", key.1)))
+                        .tab_index(0)
+                        .p(px(5.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(rgb(p.surface_card)))
+                        .tooltip(portix_ui::tooltip("Show the sidebar".into()))
+                        .child(gpui::img(crate::ui::icons::glyph(g, p.muted)).size(px(16.)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((t.clone(), "open".into())), cx))),
+                ),
+            )
+        })
+        .child(line)
+        .child(main_col.pl_3())
     }
 
     /// The hotbar's column of tiles: each a colored square with its letters,
@@ -2049,7 +2138,7 @@ impl Workspace {
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
             Node::Tabs { id, tabs, selected, closable, add, menu, find, closed, dirty } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), menu, (*find, closed), dirty, p, cx).into_any_element(),
-            Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
+            Node::Split { side, main, toggle, icon } => self.split(key, side, main, (toggle.as_deref(), icon.as_deref().and_then(Glyph::named)), p, cx).h(px(560.)).into_any_element(),
             Node::Hotbar { id, items, selected, add, main } => {
                 div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
             }
@@ -2340,6 +2429,7 @@ impl Workspace {
     fn tree_rows(&self, key: &Key, id: &str, items: &[TreeItem], level: usize, (selected, fold): (Option<&str>, Option<&str>), rows: &mut Vec<AnyElement>, p: &'static Palette, cx: &mut Context<Self>) {
         let c = self.compact(key);
         let z = sizes(c);
+        let refined = self.refined(key);
         for item in items {
             let branch = !item.children.is_empty();
             let flip = (key.clone(), format!("{id}\u{1f}{}", item.id));
@@ -2372,6 +2462,9 @@ impl Workspace {
                 .when(!on, |d| d.hover(move |h| h.bg(rgb(soft)).text_color(rgb(text))))
                 // The text size again: a focus style without it draws the focused line larger.
                 .focus(move |f| f.bg(rgb(soft)).text_color(rgb(text)).text_size(if c { gpui::AbsoluteLength::from(px(z.text)) } else { gpui::rems(0.875).into() }))
+                // ponytail: by length, not by whether it was cut; past 18 characters a
+                // row in a sidebar of the default width ends in "…".
+                .when(refined && item.label.chars().count() > 18, |d| d.tooltip(portix_ui::tooltip(item.label.clone().into())))
                 .child({
                     let caret = div().id(gpui::SharedString::from(format!("x-{}-{id}-caret-{}", key.1, item.id))).w(px(12.)).flex_none().flex().items_center().when(branch && !item.folds, |d| d.child(crate::ui::icons::caret(open, p.muted)))
                         // A line that folds on a click points its caret as a file tree's does: down when open, right when shut.
@@ -3996,6 +4089,9 @@ mod tests {
 
     #[test]
     fn an_aside_keeps_260_and_leaves_the_page_320() {
+        assert_eq!(split_width(300., 1200.), 300.);
+        assert_eq!(split_width(90., 1200.), 180.);
+        assert_eq!(split_width(1000., 1200.), 840.);
         assert_eq!(aside_width(400., 1200.), 400.);
         assert_eq!(aside_width(100., 1200.), 260.);
         assert_eq!(aside_width(1100., 1200.), 880.);
@@ -4042,7 +4138,7 @@ mod tests {
     #[test]
     fn a_log_inside_a_hotbar_is_found() {
         let log = Node::Log { text: "a\nb\n".into(), lines: vec![], columns: vec![], follow: Some("tick".into()), older: None };
-        let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log] }) };
+        let tree = Node::Hotbar { id: "h".into(), items: vec![], selected: None, add: true, main: Box::new(Node::Split { side: vec![], main: vec![log], toggle: None, icon: None }) };
         assert_eq!(log_of(&tree).map(|(_, f)| f), Some(Some("tick")));
         assert_eq!(tick_of(&tree).as_deref(), Some("tick"), "a live log ticks");
         let page = Node::Column { children: vec![Node::text("Rolling out", TextStyle::Body), Node::Refresh { event: "rollout".into() }] };
