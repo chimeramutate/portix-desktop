@@ -6,6 +6,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Read-only unless a job asks for more; only the release job writes.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,12 +18,12 @@ jobs:
     name: macOS (Apple silicon, Intel)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: cargo test --locked
       # One .dmg per architecture: each half the size of a universal one.
       - name: Portix.app in a .dmg, for each architecture
@@ -42,7 +46,7 @@ jobs:
             done
           done
           ls -la dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos
           path: dist/*.dmg
@@ -61,7 +65,7 @@ jobs:
     # 22.04's glibc 2.35 is old enough for Debian 12, Ubuntu 22.04+ and Fedora.
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: System libraries for gpui (X11, Wayland, Vulkan, fonts) and web views (WebKitGTK)
         run: |
           sudo apt-get update
@@ -69,11 +73,11 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
             libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-deb,cargo-generate-rpm
       - run: cargo test --locked
@@ -86,7 +90,10 @@ jobs:
           ls -la dist
           dpkg-deb --info dist/*.deb
       # One file that runs on most distributions without installing: linuxdeploy
-      # puts the libraries Portix needs beside it, except those every system has.
+      # puts the libraries Portix needs beside it, except those every system has,
+      # and appimagetool wraps that folder with the AppImage runtime. Each tool is a
+      # numbered release checked against its SHA-256, so a moved tag cannot change
+      # what ends up in the AppImage.
       - name: Package .AppImage
         env:
           # Hosted runners have no FUSE: the tools unpack themselves to run.
@@ -96,18 +103,30 @@ jobs:
           cargo build --release --locked --no-default-features
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           arch=${{ matrix.arch }}
-          curl -fsSLo linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage"
-          curl -fsSLo linuxdeploy-plugin-appimage "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-$arch.AppImage"
-          chmod +x linuxdeploy linuxdeploy-plugin-appimage
-          export LDAI_OUTPUT="dist/Portix-$version-linux-$arch.AppImage"
-          PATH="$PWD:$PATH" ./linuxdeploy --appdir AppDir \
+          case $arch in
+            x86_64)
+              linuxdeploy_sha=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+              appimagetool_sha=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+              runtime_sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
+            aarch64)
+              linuxdeploy_sha=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
+              appimagetool_sha=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+              runtime_sha=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 ;;
+          esac
+          fetch() { curl -fsSLo "$1" "$2" && echo "$3  $1" | sha256sum -c -; }
+          fetch linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-$arch.AppImage" "$linuxdeploy_sha"
+          fetch appimagetool "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage" "$appimagetool_sha"
+          fetch runtime "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch" "$runtime_sha"
+          chmod +x linuxdeploy appimagetool
+          ./linuxdeploy --appdir AppDir \
             --executable target/release/portix \
             --desktop-file packaging/linux/portix.desktop \
-            --icon-file assets/app-icon/portix-512.png --icon-filename portix \
-            --output appimage
+            --icon-file assets/app-icon/portix-512.png --icon-filename portix
+          out="dist/Portix-$version-linux-$arch.AppImage"
+          ARCH=$arch ./appimagetool --runtime-file runtime AppDir "$out"
           ls -la dist
-          "$LDAI_OUTPUT" --appimage-extract >/dev/null && test -x squashfs-root/usr/bin/portix
-      - uses: actions/upload-artifact@v4
+          "$out" --appimage-extract >/dev/null && test -x squashfs-root/usr/bin/portix
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-${{ matrix.arch }}
           path: |
@@ -123,11 +142,11 @@ jobs:
       # aws-lc-sys: use its prebuilt assembly instead of needing NASM.
       AWS_LC_SYS_PREBUILT_NASM: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Installer
@@ -140,7 +159,7 @@ jobs:
           }
           iscc /DAppVersion=$version packaging\windows\portix.iss
           Get-ChildItem dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows
           path: dist/*.exe
@@ -154,7 +173,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
