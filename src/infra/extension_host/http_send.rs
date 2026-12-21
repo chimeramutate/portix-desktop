@@ -23,7 +23,10 @@ pub fn plain() -> Settings {
 
 /// `stop` set while it waits gives up on the answer; the request itself runs
 /// out on its own. `allowed` says whether a file may be read for the body.
-pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, stop: &AtomicBool) -> Result<ResponseBytes, String> {
+/// An answer and how long it took, from sending to its whole body.
+pub type Timed = (ResponseBytes, Duration);
+
+pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, stop: &AtomicBool) -> Result<Timed, String> {
     let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || drop(tx.send(send_now_checked(request, settings, body, may_connect))));
@@ -40,7 +43,7 @@ pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allo
 /// Sends in the background: the answer comes on the receiver. Dropping it
 /// gives up on the answer; the request itself runs out on its own.
 /// `running` counts the sends not finished yet, given up on or not.
-pub fn start(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, running: &Arc<AtomicUsize>) -> Result<mpsc::Receiver<Result<ResponseBytes, String>>, String> {
+pub fn start(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, running: &Arc<AtomicUsize>) -> Result<mpsc::Receiver<Result<Timed, String>>, String> {
     let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
     running.fetch_add(1, Ordering::SeqCst);
@@ -96,10 +99,10 @@ fn body(request: &Request, payload: Option<Payload>, allowed: impl Fn(&std::path
 
 #[cfg(test)]
 fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<ResponseBytes, String> {
-    send_now_checked(request, settings, (body, kind), |_| true)
+    send_now_checked(request, settings, (body, kind), |_| true).map(|(r, _)| r)
 }
 
-fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): Body, may_connect: impl Fn(&str) -> bool) -> Result<ResponseBytes, String> {
+fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): Body, may_connect: impl Fn(&str) -> bool) -> Result<Timed, String> {
     let mut method = request.method.trim().to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err(format!("{method} is not a method Portix sends."));
@@ -170,8 +173,9 @@ fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): 
     let headers = answer.headers().iter().map(|(name, value)| Header { name: name.to_string(), value: String::from_utf8_lossy(value.as_bytes()).into_owned() }).collect();
     let status = answer.status().as_u16();
     let body = answer.body_mut().with_config().limit(BODY_MAX).read_to_vec().map_err(|e| said(&e))?;
-    let millis = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-    Ok(ResponseBytes { status, headers, body, millis })
+    let took = started.elapsed();
+    let millis = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+    Ok((ResponseBytes { status, headers, body, millis }, took))
 }
 
 /// The answer with its body as text, as `send` and `send-with` give it.

@@ -166,8 +166,10 @@ impl Workspace {
                 if click.is_none() && copy.is_none() && tip.is_none() && keys.is_empty() {
                     return if style.float { gpui::deferred(d.occlude()).with_priority(1).into_any_element() } else { d.into_any_element() };
                 }
-                // Known by where it sits in the tree drawn now.
-                let d = d.id(gpui::SharedString::from(format!("x-{}-box-{:x}", key.1, node as *const Node as usize)));
+                // Known by its place among the tree's boxes, which a redraw of the same shape keeps.
+                let at = node as *const Node as usize;
+                let place = self.extensions.pages.pages.get(key).and_then(|pg| pg.boxes.get(&at)).map_or_else(|| format!("{at:x}"), |n| n.to_string());
+                let d = d.id(gpui::SharedString::from(format!("x-{}-box-{place}", key.1)));
                 let pressable = click.is_some() || copy.is_some();
                 let (k, click, value, copy, pick) = (key.clone(), click.clone(), value.clone(), copy.clone(), *pick);
                 // A box with the find key keeps where it is drawn, so Cmd+F goes where the pointer is.
@@ -349,6 +351,7 @@ impl Workspace {
         let thumb = thumb_of(max, view);
         let top = (-h.offset().y / max).clamp(0., 1.) * (view - thumb);
         let (mine, group) = (id.to_owned(), gpui::SharedString::from(format!("x-{}-bar-{id}", key.1)));
+        let refined = self.refined(key);
         Some(
             div()
                 .id(gpui::SharedString::from(format!("x-{}-scrollbar-{id}", key.1)))
@@ -370,7 +373,8 @@ impl Workspace {
                     h.set_offset(gpui::point(px(0.), -(max * r)));
                     window.refresh();
                 })
-                .child(div().absolute().right(px(3.)).top(top).h(thumb).w(px(6.)).rounded(px(3.)).bg(rgb(p.border)).group_hover(group, |s| s.bg(rgb(p.muted))))
+                // A page with a drawn split line gets a thumb set off from that line.
+                .child(div().absolute().right(px(3.)).top(top).h(thumb).w(px(6.)).rounded(px(3.)).map(|d| if refined { d.bg(portix_ui::alpha(p.muted, 0.45)) } else { d.bg(rgb(p.border)) }).group_hover(group, |s| s.bg(rgb(p.muted))))
                 .into_any_element(),
         )
     }
