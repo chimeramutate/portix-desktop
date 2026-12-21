@@ -230,7 +230,11 @@ pub fn csv(text: &str) -> Result<Parsed, String> {
         col(&["tags", "tag"]),
         col(&["key", "keyfile", "identityfile", "identity", "key path"]),
     );
-    let get = |r: &Vec<String>, i: Option<usize>| i.and_then(|i| r.get(i)).map_or("", |s| s.trim()).to_owned();
+    // `'=x` is how the export shows a field a spreadsheet would run: back to `=x`.
+    let get = |r: &Vec<String>, i: Option<usize>| {
+        let s = i.and_then(|i| r.get(i)).map_or("", |s| s.trim());
+        s.strip_prefix('\'').filter(|t| t.starts_with(['=', '+', '-', '@'])).unwrap_or(s).to_owned()
+    };
     let raws = body
         .iter()
         .map(|r| {
@@ -246,9 +250,12 @@ pub fn csv(text: &str) -> Result<Parsed, String> {
     Ok(Parsed { raws, note: None })
 }
 
-/// One field for the CSV export: quoted when it holds a comma, quote or line break.
+/// One field for the CSV export: quoted when it holds a comma, quote or line
+/// break, and a leading `=`, `+`, `-`, `@`, tab or CR put behind a `'` so a
+/// spreadsheet shows it instead of running it as a formula.
 fn cell(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_owned() }
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_owned() };
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
 }
 
 /// The sheet `csv` reads back; key paths are pointers, not secrets, and no password is in it.
@@ -444,6 +451,16 @@ mod tests {
         assert_eq!(back[0]["tags"], json!(["x", "y"]));
         assert_eq!(back[0]["credentialLabel"], "~/.ssh/k");
         assert_eq!(back[1]["credentialLabel"], "");
+    }
+
+    #[test]
+    fn csv_export_never_holds_a_formula() {
+        let profiles = vec![json!({"name": "=HYPERLINK(\"http://x\",\"y\")", "host": "h", "group": "@SUM(1)", "username": "-u", "authMethod": "password"})];
+        let text = to_csv(&profiles);
+        let row = text.lines().nth(1).unwrap();
+        assert!(row.starts_with("\"'=HYPERLINK(") && row.contains(",'-u,'@SUM(1),"), "{row}");
+        assert_eq!(fields(&csv(&text).unwrap().raws[0]).0, "=HYPERLINK(\"http://x\",\"y\")");
+        assert_eq!(fields(&csv(&text).unwrap().raws[0]).4, "@SUM(1)");
     }
 
     #[test]
