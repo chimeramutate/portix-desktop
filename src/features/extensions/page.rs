@@ -2002,9 +2002,30 @@ impl Workspace {
                     .into_any_element()
             }
             // The system's save dialog; `content` goes to the file chosen, and its name to the extension.
-            Node::Save { id, label, name, content, base64 } => {
+            Node::Save { id, label, name, content, base64, icon } => {
                 let (k, sid, name, content, base64) = (key.clone(), id.clone(), name.clone(), content.clone(), *base64);
-                div().flex().child(fit(button(p, gpui::SharedString::from(format!("x-{}-{id}", key.1)), label, false), c, &z)
+                let bid = gpui::SharedString::from(format!("x-{}-{id}", key.1));
+                // An icon alone, framed as the extension's own icon boxes are, its label the tooltip.
+                let b = match icon.as_deref().and_then(Glyph::named) {
+                    Some(g) => div()
+                        .id(bid)
+                        .tab_index(0)
+                        .size(px(28.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(p.surface_card)))
+                        .focus(|f| f.border_color(rgb(p.text)))
+                        .tooltip(portix_ui::tooltip(label.clone().into()))
+                        .child(gpui::img(crate::ui::icons::glyph(g, p.text)).size(px(16.))),
+                    None => fit(button(p, bid, label, false), c, &z),
+                };
+                div().flex().child(b
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         let dir = crate::infra::ssh::backend::home().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(crate::infra::ssh::backend::home).unwrap_or_default();
                         let picked = cx.prompt_for_new_path(&dir, Some(&name));
