@@ -188,7 +188,24 @@ fn said(e: &ureq::Error, timeout: Duration) -> String {
         ureq::Error::ConnectionFailed => "Could not connect to that address.".into(),
         ureq::Error::ConnectProxyFailed(why) => format!("The proxy would not connect to the address: {why}."),
         ureq::Error::BodyExceedsLimit(_) => format!("The answer is larger than {} MB.", BODY_MAX >> 20),
+        ureq::Error::Io(e) => io_said(e),
         e => e.to_string(),
+    }
+}
+
+/// A failed connection, in words, without the OS's error number.
+pub(super) fn io_said(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused => "The connection was refused: nothing is listening at that address and port.".into(),
+        ConnectionReset | ConnectionAborted | UnexpectedEof => "The server closed the connection before it answered.".into(),
+        TimedOut => "The connection timed out.".into(),
+        NetworkUnreachable | HostUnreachable | AddrNotAvailable => "That address cannot be reached from this network.".into(),
+        _ => {
+            let text = e.to_string();
+            let text = text.split(" (os error").next().unwrap_or(&text);
+            format!("Could not reach the server: {}.", text.trim_end_matches('.'))
+        }
     }
 }
 
@@ -224,6 +241,16 @@ mod tests {
         assert_eq!(answer.body, b"{\"err\":\"no\"}\n");
         assert_eq!(text(answer.clone()).body, "{\"err\":\"no\"}\n");
         assert!(answer.headers.iter().any(|h| h.name == "content-type" && h.value == "application/json"));
+    }
+
+    #[test]
+    fn a_closed_port_is_said_in_words() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let r = Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() };
+        let e = send_now(r, plain(), (Vec::new(), None)).unwrap_err();
+        assert_eq!(e, "The connection was refused: nothing is listening at that address and port.");
+        let other = std::io::Error::other("Broken pipe (os error 32)");
+        assert_eq!(io_said(&other), "Could not reach the server: Broken pipe.");
     }
 
     #[test]

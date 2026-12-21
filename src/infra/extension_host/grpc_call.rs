@@ -48,7 +48,7 @@ async fn run(r: Request) -> Result<Answer, String> {
     let authority = uri.authority().ok_or("The address has no host.")?.clone();
     let host = authority.host().trim_start_matches('[').trim_end_matches(']').to_owned();
     let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|_| "Could not connect to that address.".to_owned())?;
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(|e| super::http_send::io_said(&e))?;
     let _ = tcp.set_nodelay(true);
     let io: Box<dyn Io> = if tls { Box::new(secure(tcp, &host, r.verify_tls).await?) } else { Box::new(tcp) };
     let (client, connection) = h2::client::handshake(io).await.map_err(|e| said(&e))?;

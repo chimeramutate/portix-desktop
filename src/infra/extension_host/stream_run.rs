@@ -155,7 +155,8 @@ fn events(url: &str, headers: &[Header], stop: &AtomicBool, say: &impl Fn(&str, 
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).max_redirects_will_error(false).build().into();
     let answer = agent.run(builder.body(()).map_err(|e| e.to_string())?).map_err(|e| match e {
         ureq::Error::HostNotFound => "That host was not found.".into(),
-        ureq::Error::ConnectionFailed | ureq::Error::Io(_) => "Could not connect to that address.".into(),
+        ureq::Error::ConnectionFailed => "Could not connect to that address.".into(),
+        ureq::Error::Io(e) => super::http_send::io_said(&e),
         e => e.to_string(),
     })?;
     let status = answer.status();
