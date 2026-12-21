@@ -5607,8 +5607,8 @@ dependencies = [
 
 [[package]]
 name = "portix-extension"
-version = "0.1.4"
-source = "git+https://github.com/chimeramutate/portix-extension?rev=49e1fcf465de581fecfd9b07f7a90cbed0656ead#49e1fcf465de581fecfd9b07f7a90cbed0656ead"
+version = "0.1.5"
+source = "git+https://github.com/chimeramutate/portix-extension?rev=c71c8df6b5945cf5414d3940171abff1f898965d#c71c8df6b5945cf5414d3940171abff1f898965d"
 dependencies = [
  "flate2",
  "serde",
