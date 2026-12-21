@@ -19,6 +19,9 @@ use gpui::{Bounds, Pixels, Window, canvas, px};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 #[cfg(feature = "webview")]
 use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
+use portix_extension::manifest::Capability;
+#[cfg(feature = "webview")]
+use portix_extension::manifest::{ANY_ORIGIN, may_connect};
 
 use super::Key;
 
@@ -26,6 +29,7 @@ use super::Key;
 struct Web {
     view: WebView,
     _context: WebContext,
+    capabilities: Vec<Capability>,
     /// The hash of the HTML it shows, so a redraw with the same page does not reload it.
     html: u64,
     /// Where it sits on screen, in device pixels (as `Pixels`); None while hidden.
@@ -64,36 +68,38 @@ impl Webs {
     }
 
     /// The place a page is drawn in: `height` tall, or the height left.
-    pub fn element(&self, key: &Key, html: &str, base: Option<&str>, height: Option<f32>, p: &'static Palette) -> AnyElement {
+    pub fn element(&self, key: &Key, html: &str, base: Option<&str>, height: Option<f32>, capabilities: &[Capability], p: &'static Palette) -> AnyElement {
         let note = |why: String| div().text_xs().text_color(rgb(p.muted)).child(why).into_any_element();
         #[cfg(not(feature = "webview"))]
         {
-            let _ = (key, html, base, height);
+            let _ = (key, html, base, height, capabilities);
             note("This build of Portix cannot show the page here.".into())
         }
         #[cfg(feature = "webview")]
         {
-            let html = base.map_or_else(|| html.to_owned(), |b| with_base(html, b));
+            let html = secure_html(html, capabilities);
+            let html = base.map_or_else(|| html.to_owned(), |b| with_base(&html, b));
             let hash = hash(&html);
             if let Some((_, why)) = self.0.borrow().failed.get(key).filter(|(h, _)| *h == hash) {
                 return note(why.clone());
             }
-            self.place(key.clone(), html, hash, height)
+            self.place(key.clone(), html, hash, height, capabilities.to_vec())
         }
     }
 
     #[cfg(feature = "webview")]
-    fn place(&self, key: Key, html: String, hash: u64, height: Option<f32>) -> AnyElement {
+    fn place(&self, key: Key, html: String, hash: u64, height: Option<f32>, capabilities: Vec<Capability>) -> AnyElement {
         let state = self.0.clone();
         let place = canvas(|_, _, _| {}, move |bounds, _, window, cx| {
             let fail = |state: &RefCell<State>, why: String, window: &mut Window| {
                 state.borrow_mut().failed.insert(key.clone(), (hash, why));
                 window.refresh();
             };
-            if !state.borrow().webs.contains_key(&key) {
+            let policy_changed = state.borrow().webs.get(&key).is_some_and(|web| web.capabilities != capabilities);
+            if !state.borrow().webs.contains_key(&key) || policy_changed {
                 // Not borrowed while it is made: WebView2 runs the window's messages meanwhile.
-                match make(&html, window) {
-                    Ok((view, context)) => drop(state.borrow_mut().webs.insert(key.clone(), Web { view, _context: context, html: hash, placed: None, wanted: None })),
+                match make(&html, &capabilities, window) {
+                    Ok((view, context)) => drop(state.borrow_mut().webs.insert(key.clone(), Web { view, _context: context, capabilities: capabilities.clone(), html: hash, placed: None, wanted: None })),
                     Err(e) => return fail(&state, e, window),
                 }
                 #[cfg(target_os = "linux")]
@@ -182,15 +188,22 @@ fn with_base(html: &str, base: &str) -> String {
 
 /// A web view in `window`, hidden until placed, showing `html`.
 #[cfg(feature = "webview")]
-fn make(html: &str, window: &Window) -> Result<(WebView, WebContext), String> {
+fn make(html: &str, capabilities: &[Capability], window: &Window) -> Result<(WebView, WebContext), String> {
     // WebView2 keeps its data beside the exe unless told; that may be read-only.
     let mut context = WebContext::new(Some(std::env::temp_dir().join("portix-webview")));
+    let new_window_allowed = capabilities.to_vec();
     let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_html(html)
         .with_visible(false)
-        // A link that opens a new window goes to the system's browser.
-        .with_new_window_req_handler(|url, _| {
-            let _ = crate::infra::sftp::apps::open_url(&url);
+        // Only the page's own load: a document from elsewhere would not carry the CSP.
+        // WebView2 may report its HTML as a data: URL, so that is allowed too.
+        .with_navigation_handler(|url| ["about:", "data:", "blob:"].iter().any(|s| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s))))
+        // A link that opens a new window goes to the system's browser only when
+        // its origin is one the extension asked Portix to allow.
+        .with_new_window_req_handler(move |url, _| {
+            if may_connect(&new_window_allowed, url.as_str()) {
+                let _ = crate::infra::sftp::apps::open_url(&url);
+            }
             NewWindowResponse::Deny
         });
     #[cfg(target_os = "linux")]
@@ -199,6 +212,31 @@ fn make(html: &str, window: &Window) -> Result<(WebView, WebContext), String> {
     let view = builder.build_as_child(window);
     let view = view.map_err(|e| format!("The page cannot be shown here: {e}."))?;
     Ok((view, context))
+}
+
+#[cfg(feature = "webview")]
+/// A CSP that lets the page reach only the extension's `network` origins;
+/// with none it reaches nothing off-device.
+#[cfg(feature = "webview")]
+fn policy(capabilities: &[Capability]) -> String {
+    let origins = capabilities.iter().filter_map(|cap| match cap {
+        Capability::Network(origin) if origin == ANY_ORIGIN => Some("*"),
+        Capability::Network(origin) => Some(origin.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join(" ");
+    let connect = if origins.is_empty() { "'none'" } else { origins.as_str() };
+    format!("default-src 'none'; img-src data: {origins}; media-src data: {origins}; font-src data: {origins}; style-src 'unsafe-inline' {origins}; script-src 'unsafe-inline' {origins}; connect-src {connect}; form-action 'none'; frame-src 'none'; object-src 'none'")
+}
+
+#[cfg(feature = "webview")]
+fn secure_html(html: &str, capabilities: &[Capability]) -> String {
+    let policy = policy(capabilities);
+    let meta = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">", policy.replace('&', "&amp;").replace('"', "&quot;"));
+    // Place it before every extension-controlled tag so even an early script
+    // is covered. Keep a leading doctype first so standards mode is preserved.
+    let lower = html.to_ascii_lowercase();
+    let at = lower.find("<!doctype").and_then(|start| html[start..].find('>').map(|end| start + end + 1)).unwrap_or(0);
+    format!("{}{meta}{}", &html[..at], &html[at..])
 }
 
 /// GTK's events, run on Portix's own loop while any web view is open.
@@ -259,12 +297,29 @@ mod linux {
 
 #[cfg(all(test, feature = "webview"))]
 mod tests {
-    use super::with_base;
+    use super::*;
 
     #[test]
     fn a_base_goes_in_the_head_once() {
         assert_eq!(with_base("<html><head><title>x</title></head></html>", "https://a.b/c"), "<html><head><base href=\"https://a.b/c\"><title>x</title></head></html>");
         assert_eq!(with_base("<p>hi</p>", "https://a.b/"), "<base href=\"https://a.b/\"><p>hi</p>");
         assert_eq!(with_base("<head><BASE href=x></head>", "https://a.b/"), "<head><BASE href=x></head>");
+    }
+
+    #[test]
+    fn csp_denies_network_without_a_capability() {
+        let none = policy(&[Capability::Storage]);
+        assert!(none.contains("connect-src 'none'") && none.contains("default-src 'none'") && none.contains("form-action 'none'"), "{none}");
+        assert!(!none.contains("http"), "{none}");
+        let one = policy(&[Capability::Network("https://api.example.com".into())]);
+        assert!(one.contains("connect-src https://api.example.com;"), "{one}");
+        assert!(policy(&[Capability::Network(ANY_ORIGIN.into())]).contains("connect-src *;"));
+    }
+
+    #[test]
+    fn the_csp_comes_before_the_page() {
+        let out = secure_html("<!DOCTYPE html><html><head><script>x()</script>", &[]);
+        assert!(out.starts_with("<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\""), "{out}");
+        assert!(out.find("Content-Security-Policy").unwrap() < out.find("<script>").unwrap());
     }
 }

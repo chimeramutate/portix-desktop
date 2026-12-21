@@ -1935,7 +1935,10 @@ impl Workspace {
                     .into_any_element()
             }
             // A web page, in the system's web view laid over its place.
-            Node::Web { html, base, height } => self.extensions.pages.web.element(key, html, base.as_deref(), *height, p),
+            Node::Web { html, base, height } => {
+                let capabilities = self.extensions.installed.iter().find(|i| i.manifest.id == key.0).map(|i| i.manifest.capabilities.as_slice()).unwrap_or(&[]);
+                self.extensions.pages.web.element(key, html, base.as_deref(), *height, capabilities, p)
+            }
             // Text fields and a button; sending gives the fields as a JSON object, and empties the secret ones.
             Node::Form { id, fields, submit, inline, .. } => {
                 let inputs: Vec<(String, bool, Entity<TextInput>)> = fields
