@@ -1566,7 +1566,8 @@ impl Workspace {
         div()
             .flex()
             .gap_5()
-            .child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(248.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx))))
+            // With nothing in `side`, as when the extension hides its list, `main` takes the width.
+            .when(!side.is_empty(), |d| d.child(div().id(gpui::SharedString::from(format!("x-{}-side", key.1))).w(px(248.)).flex_none().h_full().overflow_y_scroll().pr_5().border_r_1().border_color(rgb(p.border)).flex().flex_col().gap_3().children(side.iter().map(|c| self.ext_node(key, c, p, cx)))))
             .child({
                 // A log fills the column and scrolls itself; anything else
                 // scrolls the column, so a long page reaches its end.
