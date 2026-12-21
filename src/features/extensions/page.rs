@@ -709,6 +709,17 @@ fn middle_cut(s: &str, n: usize) -> String {
     s.chars().take(head).chain(std::iter::once('\u{2026}')).chain(s.chars().skip(count - tail)).collect()
 }
 
+/// The most characters a tab's label shows before it ends in "…".
+const TAB_CHARS: usize = 32;
+
+/// `s` in at most `n` characters, cut at its end with "…".
+fn end_cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n || n < 2 {
+        return s.to_owned();
+    }
+    s.chars().take(n - 1).collect::<String>().trim_end().chars().chain(std::iter::once('\u{2026}')).collect()
+}
+
 fn chars_width(chars: usize, min: f32, max: f32) -> f32 {
     (chars as f32 * 7.2 + 8.).clamp(min, max)
 }
@@ -2036,7 +2047,7 @@ impl Workspace {
             Node::Aside { id, main, side, open, toggle, tip, icon } => self.aside(key, id, main, side, *open, toggle.as_deref(), tip.as_deref(), icon.as_deref().and_then(Glyph::named), p, cx).into_any_element(),
             Node::Cards { id, cards, search } => self.ext_cards(key, id, cards, search.as_deref(), p, cx).into_any_element(),
             Node::Steps { steps, .. } => steps_row(p, steps).into_any_element(),
-            Node::Tabs { id, tabs, selected, closable, add, menu, find, closed } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), menu, (*find, closed), p, cx).into_any_element(),
+            Node::Tabs { id, tabs, selected, closable, add, menu, find, closed, dirty } => self.ext_tabs(key, id, tabs, selected.as_deref(), *closable, add.as_deref(), menu, (*find, closed), dirty, p, cx).into_any_element(),
             Node::Split { side, main } => self.split(key, side, main, p, cx).h(px(560.)).into_any_element(),
             Node::Hotbar { id, items, selected, add, main } => {
                 div().flex().gap_5().child(self.hotbar(key, id, items, selected.as_deref(), *add, p, cx)).child(div().flex_1().min_w_0().child(self.ext_node(key, main, p, cx))).into_any_element()
@@ -2841,7 +2852,7 @@ impl Workspace {
     /// a × when closable, and a + at the end when the extension adds tabs.
     /// With `menu`, a right click on a tab opens it as a tree line's menu.
     #[allow(clippy::too_many_arguments)]
-    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, menu: &[String], finder: (bool, &[ExtTab]), p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn ext_tabs(&self, key: &Key, id: &str, tabs: &[ExtTab], selected: Option<&str>, closable: bool, add: Option<&str>, menu: &[String], finder: (bool, &[ExtTab]), dirty: &[String], p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let actions: Vec<MenuAction> = menu.iter().map(|a| (a.clone(), None, false)).collect();
         let menu_view = self.tree_menu_view(key, id, p, cx);
         let event = |name: String, value: String, k: Key| cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| this.extension_call(k.clone(), Some((name.clone(), value.clone())), cx));
@@ -2863,8 +2874,16 @@ impl Workspace {
         let strip = div().id(gpui::SharedString::from(format!("x-{}-{id}-strip", key.1))).min_w_0().overflow_x_scroll().track_scroll(&handle).flex().items_end().children(tabs.iter().enumerate().map(|(ix, t)| {
             let on = selected == Some(t.id.as_str());
             let text = p.text;
+            let group = gpui::SharedString::from(format!("x-{}-{id}-{ix}-tab", key.1));
+            let unsaved = dirty.contains(&t.id);
+            // Cut by characters: gpui keeps a text's first, uncut measure, so a
+            // shrunk label is clipped without its "…". The tooltip has it whole.
+            let shown = end_cut(&t.label, TAB_CHARS);
+            let cut = shown != t.label;
+            let dot = || div().size(px(7.)).flex_none().rounded_full().bg(rgb(if on { p.text } else { p.muted }));
             div()
                 .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}", key.1)))
+                .group(group.clone())
                 .tab_index(0)
                 .flex_none()
                 .flex()
@@ -2872,7 +2891,6 @@ impl Workspace {
                 .gap_2()
                 .px_3()
                 .py(px(6.))
-                .max_w(px(220.))
                 .cursor_pointer()
                 .border_b_2()
                 .border_color(rgb(if on { p.accent } else { p.surface }))
@@ -2880,21 +2898,30 @@ impl Workspace {
                 .when(c, |d| d.text_size(px(z.text)))
                 .text_color(rgb(if on { p.text } else { p.muted }))
                 .hover(move |h| h.text_color(rgb(text)))
-                .child(div().min_w_0().truncate().child(t.label.clone()))
+                .child(div().whitespace_nowrap().child(shown))
+                .when(cut, |d| d.tooltip(portix_ui::tooltip(t.label.clone().into())))
                 .when(closable, |d| {
+                    // Unsaved, a dot holds the ×'s place; pointing at the tab brings the × back.
                     d.child(
                         div()
-                            .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}-close", key.1)))
+                            .relative()
                             .flex_none()
-                            .px_1()
-                            .rounded(px(4.))
-                            .text_color(rgb(p.muted))
-                            .hover(move |h| h.text_color(rgb(text)))
-                            .child("\u{00D7}")
-                            .on_click(event(format!("{id}-close"), t.id.clone(), key.clone()))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                            .child(
+                                div()
+                                    .id(gpui::SharedString::from(format!("x-{}-{id}-{ix}-close", key.1)))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .text_color(rgb(p.muted))
+                                    .hover(move |h| h.text_color(rgb(text)))
+                                    .when(unsaved, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+                                    .child("\u{00D7}")
+                                    .on_click(event(format!("{id}-close"), t.id.clone(), key.clone()))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                            )
+                            .when(unsaved, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().group_hover(group.clone(), |s| s.invisible()).child(dot()))),
                     )
                 })
+                .when(unsaved && !closable, |d| d.child(dot()))
                 .on_click(event(id.to_owned(), t.id.clone(), key.clone()))
                 .when(!actions.is_empty(), |d| {
                     let (k, tid, item, actions) = (key.clone(), id.to_owned(), t.id.clone(), actions.clone());
@@ -3987,6 +4014,9 @@ mod tests {
         assert_eq!(source_parts("node-1").collect::<Vec<_>>(), ["node-1"]);
         assert_eq!(middle_cut("channel-core-system-7c695d4bd8-dkfww", 15), "channel\u{2026}8-dkfww");
         assert_eq!(middle_cut("ledger-0", 15), "ledger-0");
+        assert_eq!(end_cut("GET  Ping the health endpoint", 12), "GET  Ping t\u{2026}");
+        assert_eq!(end_cut("GET  Ping the", 10), "GET  Ping\u{2026}");
+        assert_eq!(end_cut("GET  Ping", 12), "GET  Ping");
     }
 
     #[test]
@@ -3999,7 +4029,7 @@ mod tests {
     #[test]
     fn each_tile_and_tab_keeps_its_own_fields() {
         let tree = |tile: &str, tab: &str| {
-            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] };
+            let tabs = Node::Tabs { id: "logs".into(), tabs: vec![], selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] };
             Node::Hotbar { id: "h".into(), items: vec![], selected: Some(tile.into()), add: true, main: Box::new(Node::Column { children: vec![tabs] }) }
         };
         let a = scope_of(&tree("dev", "1"));
