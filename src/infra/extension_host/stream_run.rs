@@ -151,7 +151,8 @@ fn events(url: &str, headers: &[Header], stop: &AtomicBool, say: &impl Fn(&str, 
     for h in headers {
         builder = builder.header(h.name.trim(), h.value.trim());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    // Redirects are not followed: the target would skip the extension's network check.
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).max_redirects_will_error(false).build().into();
     let answer = agent.run(builder.body(()).map_err(|e| e.to_string())?).map_err(|e| match e {
         ureq::Error::HostNotFound => "That host was not found.".into(),
         ureq::Error::ConnectionFailed | ureq::Error::Io(_) => "Could not connect to that address.".into(),
@@ -212,6 +213,33 @@ mod tests {
         }
         let seen: Vec<_> = got.iter().map(|m| (m.kind.as_str(), m.text.as_str())).collect();
         assert_eq!(seen, [("open", "200 OK"), ("event", "one"), ("event", "tick: a\nb"), ("close", "")]);
+    }
+
+    #[test]
+    fn events_do_not_follow_a_redirect() {
+        // Another port stands for a host the extension was not granted.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let answer = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /inside") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: secret\n\n".to_owned()
+                } else {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/inside\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                };
+                drop(s.write_all(answer.as_bytes()));
+            }
+        });
+        let s = Stream::open(&format!("http://127.0.0.1:{port}/"), vec![]).unwrap();
+        let mut got = Vec::new();
+        while !got.iter().any(|m: &Message| m.kind == "close" || m.kind == "error") {
+            got.extend(s.take(1000));
+        }
+        assert!(got.iter().all(|m| !m.text.contains("secret")), "{:?}", got.iter().map(|m| (&m.kind, &m.text)).collect::<Vec<_>>());
+        assert!(got.iter().any(|m| m.kind == "error" && m.text.contains("302")));
     }
 
     #[test]

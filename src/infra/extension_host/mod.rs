@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use portix_extension::manifest::{Capability, may_run, may_run_ssh};
+use portix_extension::manifest::{Capability, may_connect, may_run, may_run_ssh};
 
 use crate::domain::ssh::connect::{self, Secrets};
 use crate::domain::ssh::profiles::{AuthMethod, Profile};
@@ -262,7 +262,8 @@ impl http::Host for State {
         if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
-        http_send::send(request, http_send::plain(), None, |_| false, &self.stop).map(http_send::text)
+        let capabilities = self.capabilities.clone();
+        http_send::send(request, http_send::plain(), None, |_| false, move |url| may_connect(&capabilities, url), &self.stop).map(http_send::text)
     }
 
     fn send_with(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::Response, String> {
@@ -272,7 +273,8 @@ impl http::Host for State {
     fn send_bytes(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::ResponseBytes, String> {
         self.may_send(&request, &settings)?;
         let data = self.data.clone();
-        http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), &self.stop)
+        let capabilities = self.capabilities.clone();
+        http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.stop)
     }
 
     fn start(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<u32, String> {
@@ -282,7 +284,8 @@ impl http::Host for State {
             return Err(format!("At most {SENDING_MAX} requests go at once: wait for one, or cancel it."));
         }
         let data = self.data.clone();
-        let answer = http_send::start(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), &self.running)?;
+        let capabilities = self.capabilities.clone();
+        let answer = http_send::start(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.running)?;
         self.next_sending += 1;
         self.sending.insert(self.next_sending, answer);
         Ok(self.next_sending)
