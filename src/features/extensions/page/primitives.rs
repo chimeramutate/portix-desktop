@@ -203,6 +203,8 @@ impl Workspace {
                         )
                     })
                     .when(pressable, |d| d.tab_index(0).cursor_pointer())
+                    // An outlined button shows its focus as a button does; a box without a border keeps its look.
+                    .when(pressable && style.border.is_some(), |d| d.focus(|f| f.border_color(rgb(p.text))))
                     .when_some(tip.clone(), |d, t| d.tooltip(portix_ui::tooltip(t.into())))
                     .when(pressable, |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
