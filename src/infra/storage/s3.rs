@@ -9,6 +9,7 @@ use ureq::http::Response;
 use ureq::{Body, SendBody};
 
 use super::{NOT_A_FOLDER, agent, net_error, enc, file_entry, status_error};
+use crate::domain::sftp::files::safe_remote_name;
 use crate::domain::storage::{norm, s3_endpoint, s3_locate, split_url};
 
 /// The body is not hashed: it can be a large file read once. TLS guards it.
@@ -184,13 +185,15 @@ impl S3 {
             for n in root.children() {
                 if n.has_tag_name("CommonPrefixes") {
                     let name = tag_text(n, "Prefix").strip_prefix(prefix.as_str()).unwrap_or("").trim_end_matches('/');
-                    if !name.is_empty() {
+                    // A key the server returns is untrusted: a name with `\`,
+                    // `:` or `..` would escape the download folder on Windows.
+                    if safe_remote_name(name) {
                         out.push(file_entry(&join(name), true, 0, 0));
                     }
                 } else if n.has_tag_name("Contents") {
                     let name = tag_text(n, "Key").strip_prefix(prefix.as_str()).unwrap_or("");
-                    // The folder's own marker object.
-                    if !name.is_empty() && !name.contains('/') {
+                    // The folder's own marker object; and reject unsafe names.
+                    if !name.contains('/') && safe_remote_name(name) {
                         let size = tag_text(n, "Size").parse().unwrap_or(0);
                         out.push(file_entry(&join(name), false, size, iso_seconds(tag_text(n, "LastModified"))));
                     }

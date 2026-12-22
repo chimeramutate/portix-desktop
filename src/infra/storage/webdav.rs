@@ -8,6 +8,7 @@ use ureq::http::Response;
 use ureq::{Body, SendBody};
 
 use super::{NOT_A_FOLDER, agent, net_error, dec, enc, file_entry, status_error};
+use crate::domain::sftp::files::safe_remote_name;
 use crate::domain::storage::{norm, split_url};
 
 const PROPS: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
@@ -77,7 +78,10 @@ impl Dav {
                 let rel = path.strip_prefix(&self.base_path)?;
                 let is_dir = r.descendants().any(|n| n.has_tag_name("collection"));
                 let modified = chrono::DateTime::parse_from_rfc2822(&text(r, "getlastmodified")).map_or(0, |t| t.timestamp());
-                Some(file_entry(&norm(rel), is_dir, text(r, "getcontentlength").parse().unwrap_or(0), modified))
+                let entry = file_entry(&norm(rel), is_dir, text(r, "getcontentlength").parse().unwrap_or(0), modified);
+                // The href is untrusted: a decoded `\` or `:` in the final
+                // component would escape the download folder on Windows.
+                safe_remote_name(&entry.name).then_some(entry)
             })
             .collect()
     }
@@ -155,6 +159,24 @@ mod tests {
         assert_eq!((got[0].path.as_str(), got[0].is_directory), ("/My Docs", true));
         assert_eq!((got[1].path.as_str(), got[1].name.as_str(), got[1].size_bytes), ("/My Docs/a b.txt", "a b.txt", 12));
         assert!(got[1].modified_unix_seconds > 0);
+    }
+
+    #[test]
+    fn traversal_hrefs_are_dropped() {
+        let d = Dav::new("https://cloud.example.com/dav/", "me", "pw").unwrap();
+        // A server (or a man-in-the-middle) returns a final component that
+        // decodes to a Windows traversal (%5C = backslash). It must not
+        // become a downloadable entry: F-3 regression.
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+ <d:response><d:href>/dav/..%5C..%5CStartup%5Cx.bat</d:href>
+  <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>4</d:getcontentlength></d:prop></d:propstat></d:response>
+ <d:response><d:href>/dav/ok.txt</d:href>
+  <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>4</d:getcontentlength></d:prop></d:propstat></d:response>
+</d:multistatus>"#;
+        let got = d.parse(xml);
+        let names: Vec<&str> = got.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["ok.txt"], "only the safe name survives");
     }
 }
 
