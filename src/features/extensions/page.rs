@@ -111,6 +111,11 @@ impl Page {
         self.loud > 0 && self.loud_since.is_some_and(|t| t.elapsed() >= BUSY_AFTER)
     }
 
+    /// When the call it shows as loading began, while it does.
+    fn busy_since(&self) -> Option<Instant> {
+        self.loud_since.filter(|_| self.busy())
+    }
+
     /// A call went out; `sending` is the user's event, none for a redraw.
     fn started(&mut self, sending: Option<(String, String)>, quiet: bool) {
         self.calls += 1;
@@ -1619,7 +1624,7 @@ impl Workspace {
     }
 
     fn split(&self, key: &Key, side: &[Node], main: &[Node], (toggle, icon): (Option<&str>, Option<Glyph>), p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let busy = self.extensions.pages.pages.get(key).is_some_and(Page::busy);
+        let busy = self.extensions.pages.pages.get(key).and_then(Page::busy_since);
         let row = div().id(gpui::SharedString::from(format!("x-{}-split", key.1))).flex();
         let main_col = {
             // A log fills the column and scrolls itself; anything else
@@ -1627,7 +1632,7 @@ impl Workspace {
             let has_log = fills(main);
             let column = div().id(gpui::SharedString::from(format!("x-{}-main", key.1))).relative().flex_1().min_w_0().h_full().flex().flex_col().gap_3();
             let column = if has_log { column } else { column.overflow_y_scroll().pb_6() };
-            column.children(main.iter().map(|c| self.ext_node(key, c, p, cx))).when(busy, |d| d.child(loading_bar(p)))
+            column.children(main.iter().map(|c| self.ext_node(key, c, p, cx))).when_some(busy, |d, since| d.child(busy_time(p, since)))
         };
         let width = self.extensions.pages.split_width.get(key).copied().unwrap_or(240.);
         let side_col = div()
@@ -1895,12 +1900,52 @@ impl Workspace {
         Some(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1).into_any_element())
     }
 
+    /// What a select's open list shows under its options: its note while it
+    /// has none, then its actions, each with its hint under it.
+    fn select_foot(&self, key: &Key, id: &str, note: Option<&str>, actions: &[portix_extension::ui::SelectAction], p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let note = note.filter(|n| !n.is_empty()).map(|n| div().px_3().py(px(6.)).text_sm().text_color(rgb(p.muted)).child(n.to_owned()));
+        let rows = actions.iter().enumerate().map(|(i, a)| {
+            let (k, aid, file) = (key.clone(), a.id.clone(), a.file);
+            div()
+                .id(gpui::SharedString::from(format!("x-{}-{id}-action-{i}", key.1)))
+                .tab_index(0)
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .px_3()
+                .py(px(6.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|h| h.bg(rgb(p.selected)))
+                .focus(|f| f.bg(rgb(p.selected)))
+                .child(div().text_sm().text_color(rgb(p.text)).child(a.label.clone()))
+                .when(!a.hint.is_empty(), |d| d.child(div().text_xs().text_color(rgb(p.muted)).child(a.hint.clone())))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.extensions.pages.open_select = None;
+                    this.extensions.pages.select_search = None;
+                    if file {
+                        Self::pick_file(k.clone(), aid.clone(), Pick::Text, None, cx);
+                    } else {
+                        this.extension_call(k.clone(), Some((aid.clone(), String::new())), cx);
+                    }
+                }))
+        });
+        let rows = div().flex().flex_col().p_1().children(rows);
+        div()
+            .flex()
+            .flex_col()
+            .children(note.map(|n| div().p_1().child(n)))
+            .when(!actions.is_empty(), |d| d.child(rows.border_t_1().border_color(rgb(p.border))))
+            .into_any_element()
+    }
+
     /// A dropdown with its label: above it, or beside it in a row of controls.
     #[allow(clippy::too_many_arguments)]
-    fn select(&self, key: &Key, id: &str, label: &str, options: &[String], selected: Option<&str>, colors: &[portix_extension::ui::Token], search: bool, inline: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn select(&self, key: &Key, id: &str, label: &str, options: &[String], selected: Option<&str>, colors: &[portix_extension::ui::Token], search: bool, (note, actions): (&str, &[portix_extension::ui::SelectAction]), inline: bool, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
         let open = self.extensions.pages.open_select.as_ref() == Some(&(key.clone(), id.to_owned()));
         // More than a screenful gets a search box, as does one that asks; Enter picks the first match.
-        let many = search || options.len() > 8;
+        // With nothing to choose from, there is nothing to search.
+        let many = (search || options.len() > 8) && !options.is_empty();
         let (k1, k2, id1, id2, opts) = (key.clone(), key.clone(), id.to_owned(), id.to_owned(), options.to_vec());
         let dense = self.compact(key);
         let search = self.extensions.pages.select_search.clone().filter(|_| open && many).map(|input| {
@@ -1961,10 +2006,12 @@ impl Workspace {
             .into_arg(),
             self.compact(key),
             &colors.iter().map(|t| primitives::color(p, *t)).collect::<Vec<_>>(),
+            (open && (!actions.is_empty() || (!note.is_empty() && options.is_empty()))).then(|| self.select_foot(key, id, options.is_empty().then_some(note), actions, p, cx)),
         );
         if inline && label.is_empty() {
-            // No label, like a method before an address: as small as its words.
-            return div().flex_none().w(px(120.)).child(list.w_full()).into_any_element();
+            // No label, like a method before an address: as small as its words;
+            // one with actions picks longer names, as gRPC's methods.
+            return div().flex_none().w(px(if actions.is_empty() { 120. } else { 240. })).child(list.w_full()).into_any_element();
         }
         if inline {
             // In a row of controls: the label over it. The selects share the
@@ -2012,7 +2059,7 @@ impl Workspace {
                 .gap_x_4()
                 .gap_y_3()
                 .children(children.iter().map(|c| match c {
-                    Node::Select { id, label, options, selected, colors, search } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, true, p, cx),
+                    Node::Select { id, label, options, selected, colors, search, note, actions } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, (note, actions), true, p, cx),
                     c => self.ext_node(key, c, p, cx),
                 }))
                 .into_any_element(),
@@ -2164,7 +2211,7 @@ impl Workspace {
                     .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
                     .into_any_element()
             }
-            Node::Select { id, label, options, selected, colors, search } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, false, p, cx),
+            Node::Select { id, label, options, selected, colors, search, note, actions } => self.select(key, id, label, options, self.shown(key, id, options, selected.as_deref()), colors, *search, (note, actions), false, p, cx),
             Node::Choice { id, options, selected } => {
                 let on = self.shown(key, id, options, selected.as_deref()).map(str::to_owned);
                 // Too many options for the width scroll sideways, like the tab strip.
@@ -4057,14 +4104,36 @@ impl Workspace {
 /// A column with steps in it is a connection being made: Portix shows it
 /// in a card at the middle of the page, as its own connect screen.
 /// A thin bar sliding along the top of the content while the extension works.
-fn loading_bar(p: &'static Palette) -> impl IntoElement {
+/// How long the call has been running, counting up, where a loading bar was.
+fn busy_time(p: &'static Palette, since: Instant) -> impl IntoElement {
     use gpui::AnimationExt;
-    let accent = p.accent;
-    div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(div().absolute().top_0().h_full().w(gpui::relative(0.3)).bg(rgb(accent)).with_animation(
-        "ext-loading",
-        gpui::Animation::new(Duration::from_millis(1100)).repeat(),
-        |d, t| d.left(gpui::relative(t * 1.3 - 0.3)),
-    ))
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.surface_card))
+        .text_xs()
+        .text_color(rgb(p.muted))
+        .with_animation("ext-busy", gpui::Animation::new(Duration::from_secs(1)).repeat(), move |d, _| d.child(took(since.elapsed())))
+}
+
+/// A time as the API client writes it: ns, µs and ms, then s and m.
+fn took(d: Duration) -> String {
+    match d.as_nanos() {
+        n if n < 1_000 => format!("{n} ns"),
+        n if n < 1_000_000 => format!("{} \u{b5}s", n / 1_000),
+        _ => match d.as_millis() {
+            m if m < 1_000 => format!("{m} ms"),
+            // Cut, not rounded, so 9999 ms stays under 10 s.
+            m if m < 10_000 => format!("{}.{:02} s", m / 1000, m % 1000 / 10),
+            m if m < 60_000 => format!("{}.{} s", m / 1000, m % 1000 / 100),
+            m => format!("{} m {:02} s", m / 60_000, m / 1000 % 60),
+        },
+    }
 }
 
 fn connecting(n: &Node) -> bool {
@@ -4172,6 +4241,9 @@ mod tests {
         assert!(!page.busy(), "a call just sent is not shown as loading");
         page.loud_since = Instant::now().checked_sub(BUSY_AFTER);
         assert!(page.busy(), "one still running after a moment is");
+        assert!(page.busy_since().is_some());
+        let times = [850, 420_500, 999_999, 7_000_000, 1_234_000_000, 12_345_000_000, 65_000_000_000].map(|n| took(Duration::from_nanos(n)));
+        assert_eq!(times, ["850 ns", "420 \u{b5}s", "999 \u{b5}s", "7 ms", "1.23 s", "12.3 s", "1 m 05 s"]);
         page.loud = 0;
         assert!(!page.busy());
     }

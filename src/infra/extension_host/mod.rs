@@ -101,6 +101,10 @@ struct State {
     next_sending: u32,
     /// How long the last answer given took, in nanoseconds, for `took-nanos`.
     took: u64,
+    /// The nanoseconds since opening of each message the last `take` gave.
+    taken: Vec<u64>,
+    /// How long the last gRPC call took, in nanoseconds.
+    grpc_took: u64,
     /// `http::start` sends not finished yet, cancelled ones too.
     running: Arc<AtomicUsize>,
 }
@@ -343,7 +347,14 @@ impl grpc::Host for State {
         if !portix_extension::manifest::may_connect(&self.capabilities, &request.url) {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
-        grpc_call::call(request, &self.stop)
+        let started = std::time::Instant::now();
+        let answer = grpc_call::call(request, &self.stop);
+        self.grpc_took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        answer
+    }
+
+    fn took_nanos(&mut self) -> u64 {
+        self.grpc_took
     }
 }
 
@@ -365,7 +376,14 @@ impl streams::Host for State {
     }
 
     fn take(&mut self, id: u32, wait_ms: u32) -> Vec<streams::Message> {
-        self.streams.get(&id).map_or_else(Vec::new, |s| s.take(wait_ms))
+        let got = self.streams.get(&id).map_or_else(Vec::new, |s| s.take_timed(wait_ms));
+        let (messages, nanos) = got.into_iter().unzip();
+        self.taken = nanos;
+        messages
+    }
+
+    fn take_nanos(&mut self) -> Vec<u64> {
+        self.taken.clone()
     }
 
     fn close(&mut self, id: u32) {
@@ -487,6 +505,8 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         sending: std::collections::HashMap::new(),
         next_sending: 0,
         took: 0,
+        taken: Vec::new(),
+        grpc_took: 0,
         running: Arc::default(),
     };
     let mut store = Store::new(engine(), state);
