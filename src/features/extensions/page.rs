@@ -300,6 +300,15 @@ fn tab_matches(label: &str, query: &str) -> bool {
     q.is_empty() || label.to_lowercase().contains(&q)
 }
 
+/// What a tab shows before its label: its icon, for what kind of thing it holds,
+/// and its tag, such as an HTTP method styled as the tree's; each in its own colour or `plain`.
+fn tab_marks(t: &ExtTab, plain: u32, p: &Palette) -> Vec<AnyElement> {
+    let tint = |c: Option<portix_extension::ui::Token>| c.map_or(plain, |c| primitives::color(p, c));
+    let icon = Glyph::named(&t.icon).map(|g| gpui::img(crate::ui::icons::glyph(g, tint(t.icon_color))).size(px(14.)).flex_none().into_any_element());
+    let tag = (!t.tag.is_empty()).then(|| div().flex_none().font_family(crate::ui::MONO).text_size(px(TREE_TAG)).font_weight(FontWeight::BOLD).text_color(rgb(tint(t.tag_color))).child(t.tag.clone()).into_any_element());
+    icon.into_iter().chain(tag).collect()
+}
+
 /// Main's sizes, or the smaller ones of a compact view.
 fn sizes(compact: bool) -> Sizes {
     if compact {
@@ -3052,11 +3061,7 @@ impl Workspace {
                 .when(c, |d| d.text_size(px(z.text)))
                 .text_color(rgb(if on { p.text } else { p.muted }))
                 .hover(move |h| h.text_color(rgb(text)))
-                // An icon says what kind of thing the tab holds, in its own colour or the label's.
-                .when_some(Glyph::named(&t.icon), |d, g| {
-                    let tint = t.icon_color.map_or(if on { p.text } else { p.muted }, |c| primitives::color(p, c));
-                    d.child(gpui::img(crate::ui::icons::glyph(g, tint)).size(px(14.)).flex_none())
-                })
+                .children(tab_marks(t, if on { p.text } else { p.muted }, p))
                 .child(div().whitespace_nowrap().child(shown))
                 .when(cut, |d| d.tooltip(portix_ui::tooltip(t.label.clone().into())))
                 .when(closable, |d| {
@@ -3156,7 +3161,7 @@ impl Workspace {
         let Some(input) = input else { return div().relative().flex_none().child(chevron) };
         let query = input.read(cx).text();
         // (event name, tab) for every tab the query keeps: open ones first.
-        let pick = |c: &[ExtTab], name: String| c.iter().filter(|t| tab_matches(&t.label, &query)).map(|t| (name.clone(), t.clone())).collect::<Vec<_>>();
+        let pick = |c: &[ExtTab], name: String| c.iter().filter(|t| tab_matches(&format!("{} {}", t.tag, t.label), &query)).map(|t| (name.clone(), t.clone())).collect::<Vec<_>>();
         let open_rows = pick(tabs, tid.clone());
         let closed_rows = pick(closed, format!("{tid}-reopen"));
         // Enter with nothing typed stays on the tab in front.
@@ -3179,6 +3184,9 @@ impl Workspace {
                 .text_color(rgb(if on { p.accent } else { p.text }))
                 .hover(|h| h.bg(rgb(p.selected)))
                 .focus(|f| f.bg(rgb(p.selected)))
+                .gap_2()
+                // In one column, as the tree has them, so the labels line up.
+                .when(!t.icon.is_empty() || !t.tag.is_empty(), |d| d.child(div().w(px(36.)).flex_none().flex().items_center().children(tab_marks(&t, if on { p.accent } else { p.text }, p))))
                 .child(div().min_w_0().truncate().child(t.label))
                 .on_click(cx.listener(move |this: &mut Workspace, _: &ClickEvent, _, cx| {
                     this.extensions.pages.tab_find = None;
