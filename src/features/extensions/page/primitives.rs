@@ -245,6 +245,10 @@ impl Workspace {
                             let typed = e.keystroke.unparse();
                             if let Some(k) = keys.iter().find(|k| k.keys == typed) {
                                 cx.stop_propagation();
+                                // A box that picks a file picks it on its keys too, as on its click.
+                                if let Some(pick) = pick {
+                                    return Self::pick_file(kk.clone(), k.event.clone(), pick, None, cx);
+                                }
                                 this.live_flush(&kk, cx);
                                 this.extension_call(kk.clone(), Some((k.event.clone(), String::new())), cx);
                             }
