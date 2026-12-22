@@ -271,6 +271,13 @@ fn delete(store: &Path, id: &str) -> Result<Vec<Profile>, String> {
     store::load_profiles(store)
 }
 
+/// A profile the card menu's Delete asks about, in a dialog over the window.
+pub(crate) struct DeletingProfile {
+    pub id: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// Adapts a Workspace listener to the `form_widgets` callbacks.
 fn on(
     cx: &mut Context<Workspace>,
@@ -570,12 +577,92 @@ impl Workspace {
         .detach();
     }
 
-    /// The card menu's Delete: the panel opens on the profile and asks there.
+    /// The card menu's Delete: a dialog over the window asks, as a tunnel's
+    /// Delete does; the form stays as it was.
     pub(crate) fn request_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_target(Target::Edit(id.clone()), window, cx);
-        if self.panel.as_ref().is_some_and(|p| p.editing.as_ref() == Some(&id)) {
-            self.panel_delete(cx);
+        self.deleting_profile = Some(DeletingProfile { id, busy: false, error: None });
+        window.focus(&self.dialog_focus);
+        cx.notify();
+    }
+
+    pub(crate) fn close_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting_profile.as_ref().is_some_and(|d| !d.busy) {
+            self.deleting_profile = None;
+            window.focus(&self.grid_focus);
+            cx.notify();
         }
+    }
+
+    fn delete_dialog_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.deleting_profile else { return };
+        if d.busy || !jump_dependents(&d.id, &self.profiles).is_empty() {
+            return;
+        }
+        let id = d.id.clone();
+        d.busy = true;
+        d.error = None;
+        cx.notify();
+        let store = self.store.clone();
+        let is_storage = self.profiles.iter().any(|p| p.id == id && p.storage.is_some());
+        let keep = self.profiles.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let gone = id.clone();
+            let result = runtime()
+                .spawn_blocking(move || if is_storage { storage::delete(&home(), &id).map(|()| keep) } else { delete(&store, &id) })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(list) => {
+                    this.set_profiles(list);
+                    this.deleting_profile = None;
+                    // A form open on the profile goes with it.
+                    if this.panel.as_ref().is_some_and(|p| p.editing.as_deref() == Some(gone.as_str())) {
+                        this.close_panel(window, cx);
+                    }
+                    this.select_id("");
+                    window.focus(&this.grid_focus);
+                    cx.notify();
+                }
+                Err(e) => {
+                    if let Some(d) = &mut this.deleting_profile {
+                        d.busy = false;
+                        d.error = Some(e);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The Delete question over the window; refused, with why, while another profile jumps through it.
+    pub(crate) fn profile_delete_dialog(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let d = self.deleting_profile.as_ref()?;
+        let name = self.profiles.iter().find(|x| x.id == d.id).map_or("this profile", |x| x.name.as_str());
+        let muted = |t: String| div().text_sm().text_color(rgb(p.muted)).child(t).into_any_element();
+        let blocked = dependents_notice(&jump_dependents(&d.id, &self.profiles));
+        let cancel = button(p, "profile-delete-no", if blocked.is_some() { "Close" } else { "Cancel" }, false)
+            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_delete_dialog(w, cx)));
+        let (title, mut body, buttons) = match blocked {
+            Some(why) => (format!("{name} can't be deleted"), vec![muted(format!("{why} Change their jump host first."))], vec![cancel.into_any_element()]),
+            None => {
+                let yes = danger_button(p, "profile-delete-yes", if d.busy { "Deleting\u{2026}" } else { "Delete" })
+                    .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.delete_dialog_confirmed(w, cx)));
+                (format!("Delete {name}?"), vec![muted("The profile and its saved password are removed from this computer.".into())], vec![cancel.into_any_element(), yes.into_any_element()])
+            }
+        };
+        body.extend(d.error.clone().map(|e| div().text_sm().text_color(rgb(p.danger)).child(e).into_any_element()));
+        Some(
+            div()
+                .key_context("Dialog")
+                .track_focus(&self.dialog_focus)
+                .on_action(cx.listener(|this, _: &crate::app::actions::DialogCancel, w, cx| this.close_delete_dialog(w, cx)))
+                .on_action(cx.listener(|this, _: &crate::app::actions::DialogConfirm, w, cx| this.delete_dialog_confirmed(w, cx)))
+                .absolute()
+                .inset_0()
+                .child(crate::ui::dialogs::overlay(p, title, body, buttons))
+                .into_any_element(),
+        )
     }
 
     fn panel_delete(&mut self, cx: &mut Context<Self>) {
