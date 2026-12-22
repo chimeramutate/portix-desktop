@@ -284,7 +284,10 @@ impl Workspace {
                         }
                     }))
                     .child(input)
-                    .when(empty && !placeholder.is_empty(), |d| d.child(div().absolute().top(px(7.)).left(px(11.)).text_sm().text_color(rgb(p.muted)).child(placeholder.clone())))
+                    .when(empty && !placeholder.is_empty(), |d| d.child(div().absolute().top(px(7.)).left(px(11.)).text_sm().text_color(rgb(p.muted))
+                        // One line in a narrow field: cut with an ellipsis, never wrapped over what is below.
+                        .when(!multiline, |d| d.right(px(11.)).truncate())
+                        .child(placeholder.clone())))
                     .into_any_element()
             }
             Node::Scroll { id, style, children, lazy } => self.scroll(key, id, style, children, *lazy, p, cx),
