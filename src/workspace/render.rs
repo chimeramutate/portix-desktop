@@ -73,6 +73,7 @@ impl Render for Workspace {
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
             .key_context("Workspace")
             .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| this.extension_key(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if this.resizing || this.drop_hint.is_some() {
                     this.resizing = false;

@@ -1118,7 +1118,7 @@ impl Workspace {
         let tree = page.and_then(|p| p.tree.as_ref());
         // A split fills the page, each side scrolling on its own; anything else scrolls as one.
         if let Some(Ok(Node::Split { side, main, toggle, icon })) = tree {
-            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(self.split(&key, side, main, (toggle.as_deref(), icon.as_deref().and_then(Glyph::named)), p, cx).flex_1().min_h_0().px_5().pb_5()).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element();
+            return self.header(&label, p, cx).when(c, |d| d.text_size(px(z.text))).relative().size_full().flex().flex_col().children(self.range_dialog_view(p, cx)).child(div().flex_1().min_h_0().flex().px_5().pb_5().child(self.split(&key, side, main, (toggle.as_deref(), icon.as_deref().and_then(Glyph::named)), p, cx).size_full())).when(self.has_console(&key), |d| d.children(self.console_view(&key.0, p, cx)).children(self.status_bar(&key.0, p, cx))).children(self.confirm_view(&key, p, cx)).into_any_element();
         }
         // A hotbar runs down the page's left; beside it, its view laid out as above.
         if let Some(Ok(Node::Hotbar { id, items, selected, add, main })) = tree {
@@ -1618,14 +1618,15 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_3()
-            .map(|d| if toggle.is_some() { d.w(px(width)).pr_5() } else { d.w(px(248.)).pr_5().border_r_1().border_color(rgb(p.border)) })
+            .map(|d| if toggle.is_some() { d.w(px(width)) } else { d.w(px(248.)).pr_5().border_r_1().border_color(rgb(p.border)) })
             .children(side.iter().map(|c| self.ext_node(key, c, p, cx)));
         let Some(toggle) = toggle else {
             // With nothing in `side`, as when the extension hides its list, `main` takes the width.
             return row.gap_5().when(!side.is_empty(), |d| d.child(side_col)).child(main_col);
         };
         // The line is dragged: to size the column, to the left to shut it, and
-        // shut, it stays at the left to drag it open again.
+        // shut, it stays at the left to drag it open again. It runs flush down
+        // the column's right edge; the strip to its right is where it is caught.
         let open = !side.is_empty();
         let (k, t, group) = (key.clone(), toggle.to_owned(), gpui::SharedString::from(format!("x-{}-split-line", key.1)));
         let (border, muted) = (p.border, p.muted);
@@ -1633,23 +1634,40 @@ impl Workspace {
             .id(gpui::SharedString::from(format!("x-{}-split-edge", key.1)))
             .group(group.clone())
             .flex_none()
-            .w(px(16.))
+            .w(px(9.))
             .h_full()
             .flex()
-            .justify_center()
             .cursor(CursorStyle::ResizeLeftRight)
-            .when(!open, |d| d.tooltip(portix_ui::tooltip("Drag to the right to open".into())))
             .on_drag(DraggedSplit(key.clone()), |d, _, _, cx| cx.new(|_| d.clone()))
             .child(div().w(px(1.)).h_full().bg(rgb(border)).group_hover(group, move |h| h.w(px(2.)).bg(rgb(muted))));
-        row.on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedSplit>, _, cx| {
+        let (kw, tw) = (key.clone(), toggle.to_owned());
+        row.on_drop(cx.listener(move |this, d: &DraggedSplit, _, cx| {
+            // Let go open, the extension hears the width, to lay its column out for it.
+            // Shut, nothing: an older extension takes any value but `shut` as open.
+            let shown = matches!(this.extensions.pages.pages.get(&kw).and_then(|p| p.tree.as_ref()), Some(Ok(Node::Split { side, .. })) if !side.is_empty());
+            if d.0 == kw
+                && shown
+                && let Some(w) = this.extensions.pages.split_width.get(&kw).copied()
+            {
+                this.extension_call(kw.clone(), Some((tw.clone(), format!("{w:.0}"))), cx);
+            }
+        }))
+        .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedSplit>, _, cx| {
             if e.drag(cx).0 != k {
                 return;
             }
-            let at = f32::from(e.event.position.x - e.bounds.origin.x) - 8.;
+            // From the row's left, where the column starts: the page's padding is outside the row.
+            let at = f32::from(e.event.position.x - e.bounds.origin.x);
             // Near the left it shuts; pulled past it, it opens.
             let wanted = if open { at >= 120. } else { at > 160. };
             if wanted {
-                this.extensions.pages.split_width.insert(k.clone(), split_width(at, f32::from(e.bounds.size.width)));
+                let w = split_width(at, f32::from(e.bounds.size.width));
+                let old = this.extensions.pages.split_width.insert(k.clone(), w);
+                // Open, the extension hears the width as it goes, each 8 px, so its
+                // column changes its layout under the pointer rather than on letting go.
+                if open && old.is_none_or(|o| (o / 8.).floor() != (w / 8.).floor()) {
+                    this.extension_call(k.clone(), Some((t.clone(), format!("{w:.0}"))), cx);
+                }
             }
             if wanted != open {
                 this.extension_call(k.clone(), Some((t.clone(), if wanted { "open" } else { "shut" }.into())), cx);
@@ -3286,6 +3304,32 @@ impl Workspace {
             });
         }
         cx.notify();
+    }
+
+    /// A key with Cmd or Ctrl the page's boxes ask for, when the focus is not in
+    /// the box (on the window, or in another part of the page): the box's own
+    /// handler takes it first when the focus is inside. Cmd+F goes by `Find`.
+    pub(crate) fn extension_key(&mut self, e: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let m = &e.keystroke.modifiers;
+        if !(m.platform || m.control) || matches!(e.keystroke.key.as_str(), "f") {
+            return;
+        }
+        let Some(key) = self.extensions.pages.current.clone().filter(|_| self.view == View::ExtensionView) else { return };
+        let Some(Ok(tree)) = self.extensions.pages.pages.get(&key).and_then(|p| p.tree.as_ref()) else { return };
+        let typed = e.keystroke.unparse();
+        let mut event = None;
+        each(tree, &mut |n| {
+            if let Node::Box { keys, .. } = n
+                && event.is_none()
+            {
+                event = keys.iter().find(|k| k.keys == typed).map(|k| k.event.clone());
+            }
+        });
+        if let Some(event) = event {
+            cx.stop_propagation();
+            self.live_flush(&key, cx);
+            self.extension_call(key, Some((event, String::new())), cx);
+        }
     }
 
     /// Puts the cursor in the find bar of the log on screen (Cmd+F).
