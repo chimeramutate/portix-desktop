@@ -28,10 +28,10 @@ serde_json = "1"
 # Extension manifests are TOML, as in Zed; already in the lock through another crate.
 toml = "0.8"
 # The extension rules, shared with the portix-extension tool so both check the same way.
-portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "c71c8df6b5945cf5414d3940171abff1f898965d" }
+portix-extension = { git = "https://github.com/chimeramutate/portix-extension", rev = "d4494ff8416a15a970413fc378f9960f43d5133d" }
 # Runs extensions' code: WebAssembly components, sandboxed.
-wasmtime = "=48.0.7"
-wasmtime-wasi = "=48.0.7"
+wasmtime = "=48.0.12"
+wasmtime-wasi = "=48.0.12"
 # Downloads the Store's list and packages (rustls, no OpenSSL).
 ureq = "3"
 url = "2"

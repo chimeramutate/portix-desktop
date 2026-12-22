@@ -119,6 +119,19 @@ pub fn join_remote(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
+/// Whether a single listing-entry name is safe to turn into a local path on
+/// any platform. SFTP already checks this server-side; S3 and WebDAV do not,
+/// so the storage backends filter their listings through this. `\` and `:`
+/// are rejected everywhere, not just on Windows: a storage path uses `/`
+/// alone, so a name carrying a Windows separator or drive can only be an
+/// attempt to escape the download folder on a Windows client.
+pub fn safe_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':', '\0'])
+}
+
 pub fn parent_remote(path: &str) -> String {
     match path.trim_end_matches('/').rfind('/') {
         Some(0) | None => "/".into(),
@@ -237,6 +250,21 @@ mod tests {
         assert_eq!(parent_remote("/x/y"), "/x");
         assert_eq!(parent_remote("/x"), "/");
         assert_eq!(parent_remote("/"), "/");
+    }
+
+    #[test]
+    fn safe_remote_name_blocks_traversal() {
+        // Normal names pass.
+        assert!(safe_remote_name("report.pdf"));
+        assert!(safe_remote_name("a b (final).txt"));
+        // Escapes a storage backend must never hand to a local join.
+        assert!(!safe_remote_name(""));
+        assert!(!safe_remote_name("."));
+        assert!(!safe_remote_name(".."));
+        assert!(!safe_remote_name("a/b"));
+        assert!(!safe_remote_name("..\\..\\Startup\\x.bat"));
+        assert!(!safe_remote_name("C:\\Windows\\x.dll"));
+        assert!(!safe_remote_name("x\0y"));
     }
 
     #[test]
