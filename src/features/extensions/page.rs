@@ -1658,8 +1658,10 @@ impl Workspace {
             }
             // From the row's left, where the column starts: the page's padding is outside the row.
             let at = f32::from(e.event.position.x - e.bounds.origin.x);
-            // Near the left it shuts; pulled past it, it opens.
-            let wanted = if open { at >= 120. } else { at > 160. };
+            // Near the left it shuts; pulled a little way out, it opens at once at its
+            // narrowest and follows the pointer from there. The gap between the two keeps
+            // it from flickering at the edge.
+            let wanted = if open { at >= 40. } else { at > 48. };
             if wanted {
                 let w = split_width(at, f32::from(e.bounds.size.width));
                 let old = this.extensions.pages.split_width.insert(k.clone(), w);
@@ -1671,6 +1673,10 @@ impl Workspace {
             }
             if wanted != open {
                 this.extension_call(k.clone(), Some((t.clone(), if wanted { "open" } else { "shut" }.into())), cx);
+                // Opened, it hears its width too, so it is laid out for it from the first frame.
+                if let Some(w) = this.extensions.pages.split_width.get(&k).copied().filter(|_| wanted) {
+                    this.extension_call(k.clone(), Some((t.clone(), format!("{w:.0}"))), cx);
+                }
             }
             cx.notify();
         }))
