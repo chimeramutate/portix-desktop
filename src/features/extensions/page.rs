@@ -3052,6 +3052,11 @@ impl Workspace {
                 .when(c, |d| d.text_size(px(z.text)))
                 .text_color(rgb(if on { p.text } else { p.muted }))
                 .hover(move |h| h.text_color(rgb(text)))
+                // An icon says what kind of thing the tab holds, in its own colour or the label's.
+                .when_some(Glyph::named(&t.icon), |d, g| {
+                    let tint = t.icon_color.map_or(if on { p.text } else { p.muted }, |c| primitives::color(p, c));
+                    d.child(gpui::img(crate::ui::icons::glyph(g, tint)).size(px(14.)).flex_none())
+                })
                 .child(div().whitespace_nowrap().child(shown))
                 .when(cut, |d| d.tooltip(portix_ui::tooltip(t.label.clone().into())))
                 .when(closable, |d| {
