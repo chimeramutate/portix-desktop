@@ -229,6 +229,11 @@ pub struct Pages {
     live_typed: HashMap<(Key, String), u64>,
     /// Live forms typed in whose fields have not gone to the extension yet.
     live_pending: HashSet<(Key, String)>,
+    /// Calls made so far, numbering each one's drawing.
+    calls: u64,
+    /// The call that last sent each live form's fields: a drawing from before it
+    /// still has the old text and must not put it back over what was typed.
+    live_sent: HashMap<(Key, String), u64>,
     /// Table search boxes and log find bars: (view, table id or `LOG`).
     searches: HashMap<(Key, String), Entity<TextInput>>,
     /// Which hotbar tile, tab and nav item each view shows: its fields and
@@ -767,6 +772,7 @@ impl Pages {
         self.live.retain(|((ext, _), _), _| ext != id);
         self.live_typed.retain(|((ext, _), _), _| ext != id);
         self.live_pending.retain(|((ext, _), _)| ext != id);
+        self.live_sent.retain(|((ext, _), _), _| ext != id);
         self.searches.retain(|((ext, _), _), _| ext != id);
         self.scope.retain(|(ext, _), _| ext != id);
         self.found.retain(|(ext, _), _| ext != id);
@@ -840,16 +846,18 @@ impl Workspace {
         self.call(key, event, false, cx);
     }
 
-    fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) {
+    fn call(&mut self, key: Key, event: Option<(String, String)>, quiet: bool, cx: &mut Context<Self>) -> u64 {
         if !quiet {
             self.extensions.pages.copied_cell = None;
             self.extensions.pages.copied.remove(&key);
             self.extensions.pages.picked.remove(&key);
         }
         let (ext, view) = key.clone();
-        let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return };
+        let Some(installed) = self.extensions.installed.iter().find(|i| i.manifest.id == ext && i.enabled) else { return 0 };
         let capabilities = installed.manifest.capabilities.clone();
         let pages = &mut self.extensions.pages;
+        pages.calls += 1;
+        let seq = pages.calls;
         let runner = pages.runners.entry(ext.clone()).or_insert_with(|| start_runner(&ext, capabilities));
         let sending = event.clone().filter(|_| !quiet);
         let sent = event.map(|(id, value)| runner.event(&view, &id, &value));
@@ -988,7 +996,8 @@ impl Workspace {
                         i.on_edit_variable(edit_variable.clone());
                     });
                     // A new value replaces the text; the same text, sent back after a change, leaves the cursor be.
-                    if pages.given.get(&k) != Some(&value) {
+                    let stale = pages.live_sent.get(&(k.0.clone(), k.1.clone())).is_some_and(|&sent| seq < sent);
+                    if !stale && pages.given.get(&k) != Some(&value) {
                         if input.read(cx).text() != value {
                             input.update(cx, |i, _| {
                                 i.set_text(&value);
@@ -1075,6 +1084,7 @@ impl Workspace {
             });
         })
         .detach();
+        seq
     }
 
     /// Whether the view is drawn at the smaller sizes, by its manifest.
@@ -1517,7 +1527,8 @@ impl Workspace {
                 (event, serde_json::to_string(&rows).unwrap_or_default())
             }
         };
-        self.call(at.0.clone(), Some((event, value)), true, cx);
+        let seq = self.call(at.0.clone(), Some((event, value)), true, cx);
+        self.extensions.pages.live_sent.insert(at.clone(), seq);
     }
 
     /// Key and value rows to edit, each with an on box and a ×, and an empty one to add a row.
