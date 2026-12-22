@@ -3254,7 +3254,8 @@ impl Workspace {
             .flex_none()
             .child(chevron)
             .child(gpui::deferred(cover).with_priority(1))
-            .child(gpui::deferred(gpui::anchored().offset(gpui::point(px(0.), px(32.))).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2))
+            // It already sits under the chevron; a small gap only.
+            .child(gpui::deferred(gpui::anchored().offset(gpui::point(px(0.), px(4.))).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2))
     }
 
     /// Moves a log's find bar to the next or previous match.
