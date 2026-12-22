@@ -200,29 +200,33 @@ interface http {
     took-nanos: func() -> u64;
 }
 
-/// Connections that stay open: a WebSocket, or server-sent events. Each needs
-/// a `network` capability for its address, as `http` does (ws:// as http://,
-/// wss:// as https://). An extension has at most 8 open at once.
+/// Connections that stay open: a WebSocket, server-sent events, or a TCP
+/// connection. Each needs a `network` capability for its address, as `http`
+/// does (ws:// and tcp:// as http://, wss:// and tls:// as https://). An
+/// extension has at most 8 open at once.
 interface streams {
     use http.{header};
 
     /// Something a stream brought or did.
     record message {
-        /// "open", "text", "binary", "event", "close" or "error".
+        /// "open", "text", "binary", "event", "bytes", "close" or "error".
         kind: string,
         /// A text message or an event's data; for "binary" its size; for
-        /// "event" with a name other than message, `name: data`; for "close"
-        /// and "error", why.
+        /// "event" with a name other than message, `name: data`; for "bytes",
+        /// what a TCP connection read, in base64; for "close" and "error", why.
         text: string,
         /// Milliseconds since `open`.
         at: u32,
     }
 
-    /// Opens a WebSocket for ws:// and wss://, or for http:// and https:// a
-    /// GET whose answer is read as server-sent events. Gives its id; "open"
-    /// or "error" comes first in `take`.
+    /// Opens a WebSocket for ws:// and wss://, for http:// and https:// a
+    /// GET whose answer is read as server-sent events, or for tcp://host:port
+    /// and tls://host:port a TCP connection, TLS on the second (Portix 0.1.24
+    /// and later; before, those are refused). Gives its id; "open" or "error"
+    /// comes first in `take`. A TCP connection takes no headers.
     open: func(url: string, headers: list<header>) -> result<u32, string>;
-    /// Sends a text message on an open WebSocket.
+    /// Sends a text message on an open WebSocket, or on a TCP connection the
+    /// bytes that `text` holds in base64.
     send: func(id: u32, text: string) -> result<_, string>;
     /// What came since the last call, oldest first: waits up to `wait-ms`
     /// (at most 1000) for the first when nothing is there yet.

@@ -1,5 +1,5 @@
-//! `stream` for extensions: a WebSocket or server-sent events, each read on
-//! its own thread into a channel that `take` empties.
+//! `stream` for extensions: a WebSocket, server-sent events or a TCP
+//! connection, each read on its own thread into a channel that `take` empties.
 
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,9 +35,11 @@ impl Stream {
         let url = url.trim().to_owned();
         let lower = url.to_ascii_lowercase();
         let ws = lower.starts_with("ws://") || lower.starts_with("wss://");
-        if !ws && !lower.starts_with("http://") && !lower.starts_with("https://") {
-            return Err(format!("{url} is not a ws://, wss://, http:// or https:// address."));
+        let tcp = lower.starts_with("tcp://") || lower.starts_with("tls://");
+        if !ws && !tcp && !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(format!("{url} is not a ws://, wss://, http://, https://, tcp:// or tls:// address."));
         }
+        let place = if tcp { Some(host_port(&url)?) } else { None };
         let (out, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
@@ -46,7 +48,16 @@ impl Stream {
             let at = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             out.send(Message { kind: kind.into(), text: clip(text), at }).is_ok()
         };
-        let tx = if ws {
+        let tx = if let Some((host, port)) = place {
+            let (tx, texts) = mpsc::channel();
+            let tls = lower.starts_with("tls://");
+            std::thread::spawn(move || {
+                if let Err(why) = socket(&host, port, tls, &texts, &quit, &say) {
+                    say("error", why);
+                }
+            });
+            Some(tx)
+        } else if ws {
             let (tx, texts) = mpsc::channel();
             std::thread::spawn(move || {
                 if let Err(why) = websocket(&url, &headers, &texts, &quit, &say) {
@@ -66,7 +77,7 @@ impl Stream {
     }
 
     pub fn send(&self, text: String) -> Result<(), String> {
-        let tx = self.tx.as_ref().ok_or("Only a WebSocket takes messages.")?;
+        let tx = self.tx.as_ref().ok_or("Only a WebSocket or a TCP connection takes messages.")?;
         tx.send(text).map_err(|_| "The connection is closed.".into())
     }
 
@@ -145,6 +156,71 @@ fn websocket(url: &str, headers: &[Header], texts: &Receiver<String>, stop: &Ato
         }
     }
 }
+
+/// The host and port of tcp://host:port or tls://host:port.
+fn host_port(url: &str) -> Result<(String, u16), String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r).trim_end_matches('/');
+    let bad = || format!("{url} is not an address like tcp://host:port.");
+    if rest.contains(['/', '?', '#', '@']) {
+        return Err(bad());
+    }
+    let (host, port) = rest.rsplit_once(':').ok_or_else(bad)?;
+    let port = port.parse::<u16>().map_err(|_| bad())?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return Err(bad());
+    }
+    Ok((host.to_owned(), port))
+}
+
+/// A TCP connection, TLS on it for `tls`: what is sent comes as base64, what is read goes as base64.
+// ponytail: the server's certificate is always checked; a broker with its own CA would want a setting.
+fn socket(host: &str, port: u16, tls: bool, texts: &Receiver<String>, stop: &AtomicBool, say: &impl Fn(&str, String) -> bool) -> Result<(), String> {
+    use base64::Engine;
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    use tokio_rustls::rustls;
+
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|_| "That host was not found.".to_owned())?.collect();
+    let tcp = addrs.iter().find_map(|a| std::net::TcpStream::connect_timeout(a, Duration::from_secs(10)).ok()).ok_or("Could not connect to that address.")?;
+    // Reads give up after a moment, so sends and Stop are seen.
+    tcp.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
+    drop(tcp.set_nodelay(true));
+    let mut conn: Box<dyn ReadWrite> = if tls {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|e| e.to_string())?.with_root_certificates(roots).with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| format!("{host} is not a host name."))?;
+        let client = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+        Box::new(rustls::StreamOwned::new(client, tcp))
+    } else {
+        Box::new(tcp)
+    };
+    say("open", String::new());
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        for text in texts.try_iter() {
+            let bytes = b64.decode(text.trim()).map_err(|_| "What was sent is not base64.".to_owned())?;
+            conn.write_all(&bytes).and_then(|()| conn.flush()).map_err(|e| super::http_send::io_said(&e))?;
+        }
+        match conn.read(&mut buf) {
+            Ok(0) => {
+                say("close", String::new());
+                return Ok(());
+            }
+            Ok(n) => drop(say("bytes", b64.encode(&buf[..n]))),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(super::http_send::io_said(&e)),
+        }
+    }
+}
+
+trait ReadWrite: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> ReadWrite for T {}
 
 fn events(url: &str, headers: &[Header], stop: &AtomicBool, say: &impl Fn(&str, String) -> bool) -> Result<(), String> {
     let mut builder = ureq::http::Request::builder().method("GET").uri(url).header("Accept", "text/event-stream");
@@ -263,5 +339,28 @@ mod tests {
         }
         assert_eq!((got[0].kind.as_str(), got[1].kind.as_str(), got[1].text.as_str()), ("open", "text", "hi"));
         assert!(Stream::open("ftp://x", vec![]).is_err());
+    }
+
+    #[test]
+    fn echoes_bytes_on_a_tcp_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = std::io::Read::read(&mut s, &mut buf).unwrap();
+            s.write_all(&buf[..n]).unwrap();
+        });
+        let s = Stream::open(&format!("tcp://127.0.0.1:{port}"), vec![]).unwrap();
+        // 0x10 0x00 0xff: bytes that are not text.
+        s.send("EAD/".into()).unwrap();
+        let mut got = Vec::new();
+        while !got.iter().any(|m: &Message| m.kind == "close" || m.kind == "error") {
+            got.extend(s.take(1000));
+        }
+        let seen: Vec<_> = got.iter().map(|m| (m.kind.as_str(), m.text.as_str())).collect();
+        assert_eq!(seen, [("open", ""), ("bytes", "EAD/"), ("close", "")]);
+        assert!(Stream::open("tcp://127.0.0.1", vec![]).is_err());
+        assert!(Stream::open("tcp://host:1/path", vec![]).is_err());
     }
 }
