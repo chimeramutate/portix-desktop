@@ -212,19 +212,22 @@ mod tests {
         rt.spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut conn = h2::server::handshake(tcp).await.unwrap();
+            // Each request on its own task: the connection must keep being polled while the body is read.
             while let Some(Ok((request, mut reply))) = conn.accept().await {
-                assert_eq!(request.uri().path(), "/echo.Echo/Say");
-                assert_eq!(request.headers()["authorization"], "Bearer t");
-                let mut body = request.into_body();
-                let mut got = Vec::new();
-                while let Some(Ok(c)) = body.data().await {
-                    got.extend_from_slice(&c);
-                }
-                let mut send = reply.send_response(http::Response::builder().header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
-                send.send_data(Bytes::from(got), false).unwrap();
-                let mut trailers = http::HeaderMap::new();
-                trailers.insert("grpc-status", "0".parse().unwrap());
-                send.send_trailers(trailers).unwrap();
+                tokio::spawn(async move {
+                    assert_eq!(request.uri().path(), "/echo.Echo/Say");
+                    assert_eq!(request.headers()["authorization"], "Bearer t");
+                    let mut body = request.into_body();
+                    let mut got = Vec::new();
+                    while let Some(Ok(c)) = body.data().await {
+                        got.extend_from_slice(&c);
+                    }
+                    let mut send = reply.send_response(http::Response::builder().header("content-type", "application/grpc").body(()).unwrap(), false).unwrap();
+                    send.send_data(Bytes::from(got), false).unwrap();
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    send.send_trailers(trailers).unwrap();
+                });
             }
         });
         let request = Request {
