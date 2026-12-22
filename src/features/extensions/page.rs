@@ -3325,14 +3325,18 @@ impl Workspace {
         let typed = e.keystroke.unparse();
         let mut event = None;
         each(tree, &mut |n| {
-            if let Node::Box { keys, .. } = n
+            if let Node::Box { keys, pick, .. } = n
                 && event.is_none()
             {
-                event = keys.iter().find(|k| k.keys == typed).map(|k| k.event.clone());
+                event = keys.iter().find(|k| k.keys == typed).map(|k| (k.event.clone(), *pick));
             }
         });
-        if let Some(event) = event {
+        if let Some((event, pick)) = event {
             cx.stop_propagation();
+            // A box that picks a file picks it on its keys too, as on its click.
+            if let Some(pick) = pick {
+                return Self::pick_file(key, event, pick, None, cx);
+            }
             self.live_flush(&key, cx);
             self.extension_call(key, Some((event, String::new())), cx);
         }
