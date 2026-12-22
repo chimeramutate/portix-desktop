@@ -5734,7 +5734,7 @@ dependencies = [
 [[package]]
 name = "portix-terminal"
 version = "0.26.0"
-source = "git+https://github.com/chimeramutate/portix-terminal?rev=57428e641b496c616eeabc770390b6b6d2a5b93d#57428e641b496c616eeabc770390b6b6d2a5b93d"
+source = "git+https://github.com/chimeramutate/portix-terminal?rev=c190ab2c2dd377a7ab3f8ae01de19b445edf7402#c190ab2c2dd377a7ab3f8ae01de19b445edf7402"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
