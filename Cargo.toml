@@ -19,10 +19,10 @@ webview = ["dep:wry", "dep:gtk"]
 [dependencies]
 roxmltree = "0.20"
 # All UI comes from the portix-ui kit; its gpui is reached as `portix_ui::gpui`.
-portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "dffda9422144182ae185b27a46ccf191b158e81e" }
+portix-ui = { git = "https://github.com/chimeramutate/portix-ui", rev = "032f353eb8850aeaf68196444415662197524b50" }
 # First-run tours.
-portix-tour = { git = "https://github.com/chimeramutate/portix-tour", rev = "01ac6e3b49a260d97a97ee5fe7c55eac6c1fdb3f" }
-portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "c190ab2c2dd377a7ab3f8ae01de19b445edf7402" }
+portix-tour = { git = "https://github.com/chimeramutate/portix-tour", rev = "50b10521192205fa96335c4622f8ffa83a440bc1" }
+portix-terminal = { git = "https://github.com/chimeramutate/portix-terminal", rev = "bbe21a24e808edada822e019f1f4938e8aef5de5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Extension manifests are TOML, as in Zed; already in the lock through another crate.

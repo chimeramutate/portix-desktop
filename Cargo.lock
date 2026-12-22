@@ -3368,9 +3368,9 @@ dependencies = [
 
 [[package]]
 name = "grid"
-version = "0.18.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12101ecc8225ea6d675bc70263074eab6169079621c2186fe0c66590b2df9681"
+checksum = "b40ca9252762c466af32d0b1002e91e4e1bc5398f77455e55474deb466355ff5"
 
 [[package]]
 name = "group"
@@ -5621,7 +5621,7 @@ dependencies = [
 [[package]]
 name = "portix-gpui"
 version = "0.2.2"
-source = "git+https://github.com/chimeramutate/portix-gpui?rev=067e61b98cfbae445eed16d1e3fd91e9fa3432a8#067e61b98cfbae445eed16d1e3fd91e9fa3432a8"
+source = "git+https://github.com/chimeramutate/portix-gpui?rev=7d5f8c1b781362a1a9ebf1b624c865e5e66df825#7d5f8c1b781362a1a9ebf1b624c865e5e66df825"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
@@ -5734,7 +5734,7 @@ dependencies = [
 [[package]]
 name = "portix-terminal"
 version = "0.26.0"
-source = "git+https://github.com/chimeramutate/portix-terminal?rev=c190ab2c2dd377a7ab3f8ae01de19b445edf7402#c190ab2c2dd377a7ab3f8ae01de19b445edf7402"
+source = "git+https://github.com/chimeramutate/portix-terminal?rev=bbe21a24e808edada822e019f1f4938e8aef5de5#bbe21a24e808edada822e019f1f4938e8aef5de5"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5759,7 +5759,7 @@ dependencies = [
 [[package]]
 name = "portix-tour"
 version = "0.1.0"
-source = "git+https://github.com/chimeramutate/portix-tour?rev=01ac6e3b49a260d97a97ee5fe7c55eac6c1fdb3f#01ac6e3b49a260d97a97ee5fe7c55eac6c1fdb3f"
+source = "git+https://github.com/chimeramutate/portix-tour?rev=50b10521192205fa96335c4622f8ffa83a440bc1#50b10521192205fa96335c4622f8ffa83a440bc1"
 dependencies = [
  "portix-ui",
 ]
@@ -5767,7 +5767,7 @@ dependencies = [
 [[package]]
 name = "portix-ui"
 version = "0.1.0"
-source = "git+https://github.com/chimeramutate/portix-ui?rev=dffda9422144182ae185b27a46ccf191b158e81e#dffda9422144182ae185b27a46ccf191b158e81e"
+source = "git+https://github.com/chimeramutate/portix-ui?rev=032f353eb8850aeaf68196444415662197524b50#032f353eb8850aeaf68196444415662197524b50"
 dependencies = [
  "anyhow",
  "portix-gpui",
@@ -7773,9 +7773,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.9.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13e5d13f79d558b5d353a98072ca8ca0e99da429467804de959aa8c83c9a004"
+checksum = "41ba83ebaf2954d31d05d67340fd46cebe99da2b7133b0dd68d70c65473a437b"
 dependencies = [
  "arrayvec",
  "grid",
