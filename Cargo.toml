@@ -35,7 +35,7 @@ wasmtime-wasi = "=48.0.7"
 # Downloads the Store's list and packages (rustls, no OpenSSL).
 ureq = "3"
 url = "2"
-portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "9ad5d047fff19083097f9381556745814a6e34ea" }
+portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "cd13cfb108e605788ac063817dd6ee9b39b970d2" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
 # gRPC for extensions: HTTP/2 over TCP or TLS.
 h2 = "0.4"
