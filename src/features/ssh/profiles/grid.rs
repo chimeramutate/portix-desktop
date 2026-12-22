@@ -1,12 +1,20 @@
 //! The Profiles view: the group list, and the profiles as gallery cards or list rows.
 
 use portix_ui::{self as ui, Icon, Palette, gpui};
-use gpui::{Context, MouseButton, Window, div, prelude::*};
+use gpui::{ClickEvent, Context, FontWeight, MouseButton, Window, div, prelude::*, px, rgb};
 
 use super::item::Layout;
 use crate::app::actions::{Down, EditProfile, Left, NewProfile, Open, Right, Up};
 use crate::domain::ssh::profiles::Profile;
 use crate::workspace::{Workspace, title};
+
+/// A path under the home folder as `~/…`, as people write it.
+fn tilde(path: &std::path::Path) -> String {
+    match crate::infra::ssh::backend::home().and_then(|h| path.strip_prefix(h).ok().map(std::path::Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
 
 impl Workspace {
     pub(crate) fn visible(&self) -> Vec<&Profile> {
@@ -64,6 +72,76 @@ impl Workspace {
         )
     }
 
+    /// With no profiles yet: what to start with, each a click away, as the API client's start page.
+    fn profiles_start(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mac = cfg!(target_os = "macos");
+        let cap = |k: &'static str| {
+            div().min_w(px(22.)).h(px(22.)).px_1().flex().items_center().justify_center().rounded(px(4.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_card)).text_xs().text_color(rgb(p.muted)).child(k)
+        };
+        let row = |ix: usize, label: &'static str, keys: &[&'static str], run: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            div()
+                .id(("profiles-start", ix))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .w_full()
+                .px_2()
+                .py_1()
+                .min_h(px(30.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .hover(|d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
+                .focus(|d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
+                .child(label)
+                .child(div().flex().gap_1().children(keys.iter().map(|k| cap(k))))
+                // The grid closes the form on a press; this one opens it instead.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // The second press of a double click on a dialog's Delete lands here once the
+                // dialog is gone; only a press of its own opens anything.
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    if e.click_count() < 2 {
+                        run(this, window, cx)
+                    }
+                }))
+        };
+        use super::panel::{Target, Type};
+        let new_ssh: &[&'static str] = if mac { &["\u{2318}", "N"] } else { &["Ctrl", "N"] };
+        div().size_full().flex().items_center().justify_center().child(
+            div()
+                .w(px(340.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text)).child("No profiles yet"))
+                .child(div().text_sm().text_color(rgb(p.muted)).text_center().child("Add a server or a storage connection, or bring in the ones you have."))
+                .child(
+                    div()
+                        .mt_3()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(row(0, "New SSH server", new_ssh, |this, w, cx| this.request_target(Target::New(Type::Ssh), w, cx)))
+                        .child(row(1, "New S3 storage", &[], |this, w, cx| this.request_target(Target::New(Type::S3), w, cx)))
+                        .child(row(2, "New WebDAV connection", &[], |this, w, cx| this.request_target(Target::New(Type::WebDav), w, cx)))
+                        .child(row(3, "Import profiles\u{2026}", &[], |this, w, cx| this.open_io(super::profile_io::IoDialog::Import, w, cx))),
+                )
+                .child(
+                    div()
+                        .mt_3()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .text_center()
+                        .child(format!("Import takes Portix, ~/.ssh, CSV, PuTTY, MobaXterm and SecureCRT. Profiles are saved to {}.", tilde(&self.store))),
+                ),
+        )
+    }
+
     pub(crate) fn grid(&self, p: &'static Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(err) = &self.load_error {
             return ui::message(
@@ -81,14 +159,7 @@ impl Workspace {
                 .on_action(cx.listener(|this, _: &NewProfile, window, cx| this.request_panel(None, window, cx)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.request_close_panel(window, cx)))
                 .size_full()
-                .child(ui::message(
-                    p,
-                    "No SSH profiles yet",
-                    format!(
-                        "Add one with New profile, or bring them in from Portix, ~/.ssh, CSV, PuTTY, MobaXterm or SecureCRT with Import / Export. They are saved to {}.",
-                        self.store.display()
-                    ),
-                ))
+                .child(self.profiles_start(p, cx))
                 .into_any_element();
         }
 

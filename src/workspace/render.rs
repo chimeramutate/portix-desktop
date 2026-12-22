@@ -64,10 +64,11 @@ impl Render for Workspace {
         let theme_picker = self.theme_picker(p, cx);
         let extension_dialog = self.extension_dialog(p, cx);
         let tunnels_dialog = self.tunnels_dialog(p, cx);
+        let profile_delete = self.profile_delete_dialog(p, cx);
         let tour = self.tour_view(p, window, cx);
         let appearance = self.appearance_view(p, cx);
         let io_dialog = self.io_dialog_view(p, cx);
-        let covered = io_dialog.is_some() || file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tunnels_dialog.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
+        let covered = io_dialog.is_some() || file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tunnels_dialog.is_some() || profile_delete.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -238,6 +239,7 @@ impl Render for Workspace {
             .children(theme_picker)
             .children(extension_dialog)
             .children(tunnels_dialog)
+            .children(profile_delete)
             .children(tour)
             .children(appearance)
             .children(io_dialog)

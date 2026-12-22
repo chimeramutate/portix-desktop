@@ -233,6 +233,8 @@ pub struct Workspace {
     pub(crate) dialog_focus: FocusHandle,
     /// The profile side panel; kept across view and group switches.
     pub(crate) panel: Option<ProfilePanel>,
+    /// The profile the card menu's Delete is asking about.
+    pub(crate) deleting_profile: Option<crate::features::ssh::profiles::panel::DeletingProfile>,
     pub(crate) footer: footer::Footer,
     /// ssh id the footer poll is for.
     pub(crate) polled: Option<String>,
@@ -385,6 +387,7 @@ impl Workspace {
             asking: None,
             dialog_focus: cx.focus_handle(),
             panel: None,
+            deleting_profile: None,
             footer: footer::Footer::Loading,
             polled: None,
             poll: None,
