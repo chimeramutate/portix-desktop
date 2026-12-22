@@ -231,6 +231,9 @@ interface streams {
     /// What came since the last call, oldest first: waits up to `wait-ms`
     /// (at most 1000) for the first when nothing is there yet.
     take: func(id: u32, wait-ms: u32) -> list<message>;
+    /// Nanoseconds since `open` of each message the last `take` gave, in
+    /// order: finer than their `at` (Portix 0.1.26 and later).
+    take-nanos: func() -> list<u64>;
     /// Closes it; nothing more comes.
     close: func(id: u32);
 }
@@ -274,6 +277,9 @@ interface grpc {
     /// Sends the call and waits until the server ends it, or why there is
     /// no answer (no connection, not HTTP/2, a timeout, Cancel).
     call: func(request: request) -> result<answer, string>;
+    /// Nanoseconds the last `call` took: finer than its answer's `millis`
+    /// (Portix 0.1.26 and later).
+    took-nanos: func() -> u64;
 }
 
 /// The user's SSH profiles that the user allowed this extension to use, in

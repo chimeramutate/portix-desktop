@@ -18,7 +18,8 @@ const WAIT_MAX: u32 = 1000;
 const TEXT_MAX: usize = 1 << 20;
 
 pub struct Stream {
-    rx: Receiver<Message>,
+    /// Each message, with the nanoseconds since opening when it came.
+    rx: Receiver<(Message, u64)>,
     /// Text to send, for a WebSocket.
     tx: Option<Sender<String>>,
     stop: Arc<AtomicBool>,
@@ -45,8 +46,10 @@ impl Stream {
         let quit = stop.clone();
         let started = Instant::now();
         let say = move |kind: &str, text: String| {
-            let at = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-            out.send(Message { kind: kind.into(), text: clip(text), at }).is_ok()
+            let took = started.elapsed();
+            let at = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+            let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            out.send((Message { kind: kind.into(), text: clip(text), at }, nanos)).is_ok()
         };
         let tx = if let Some((host, port)) = place {
             let (tx, texts) = mpsc::channel();
@@ -81,8 +84,9 @@ impl Stream {
         tx.send(text).map_err(|_| "The connection is closed.".into())
     }
 
-    pub fn take(&self, wait_ms: u32) -> Vec<Message> {
-        let mut got: Vec<Message> = self.rx.try_iter().collect();
+    /// What came since the last call, each with its nanoseconds since opening.
+    pub fn take_timed(&self, wait_ms: u32) -> Vec<(Message, u64)> {
+        let mut got: Vec<(Message, u64)> = self.rx.try_iter().collect();
         if got.is_empty()
             && let Ok(m) = self.rx.recv_timeout(Duration::from_millis(wait_ms.min(WAIT_MAX).into()))
         {
@@ -90,6 +94,11 @@ impl Stream {
             got.extend(self.rx.try_iter());
         }
         got
+    }
+
+    #[cfg(test)]
+    pub fn take(&self, wait_ms: u32) -> Vec<Message> {
+        self.take_timed(wait_ms).into_iter().map(|(m, _)| m).collect()
     }
 }
 
@@ -288,11 +297,14 @@ mod tests {
         });
         let s = Stream::open(&format!("http://127.0.0.1:{port}/"), vec![]).unwrap();
         let mut got = Vec::new();
-        while !got.iter().any(|m: &Message| m.kind == "close" || m.kind == "error") {
-            got.extend(s.take(1000));
+        while !got.iter().any(|(m, _): &(Message, u64)| m.kind == "close" || m.kind == "error") {
+            got.extend(s.take_timed(1000));
         }
-        let seen: Vec<_> = got.iter().map(|m| (m.kind.as_str(), m.text.as_str())).collect();
+        let seen: Vec<_> = got.iter().map(|(m, _)| (m.kind.as_str(), m.text.as_str())).collect();
         assert_eq!(seen, [("open", "200 OK"), ("event", "one"), ("event", "tick: a\nb"), ("close", "")]);
+        // The nanoseconds go on from each other and agree with the milliseconds.
+        assert!(got.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert!(got.iter().all(|(m, nanos)| nanos / 1_000_000 == u64::from(m.at)));
     }
 
     #[test]

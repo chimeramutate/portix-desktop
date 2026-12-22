@@ -301,7 +301,7 @@ pub fn dropdown(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false, false, &[])
+    dropdown_in(p, id, current, open, options, None, on_toggle, on_pick, false, false, &[], None)
 }
 
 /// A floating dropdown with a search box at the top of its list, for a
@@ -319,8 +319,9 @@ pub fn floating_dropdown_search(
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     compact: bool,
     colors: &[u32],
+    foot: Option<AnyElement>,
 ) -> Stateful<Div> {
-    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true, compact, colors)
+    dropdown_in(p, id, current, open, options, search, on_toggle, on_pick, true, compact, colors, foot)
 }
 
 /// Each floating dropdown's button width, from its last paint, by id.
@@ -349,6 +350,7 @@ fn dropdown_in(
     floating: bool,
     compact: bool,
     colors: &[u32],
+    foot: Option<AnyElement>,
 ) -> Stateful<Div> {
     // An option's own colour, if it has one, as HTTP methods each do.
     let tint = |ix: usize| colors.get(ix).copied();
@@ -362,6 +364,8 @@ fn dropdown_in(
     };
     let width = widths().lock().unwrap().get(&id).copied().unwrap_or(px(120.));
     let shown = matching_options(&options, &query);
+    // A foot of actions with hints needs room for a hint to read on one line.
+    let wide = foot.is_some();
     let none = shown.is_empty();
     let list = shown.into_iter().map(|(ix, label)| {
         let on_pick = on_pick.clone();
@@ -428,7 +432,7 @@ fn dropdown_in(
         )
         .when(open, |d| {
             // A long list scrolls inside the panel instead of running off the window.
-            let items = div().id(SharedString::from(format!("{id}-list"))).w_full().flex().flex_col().p_1().max_h(px(280.)).overflow_y_scroll().children(list).when(none, |d| d.child(div().px_3().py(px(6.)).text_sm().text_color(rgb(p.muted)).child("No match")));
+            let items = div().id(SharedString::from(format!("{id}-list"))).w_full().flex().flex_col().p_1().max_h(px(280.)).overflow_y_scroll().children(list).when(none && !(options.is_empty() && foot.is_some()), |d| d.child(div().px_3().py(px(6.)).text_sm().text_color(rgb(p.muted)).child("No match")));
             let panel = div()
                 .flex()
                 .flex_col()
@@ -438,7 +442,9 @@ fn dropdown_in(
                 .bg(rgb(p.surface))
                 .overflow_hidden()
                 .when_some(search, |d, input| d.child(div().when(compact, |d| d.p_1p5()).when(!compact, |d| d.p_2()).flex().flex_col().border_b_1().border_color(rgb(p.border)).child(input)))
-                .child(items);
+                // With no options, the foot alone: no empty list above it.
+                .when(!options.is_empty(), |d| d.child(items))
+                .children(foot);
             if floating {
                 // Drawn after everything else, so it covers what is below and takes its clicks.
                 // Under it, a cover over the whole window: a press anywhere
@@ -456,7 +462,7 @@ fn dropdown_in(
                     .child(deferred(cover).with_priority(1))
                     // As wide as the button at least, wider for long options, so a long name reads whole;
                     // moved left as far as needed to stay in the window, as a select at its right edge is.
-                    .child(div().absolute().top_full().left_0().child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel.when(compact, |d| d.w(width.max(px(240.)))).when(!compact, |d| d.min_w(width).max_w(px(560.))).mt_1().occlude().shadow_lg())).with_priority(2)))
+                    .child(div().absolute().top_full().left_0().child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel.when(compact, |d| d.w(width.max(px(240.)))).when(!compact, |d| d.min_w(width).max_w(px(560.))).when(wide, |d| d.w(width.max(px(360.)))).mt_1().occlude().shadow_lg())).with_priority(2)))
             } else {
                 d.child(panel)
             }

@@ -30,7 +30,11 @@ pub fn call(request: Request, stop: &AtomicBool) -> Result<Answer, String> {
             match tokio::time::timeout(Duration::from_millis(50), &mut work).await {
                 Ok(answer) => return answer,
                 Err(_) if stop.load(Ordering::SeqCst) => return Err("Cancelled.".into()),
-                Err(_) if limit.is_some_and(|l| started.elapsed() >= l) => return Err(format!("No answer within {} ms.", limit.unwrap_or_default().as_millis())),
+                Err(_) if limit.is_some_and(|l| started.elapsed() >= l) => {
+                    // As an HTTP request says it: whole seconds in s.
+                    let l = limit.unwrap_or_default();
+                    return Err(if l.as_millis().is_multiple_of(1000) { format!("No answer within {} s.", l.as_secs()) } else { format!("No answer within {} ms.", l.as_millis()) });
+                }
                 Err(_) => {}
             }
         }
