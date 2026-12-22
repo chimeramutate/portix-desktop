@@ -46,6 +46,11 @@ impl Workspace {
         self.all_themes().find(|t| !name.is_empty() && t.name == name).unwrap_or(self.theme)
     }
 
+    /// The open terminal's theme: its profile's own or the app's.
+    fn shown_theme(&self) -> Theme {
+        self.sessions.get(self.active_session).map_or(self.theme, |s| self.theme_for(&s.profile_id))
+    }
+
     /// Recolors every open terminal after the app's theme, a profile or the extensions changed.
     pub(crate) fn restyle_terminals(&mut self, cx: &mut Context<Self>) {
         for s in &self.sessions {
@@ -64,6 +69,28 @@ impl Workspace {
             self.open_error = Some(("Theme not saved".into(), e));
         }
         cx.notify();
+    }
+
+    /// A pick in the open terminal's list: its profile's theme when the
+    /// profile names one, so the profile form shows it too; else the app's.
+    fn pick_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        let Some(id) = self.sessions.get(self.active_session).map(|s| s.profile_id.clone()) else {
+            return self.set_terminal_theme(theme, cx);
+        };
+        let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id && !p.terminal_theme.is_empty()) else {
+            return self.set_terminal_theme(theme, cx);
+        };
+        profile.terminal_theme = theme.name.into();
+        if let Some(panel) = self.panel.as_mut().filter(|p| p.editing.as_deref() == Some(id.as_str())) {
+            panel.draft.terminal_theme = theme.name.into();
+            if let Some(o) = panel.original.as_mut() {
+                o.terminal_theme = theme.name.into();
+            }
+        }
+        if let Err(e) = crate::infra::ssh::store::set_field(&self.store, &id, "terminalTheme", theme.name) {
+            self.open_error = Some(("Theme not saved".into(), e));
+        }
+        self.restyle_terminals(cx);
     }
 
     fn set_option_as_meta(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -116,7 +143,7 @@ impl Workspace {
             .cursor_pointer()
             .hover(|h| h.bg(rgb(p.surface_dark)))
             .focus(|f| f.bg(rgb(p.surface_dark)))
-            .tooltip(ui::tooltip(format!("Terminal theme: {}", self.theme.name).into()))
+            .tooltip(ui::tooltip(format!("Terminal theme: {}", self.shown_theme().name).into()))
             .child(gpui::img(glyph(Glyph::Palette, p.muted)).size(px(16.)))
             .on_click(cx.listener(|this, _, window, cx| this.open_theme_picker(window, cx)))
             .into_any_element()
@@ -131,12 +158,13 @@ impl Workspace {
         // Dark and light apart: a light theme is a different decision, not one more row.
         // Built-in themes first, then those switched-on extensions add; ids keep rows apart.
         let all: Vec<(usize, Theme)> = self.all_themes().enumerate().collect();
+        let shown = self.shown_theme();
         let builtin = PRESETS.len();
         let group = |title: &'static str, keep: &dyn Fn(usize, &Theme) -> bool, cx: &mut Context<Self>| {
             let rows = all
                 .iter()
                 .filter(|(i, t)| keep(*i, t))
-                .map(|&(i, t)| theme_row(("theme", i), &t, t.name.into(), None, t.name == self.theme.name, p).on_click(cx.listener(move |this, _, _, cx| this.set_terminal_theme(t, cx))))
+                .map(|&(i, t)| theme_row(("theme", i), &t, t.name.into(), None, t.name == shown.name, p).on_click(cx.listener(move |this, _, _, cx| this.pick_theme(t, cx))))
                 .collect::<Vec<_>>();
             (!rows.is_empty()).then(|| {
                 div()
@@ -149,11 +177,10 @@ impl Workspace {
         let dark = group("Dark", &|i, t| i < builtin && !t.is_light(), cx);
         let light = group("Light", &|i, t| i < builtin && t.is_light(), cx);
         let from_extensions = group("From extensions", &|i, _| i >= builtin, cx);
-        // The list sets the app's theme; say so when this tab's profile has its own.
+        // Say when a pick changes this tab's profile rather than the app's theme.
         let own = self.sessions.get(self.active_session).and_then(|s| {
-            let t = self.theme_for(&s.profile_id);
-            self.profiles.iter().any(|p| p.id == s.profile_id && p.terminal_theme == t.name)
-                .then(|| format!("{} uses {} from its profile. This list sets the theme for the others.", s.name, t.name))
+            self.profiles.iter().any(|p| p.id == s.profile_id && p.terminal_theme == shown.name)
+                .then(|| format!("{} has its own theme. A pick here changes it in the profile.", s.name))
         });
         let close = div()
             .id("theme-close")
