@@ -200,12 +200,15 @@ fn socket(host: &str, port: u16, tls: bool, texts: &Receiver<String>, stop: &Ato
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        if stop.load(Ordering::SeqCst) {
-            return Ok(());
-        }
+        // Stop is read before what was sent goes out: whatever was sent before closing, a goodbye
+        // such as MQTT's DISCONNECT, still reaches the server.
+        let stopping = stop.load(Ordering::SeqCst);
         for text in texts.try_iter() {
             let bytes = b64.decode(text.trim()).map_err(|_| "What was sent is not base64.".to_owned())?;
             conn.write_all(&bytes).and_then(|()| conn.flush()).map_err(|e| super::http_send::io_said(&e))?;
+        }
+        if stopping {
+            return Ok(());
         }
         match conn.read(&mut buf) {
             Ok(0) => {
@@ -362,5 +365,23 @@ mod tests {
         assert_eq!(seen, [("open", ""), ("bytes", "EAD/"), ("close", "")]);
         assert!(Stream::open("tcp://127.0.0.1", vec![]).is_err());
         assert!(Stream::open("tcp://host:1/path", vec![]).is_err());
+    }
+
+    #[test]
+    fn what_is_sent_before_closing_still_goes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            drop(std::io::Read::read_to_end(&mut s, &mut got));
+            got
+        });
+        let s = Stream::open(&format!("tcp://127.0.0.1:{port}"), vec![]).unwrap();
+        while !s.take(1000).iter().any(|m| m.kind == "open") {}
+        // MQTT's DISCONNECT, then closed at once.
+        s.send("4AA=".into()).unwrap();
+        drop(s);
+        assert_eq!(server.join().unwrap(), [0xE0, 0]);
     }
 }
