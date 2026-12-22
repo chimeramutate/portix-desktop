@@ -36,7 +36,11 @@ pub fn ssh_timeouts(path: &Path) -> [u64; 3] {
 
 /// Applies the saved limits to new connections and SFTP commands.
 pub fn apply_ssh_timeouts(timeouts: [u64; 3]) {
-    *ACTIVE_SSH_TIMEOUTS.lock().unwrap() = timeouts.map(|seconds| seconds.max(1));
+    let [connect, auth, sftp] = timeouts.map(|seconds| seconds.max(1));
+    *ACTIVE_SSH_TIMEOUTS.lock().unwrap() = [connect, auth, sftp];
+    // portix-ssh keeps its own limits for reaching the server and signing in;
+    // without this they stayed at 15 s whatever was set here.
+    crate::infra::ssh::backend::ssh::set_timeouts(connect, auth, sftp);
 }
 
 pub fn active_ssh_timeouts() -> [u64; 3] {

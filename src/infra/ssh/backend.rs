@@ -461,6 +461,12 @@ pub mod ssh {
         ForwardInfo { id: f.id.clone(), profile_id: f.profile_id.clone(), local_port: f.local_port, remote_host: f.remote_host.clone(), remote_port: f.remote_port, socks: f.socks, reverse: f.reverse }
     }
 
+    /// The limits, in seconds, for connections opened from now on: reaching
+    /// the server, signing in and one SFTP command.
+    pub fn set_timeouts(connect: u64, auth: u64, sftp: u64) {
+        real::set_timeouts(connect, auth, sftp);
+    }
+
     /// Trusted for this run only; known_hosts is never written.
     pub fn trust_host_key(host: String, port: u16, fingerprint: String) -> anyhow::Result<()> {
         if !on() {
