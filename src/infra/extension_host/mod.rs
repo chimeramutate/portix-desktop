@@ -8,6 +8,7 @@
 //! the user accepted at install.
 
 mod grpc_call;
+mod http_next;
 mod http_send;
 mod process_run;
 mod stream_run;
@@ -101,6 +102,8 @@ struct State {
     next_sending: u32,
     /// How long the last answer given took, in nanoseconds, for `took-nanos`.
     took: u64,
+    /// The version the last answer given came over, for `answer-version`.
+    took_version: http::Version,
     /// The nanoseconds since opening of each message the last `take` gave.
     taken: Vec<u64>,
     /// How long the last gRPC call took, in nanoseconds.
@@ -269,7 +272,7 @@ impl http::Host for State {
             return Err(format!("This extension may not connect to {}.", request.url));
         }
         let capabilities = self.capabilities.clone();
-        let sent = http_send::send(request, http_send::plain(), None, |_| false, move |url| may_connect(&capabilities, url), &self.stop);
+        let sent = http_send::send(request, http_send::plain(), http::Version::Http1, None, |_| false, move |url| may_connect(&capabilities, url), &self.stop);
         self.timed(sent).map(http_send::text)
     }
 
@@ -278,14 +281,22 @@ impl http::Host for State {
     }
 
     fn send_bytes(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<http::ResponseBytes, String> {
+        self.send_over(request, settings, payload, http::Version::Http1)
+    }
+
+    fn send_over(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>, version: http::Version) -> Result<http::ResponseBytes, String> {
         self.may_send(&request, &settings)?;
         let data = self.data.clone();
         let capabilities = self.capabilities.clone();
-        let sent = http_send::send(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.stop);
+        let sent = http_send::send(request, settings, version, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.stop);
         self.timed(sent)
     }
 
     fn start(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>) -> Result<u32, String> {
+        self.start_over(request, settings, payload, http::Version::Http1)
+    }
+
+    fn start_over(&mut self, request: http::Request, settings: http::Settings, payload: Option<http::Payload>, version: http::Version) -> Result<u32, String> {
         self.may_send(&request, &settings)?;
         // Cancelled sends still run, so cancel and send again cannot pile up threads.
         if self.sending.len().max(self.running.load(Ordering::SeqCst)) >= SENDING_MAX {
@@ -293,7 +304,7 @@ impl http::Host for State {
         }
         let data = self.data.clone();
         let capabilities = self.capabilities.clone();
-        let answer = http_send::start(request, settings, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.running)?;
+        let answer = http_send::start(request, settings, version, payload, |p| crate::infra::extensions::picked(&data, p), move |url| may_connect(&capabilities, url), &self.running)?;
         self.next_sending += 1;
         self.sending.insert(self.next_sending, answer);
         Ok(self.next_sending)
@@ -317,13 +328,18 @@ impl http::Host for State {
     fn took_nanos(&mut self) -> u64 {
         self.took
     }
+
+    fn answer_version(&mut self) -> http::Version {
+        self.took_version
+    }
 }
 
 impl State {
-    /// The answer, its time kept for `took-nanos`.
+    /// The answer, its time kept for `took-nanos` and its version for `answer-version`.
     fn timed(&mut self, sent: Result<http_send::Timed, String>) -> Result<http::ResponseBytes, String> {
-        sent.map(|(r, took)| {
+        sent.map(|(r, took, version)| {
             self.took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            self.took_version = version;
             r
         })
     }
@@ -505,6 +521,7 @@ fn load(id: &str, wasm: &PathBuf, capabilities: &[Capability], data: &std::path:
         sending: std::collections::HashMap::new(),
         next_sending: 0,
         took: 0,
+        took_version: http::Version::Http1,
         taken: Vec::new(),
         grpc_took: 0,
         running: Arc::default(),

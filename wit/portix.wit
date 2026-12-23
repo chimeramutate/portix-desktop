@@ -198,6 +198,28 @@ interface http {
     /// `send`, `send-with`, `send-bytes` or `answer` gave: finer than its
     /// `millis` (Portix 0.1.19 and later).
     took-nanos: func() -> u64;
+
+    /// The HTTP version a request goes over (Portix 0.1.29 and later).
+    enum version {
+        /// HTTP/1.1, as `send-bytes` and `start` send.
+        http1,
+        /// HTTP/2: agreed on in TLS for https://, spoken from the start for http://.
+        http2,
+        /// HTTP/3, over QUIC: https:// only.
+        http3,
+        /// HTTP/2 when the server agrees to it in TLS, else HTTP/1.1; HTTP/1.1 for
+        /// http:// and through a proxy.
+        auto,
+        /// HTTP/3 when the server answers over QUIC, else as `auto`.
+        http3-fallback,
+    }
+
+    /// `send-bytes` over `version`. HTTP/2 and HTTP/3 go direct: a proxy takes HTTP/1.1 only.
+    send-over: func(request: request, settings: settings, payload: option<payload>, version: version) -> result<response-bytes, string>;
+    /// `start` over `version`.
+    start-over: func(request: request, settings: settings, payload: option<payload>, version: version) -> result<u32, string>;
+    /// The version the last answer `took-nanos` times came over: `http1`, `http2` or `http3`.
+    answer-version: func() -> version;
 }
 
 /// Connections that stay open: a WebSocket, server-sent events, or a TCP

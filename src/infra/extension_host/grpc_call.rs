@@ -158,17 +158,28 @@ fn said(e: &h2::Error) -> String {
 }
 
 async fn secure(tcp: tokio::net::TcpStream, host: &str, verify: bool) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    tls(tcp, host, client_config(verify, &[b"h2"], false)?).await
+}
+
+/// TLS over `tcp` to `host` with `config`.
+pub(super) async fn tls(tcp: tokio::net::TcpStream, host: &str, config: rustls::ClientConfig) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| format!("{host} is not a host name."))?;
+    tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|e| format!("Could not make a secure connection: {e}."))
+}
+
+/// A client's TLS settings offering `alpn`, liked best first; TLS 1.3 only for QUIC, which needs it.
+pub(super) fn client_config(verify: bool, alpn: &[&[u8]], tls13_only: bool) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone());
+    let builder = if tls13_only { builder.with_protocol_versions(&[&rustls::version::TLS13]) } else { builder.with_safe_default_protocol_versions() }.map_err(|e| e.to_string())?;
     let mut config = if verify {
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
         builder.with_root_certificates(roots).with_no_client_auth()
     } else {
         builder.dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate(provider))).with_no_client_auth()
     };
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let name = ServerName::try_from(host.to_owned()).map_err(|_| format!("{host} is not a host name."))?;
-    tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(|e| format!("Could not make a secure connection: {e}."))
+    config.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    Ok(config)
 }
 
 /// Takes any certificate, for a server with its own, when the user turned checking off.
