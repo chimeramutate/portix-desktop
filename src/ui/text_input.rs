@@ -39,7 +39,8 @@ pub struct TextInput {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     /// Each line as drawn, with the offset it starts at in the display text.
-    last_layout: Option<Vec<(usize, ShapedLine)>>,
+    /// Each row: where it starts, its text, and how far in it is drawn.
+    last_layout: Option<Vec<(usize, ShapedLine, Pixels)>>,
     last_bounds: Option<Bounds<Pixels>>,
     /// A multiline box's first row in view, as the wheel or the cursor left
     /// it; the cursor where it was when last drawn, and how many rows show.
@@ -61,6 +62,8 @@ pub struct TextInput {
     code: bool,
     /// With `multiline`: the most lines it grows to before it scrolls.
     max_lines: usize,
+    /// With `multiline`: takes the height its parent leaves, rather than growing with its lines.
+    fill: bool,
     /// No border or background: a box around it draws them.
     bare: bool,
     /// A single line 28 tall in 13 px text, for a compact view.
@@ -265,24 +268,42 @@ fn column_in(content: &str, start: usize, column: usize) -> usize {
 }
 
 /// The line a display offset is on, and how far along it.
-fn place(lines: &[(usize, ShapedLine)], offset: usize) -> (usize, Pixels) {
-    let row = lines.iter().rposition(|(start, _)| *start <= offset).unwrap_or(0);
-    lines.get(row).map_or((0, px(0.)), |(start, line)| (row, line.x_for_index(offset - start)))
+fn place(lines: &[(usize, ShapedLine, Pixels)], offset: usize) -> (usize, Pixels) {
+    let row = lines.iter().rposition(|(start, ..)| *start <= offset).unwrap_or(0);
+    lines.get(row).map_or((0, px(0.)), |(start, line, dx)| (row, *dx + line.x_for_index(offset - start)))
+}
+
+/// How far a wrapped line's later rows are drawn in: a `step` past its first
+/// non-blank char, as an editor does, so they read as one line going on; not
+/// at all when that leaves too little room. The indent's length in bytes, and that width.
+fn hang(text: &str, width: f32, step: f32, x: impl Fn(usize) -> f32) -> (usize, f32) {
+    let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+    let w = x(lead) + step;
+    if w * 2. > width { (0, 0.) } else { (lead, w) }
 }
 
 /// Where a line of `text` breaks to fit `width`: the start of each row after
-/// the first. `x(i)` is how far along the line byte `i` sits. A row ends after
-/// its last space, or mid-word when one word is wider than the box.
-fn wrap_points(text: &str, width: f32, x: impl Fn(usize) -> f32) -> Vec<usize> {
+/// the first, which are `hang` narrower. `x(i)` is how far along the line byte
+/// `i` sits. A row ends after its last space past the line's indent of `lead`
+/// bytes, or mid-word when the word would not fit a whole row either.
+fn wrap_points(text: &str, width: f32, (lead, hang): (usize, f32), x: impl Fn(usize) -> f32) -> Vec<usize> {
     let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
     let mut out = Vec::new();
     let mut row = 0;
-    while x(text.len()) > x(row) + width {
-        let limit = x(row) + width;
+    let room = |row: usize| if row == 0 { width } else { width - hang };
+    while x(text.len()) > x(row) + room(row) {
+        let limit = x(row) + room(row);
         let after = bounds.partition_point(|&b| b <= row);
         // At least one char a row, so even a box with no room moves on.
         let fit = bounds[after..].iter().take_while(|&&b| x(b) <= limit).last().copied().unwrap_or(bounds[after]);
-        let at = text[row..fit].rfind(' ').map(|i| row + i + 1).filter(|&b| b > row).unwrap_or(fit);
+        let from = row.max(lead).min(fit);
+        // After a space, unless the word after it would not fit a row either: it is cut here then, not left a whole row away.
+        let fits = |b: usize| x(text[b..].find(' ').map_or(text.len(), |i| b + i)) - x(b) <= width - hang;
+        let at = match text[from..fit].rfind(' ').map(|i| from + i + 1).filter(|&b| b > row && fits(b)) {
+            // A run of spaces stays whole at the row's end, unseen, so the next row starts at a word.
+            Some(b) => b + text[b..].len() - text[b..].trim_start_matches(' ').len(),
+            None => fit,
+        };
         if at >= text.len() {
             break;
         }
@@ -345,18 +366,18 @@ fn pair_backspace(text: &str, at: usize) -> Option<Range<usize>> {
     (closer(open) == Some(close)).then(|| at - open.len_utf8()..at + close.len_utf8())
 }
 
-/// Enter at `at` between `{|}` or `[|]`: the text that opens an indented
-/// block, and how far into it the cursor goes.
-fn pair_newline(text: &str, at: usize) -> Option<(String, usize)> {
-    let pair = (text[..at].chars().next_back()?, text[at..].chars().next()?);
-    if !matches!(pair, ('{', '}') | ('[', ']')) {
-        return None;
-    }
+/// Enter at `at` in a code box: a new line at the line's indent, 2 more after
+/// `{` or `[`, and between `{|}` or `[|]` the closer on a line of its own.
+/// The text that goes in, and how far into it the cursor goes.
+fn pair_newline(text: &str, at: usize) -> (String, usize) {
     let start = line_start(text, at);
     let indent: String = text[start..at].chars().take_while(|&c| c == ' ' || c == '\t').collect();
-    let open = format!("\n{indent}  ");
-    let caret = open.len();
-    Some((format!("{open}\n{indent}"), caret))
+    let before = text[start..at].trim_end_matches([' ', '\t']).chars().next_back();
+    let open = matches!(before, Some('{' | '['));
+    let line = format!("\n{indent}{}", if open { "  " } else { "" });
+    let caret = line.len();
+    let closes = open && matches!((before, text[at..].chars().next()), (Some('{'), Some('}')) | (Some('['), Some(']')));
+    (if closes { format!("{line}\n{indent}") } else { line }, caret)
 }
 
 /// The lines `sel` touches, whole: from the start of its first to the end of
@@ -612,6 +633,7 @@ impl TextInput {
             wrap: false,
             code: false,
             max_lines: MAX_LINES,
+            fill: false,
             bare: false,
             dense: false,
             variables: None,
@@ -712,6 +734,12 @@ impl TextInput {
         if n > 0 {
             self.max_lines = n.max(MIN_LINES);
         }
+        self
+    }
+
+    /// With `multiline`: takes the height its parent leaves, at least [`MIN_LINES`], and scrolls within it.
+    pub fn fill(mut self, on: bool) -> Self {
+        self.fill = on;
         self
     }
 
@@ -828,7 +856,7 @@ impl TextInput {
             return;
         }
         let at = self.cursor_offset();
-        match pair_newline(&self.content, at).filter(|_| self.pairs() && self.selected_range.is_empty()) {
+        match Some(pair_newline(&self.content, at)).filter(|_| self.pairs() && self.selected_range.is_empty()) {
             Some((text, caret)) => {
                 self.replace_text_in_range(None, &text, window, cx);
                 // From the end of what went in, so the caret stays in the text whatever was dropped.
@@ -872,10 +900,10 @@ impl TextInput {
     fn row_beside(&self, by: isize) -> Option<usize> {
         let lines = self.last_layout.as_ref()?;
         let (row, x) = place(lines, self.cursor_offset());
-        let (start, line) = lines.get(row.checked_add_signed(by)?)?;
+        let (start, line, dx) = lines.get(row.checked_add_signed(by)?)?;
         // A row's own end, not the start of the next row it runs into.
-        let end = lines.get(row.checked_add_signed(by)? + 1).map_or(usize::MAX, |(next, _)| next - 1);
-        let mut at = (start + line.closest_index_for_x(x)).min(end.max(*start)).min(self.content.len());
+        let end = lines.get(row.checked_add_signed(by)? + 1).map_or(usize::MAX, |(next, ..)| next - 1);
+        let mut at = (start + line.closest_index_for_x(x - *dx)).min(end.max(*start)).min(self.content.len());
         while !self.content.is_char_boundary(at) {
             at -= 1;
         }
@@ -1120,8 +1148,8 @@ impl TextInput {
             return 0;
         }
         let row = (((position.y - bounds.top()) / px(LINE)) as usize).min(lines.len().saturating_sub(1));
-        let Some((start, line)) = lines.get(row) else { return self.content.len() };
-        from_display(&self.content, self.hidden(), start + line.closest_index_for_x(position.x - bounds.left()))
+        let Some((start, line, dx)) = lines.get(row) else { return self.content.len() };
+        from_display(&self.content, self.hidden(), start + line.closest_index_for_x(position.x - bounds.left() - *dx))
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -1296,8 +1324,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let local = self.last_bounds?.localize(&point)?;
         let lines = self.last_layout.as_ref()?;
-        let (start, line) = lines.get((local.y / px(LINE)) as usize)?;
-        let ix = line.index_for_x(local.x)?;
+        let (start, line, dx) = lines.get((local.y / px(LINE)) as usize)?;
+        let ix = line.index_for_x(local.x - *dx)?;
         Some(self.offset_to_utf16(from_display(&self.content, self.hidden(), start + ix)))
     }
 }
@@ -1307,7 +1335,7 @@ struct TextElement {
 }
 
 struct PrepaintState {
-    lines: Option<Vec<(usize, ShapedLine)>>,
+    lines: Option<Vec<(usize, ShapedLine, Pixels)>>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
     /// Where the text starts: left of the box once it is wider than the box.
@@ -1436,17 +1464,24 @@ impl Element for TextElement {
         };
         let wrap = input.wrap && input.multiline;
         let width = f32::from(bounds.size.width) - 2.;
+        // Wrapped rows go a tab's step (2 spaces) further in than their line.
+        let step = match runs.first().filter(|_| wrap) {
+            Some(run) => f32::from(window.text_system().shape_line("  ".into(), font_size, &[TextRun { len: 2, ..run.clone() }], None).width),
+            None => 0.,
+        };
         let mut lines = Vec::new();
         let mut start = 0;
         for text in shown.split('\n') {
             let end = start + text.len();
             let whole = shape(start, end);
-            let breaks = if wrap { wrap_points(text, width, |i| f32::from(whole.x_for_index(i))) } else { Vec::new() };
+            let x = |i| f32::from(whole.x_for_index(i));
+            let hung = if wrap { hang(text, width, step, x) } else { (0, 0.) };
+            let breaks = if wrap { wrap_points(text, width, hung, x) } else { Vec::new() };
             if breaks.is_empty() {
-                lines.push((start, whole));
+                lines.push((start, whole, px(0.)));
             } else {
                 let edges: Vec<usize> = std::iter::once(0).chain(breaks).chain([text.len()]).collect();
-                lines.extend(edges.windows(2).map(|w| (start + w[0], shape(start + w[0], start + w[1]))));
+                lines.extend(edges.windows(2).map(|w| (start + w[0], shape(start + w[0], start + w[1]), px(if w[0] == 0 { 0. } else { hung.1 }))));
             }
             start = end + 1;
         }
@@ -1456,7 +1491,7 @@ impl Element for TextElement {
         let (row, x) = place(&lines, cursor);
         // A code box that does not wrap keeps where the wheel slid it, as it does its rows.
         let slides = input.code && input.multiline && !wrap;
-        let max_x = if slides { lines.iter().fold(px(0.), |w, (_, l)| w.max(l.width)) + px(2.) - bounds.size.width } else { px(0.) }.max(px(0.));
+        let max_x = if slides { lines.iter().fold(px(0.), |w, (_, l, _)| w.max(l.width)) + px(2.) - bounds.size.width } else { px(0.) }.max(px(0.));
         let moved = input.cursor_seen != Some(cursor);
         let scroll_x = if wrap {
             px(0.)
@@ -1483,13 +1518,13 @@ impl Element for TextElement {
             let quads = lines
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (start, line))| {
+                .filter_map(|(i, (start, line, dx))| {
                     let end = start + line.len();
                     let (a, b) = (selected_range.start.max(*start), selected_range.end.min(end));
                     (a <= b && selected_range.start <= end && selected_range.end >= *start).then(|| {
                         let more = if selected_range.end > end { px(6.) } else { px(0.) };
                         let y = top + px(LINE) * i as f32;
-                        fill(Bounds::from_corners(point(left + line.x_for_index(a - start), y), point(left + line.x_for_index(b - start) + more, y + px(LINE))), ui::alpha(p.accent, 0.3))
+                        fill(Bounds::from_corners(point(left + *dx + line.x_for_index(a - start), y), point(left + *dx + line.x_for_index(b - start) + more, y + px(LINE))), ui::alpha(p.accent, 0.3))
                     })
                 })
                 .collect();
@@ -1503,7 +1538,7 @@ impl Element for TextElement {
         };
         let mut guides = Vec::new();
         if !found.is_empty() {
-            let firsts: Vec<usize> = lines.iter().enumerate().filter(|(_, (s, _))| *s == 0 || shown.as_bytes()[s - 1] == b'\n').map(|(i, _)| i).collect();
+            let firsts: Vec<usize> = lines.iter().enumerate().filter(|(_, (s, ..))| *s == 0 || shown.as_bytes()[s - 1] == b'\n').map(|(i, _)| i).collect();
             let at_line = firsts.partition_point(|&f| f <= row).saturating_sub(1);
             let around = found.iter().filter(|(o, c, _)| *o < at_line && at_line < *c).map(|(o, ..)| *o).max();
             for &(o, c, ind) in found.iter() {
@@ -1521,7 +1556,7 @@ impl Element for TextElement {
         let found = (input.revision, found);
         let code = input.code && input.multiline;
         let (numbers, lit) = if code {
-            let starts: Vec<usize> = lines.iter().map(|(s, _)| *s).collect();
+            let starts: Vec<usize> = lines.iter().map(|(s, ..)| *s).collect();
             let muted = TextRun { len: 0, font: style.font(), color: rgb(p.muted).into(), background_color: None, underline: None, strikethrough: None };
             let numbers = numbers(&shown, &starts)
                 .into_iter()
@@ -1581,8 +1616,8 @@ impl Element for TextElement {
                 window.paint_quad(selection)
             }
             // Painting only fails when the text system does; the next frame retries.
-            for (i, (_, line)) in lines.iter().enumerate() {
-                let _ = line.paint(point(origin.x, origin.y + px(LINE) * i as f32), px(LINE), window, cx);
+            for (i, (_, line, dx)) in lines.iter().enumerate() {
+                let _ = line.paint(point(origin.x + *dx, origin.y + px(LINE) * i as f32), px(LINE), window, cx);
             }
             if focus_handle.is_focused(window)
                 && let Some(cursor) = prepaint.cursor.take()
@@ -1659,7 +1694,8 @@ impl Render for TextInput {
             .w_full()
             .relative()
             // 32 tall, like a button beside it; the text sits 5 from the top.
-            .h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, self.max_lines) as f32 + 12. } else if self.dense { 28. } else { 32. }))
+            .when(self.fill && self.multiline, |d| d.flex_1().min_h(px(LINE * MIN_LINES as f32 + 12.)))
+            .when(!(self.fill && self.multiline), |d| d.h(px(if self.multiline { LINE * self.rows().clamp(MIN_LINES, self.max_lines) as f32 + 12. } else if self.dense { 28. } else { 32. })))
             // Bare keeps the border's width, unseen, so its text sits where a framed one's does.
             .border_1()
             .when(self.bare, |d| d.border_color(gpui::transparent_black()))
@@ -1829,11 +1865,24 @@ mod tests {
     fn long_lines_break_after_a_space_or_mid_word() {
         // Every char 1 wide: a box 6 wide holds six.
         let x = |i: usize| i as f32;
-        assert_eq!(wrap_points("hello world again", 6., x), vec![6, 12], "after the spaces");
-        assert_eq!(wrap_points("abcdefghij", 4., x), vec![4, 8], "a word wider than the box is cut");
-        assert_eq!(wrap_points("short", 6., x), Vec::<usize>::new());
-        assert_eq!(wrap_points("éééé", 2., |i| (i / 2) as f32), vec![4], "on char boundaries");
-        assert_eq!(wrap_points("abc", 0., x), vec![1, 2], "no room still moves on");
+        let none = (0, 0.);
+        assert_eq!(wrap_points("hello world again", 6., none, x), vec![6, 12], "after the spaces");
+        assert_eq!(wrap_points("abcdefghij", 4., none, x), vec![4, 8], "a word wider than the box is cut");
+        assert_eq!(wrap_points("short", 6., none, x), Vec::<usize>::new());
+        assert_eq!(wrap_points("éééé", 2., none, |i| (i / 2) as f32), vec![4], "on char boundaries");
+        assert_eq!(wrap_points("abc", 0., none, x), vec![1, 2], "no room still moves on");
+    }
+
+    #[test]
+    fn wrapped_rows_keep_the_lines_indent() {
+        let x = |i: usize| i as f32;
+        let text = "    {\"content\":\"abcdefghijkl\"}";
+        assert_eq!(hang(text, 12., 2., x), (4, 6.), "a step past the indent");
+        // Not after the indent's spaces; the later rows are 6 narrower.
+        assert_eq!(wrap_points(text, 12., hang(text, 12., 2., x), x), vec![12, 18, 24]);
+        assert_eq!(hang("        x", 12., 2., x), (0, 0.), "too deep an indent leaves the room alone");
+        assert_eq!(wrap_points("ab: cdefghijklmnop", 8., (0, 0.), x), vec![8, 16], "a word longer than a row is cut where the row ends");
+        assert_eq!(wrap_points("abcd    efgh", 6., (0, 0.), x), vec![8], "the spaces stay on the row they end");
     }
 
     #[test]
@@ -1907,13 +1956,14 @@ mod tests {
         assert_eq!(pair_backspace("", 0), None);
         let text = "  \"a\": {}";
         let at = text.len() - 1;
-        let (block, caret) = pair_newline(text, at).unwrap();
+        let (block, caret) = pair_newline(text, at);
         assert_eq!(block, "\n    \n  ");
         assert_eq!(&block[..caret], "\n    ");
-        let (block, caret) = pair_newline("\t\t{}", 3).unwrap();
+        let (block, caret) = pair_newline("\t\t{}", 3);
         assert_eq!((block.as_str(), &block[..caret]), ("\n\t\t  \n\t\t", "\n\t\t  "), "tabs kept");
-        assert_eq!(pair_newline("()", 1), None);
-        assert_eq!(pair_newline("{x}", 1), None);
+        assert_eq!(pair_newline("()", 1), ("\n".into(), 1));
+        assert_eq!(pair_newline("    {\"content\":1}", 5), ("\n      ".into(), 7), "after an opener the rest moves in a step");
+        assert_eq!(pair_newline("    \"a\": 1,", 11), ("\n    ".into(), 5), "the line's indent carries on");
     }
 
     /// Applies an edit to `text`, marking the selection after with `[` `]` (or `|`).
