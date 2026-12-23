@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::http::{Header, Part, Payload, Request, Response, ResponseBytes, Settings};
+use super::http::{Header, Part, Payload, Request, Response, ResponseBytes, Settings, Version};
+use super::http_next;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest `send-with` waits.
@@ -23,13 +24,13 @@ pub fn plain() -> Settings {
 
 /// `stop` set while it waits gives up on the answer; the request itself runs
 /// out on its own. `allowed` says whether a file may be read for the body.
-/// An answer and how long it took, from sending to its whole body.
-pub type Timed = (ResponseBytes, Duration);
+/// An answer, how long it took from sending to its whole body, and the version it came over.
+pub type Timed = (ResponseBytes, Duration, Version);
 
-pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, stop: &AtomicBool) -> Result<Timed, String> {
+pub fn send(request: Request, settings: Settings, version: Version, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, stop: &AtomicBool) -> Result<Timed, String> {
     let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || drop(tx.send(send_now_checked(request, settings, body, may_connect))));
+    std::thread::spawn(move || drop(tx.send(send_now_checked(request, settings, version, body, may_connect))));
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(answer) => return answer,
@@ -43,13 +44,13 @@ pub fn send(request: Request, settings: Settings, payload: Option<Payload>, allo
 /// Sends in the background: the answer comes on the receiver. Dropping it
 /// gives up on the answer; the request itself runs out on its own.
 /// `running` counts the sends not finished yet, given up on or not.
-pub fn start(request: Request, settings: Settings, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, running: &Arc<AtomicUsize>) -> Result<mpsc::Receiver<Result<Timed, String>>, String> {
+pub fn start(request: Request, settings: Settings, version: Version, payload: Option<Payload>, allowed: impl Fn(&std::path::Path) -> bool, may_connect: impl Fn(&str) -> bool + Send + 'static, running: &Arc<AtomicUsize>) -> Result<mpsc::Receiver<Result<Timed, String>>, String> {
     let body = body(&request, payload, allowed)?;
     let (tx, rx) = mpsc::channel();
     running.fetch_add(1, Ordering::SeqCst);
     let running = running.clone();
     std::thread::spawn(move || {
-        let answer = send_now_checked(request, settings, body, may_connect);
+        let answer = send_now_checked(request, settings, version, body, may_connect);
         running.fetch_sub(1, Ordering::SeqCst);
         drop(tx.send(answer));
     });
@@ -99,10 +100,10 @@ fn body(request: &Request, payload: Option<Payload>, allowed: impl Fn(&std::path
 
 #[cfg(test)]
 fn send_now(request: Request, settings: Settings, (body, kind): Body) -> Result<ResponseBytes, String> {
-    send_now_checked(request, settings, (body, kind), |_| true).map(|(r, _)| r)
+    send_now_checked(request, settings, Version::Http1, (body, kind), |_| true).map(|(r, ..)| r)
 }
 
-fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): Body, may_connect: impl Fn(&str) -> bool) -> Result<Timed, String> {
+fn send_now_checked(request: Request, settings: Settings, version: Version, (mut body, mut kind): Body, may_connect: impl Fn(&str) -> bool) -> Result<Timed, String> {
     let mut method = request.method.trim().to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err(format!("{method} is not a method Portix sends."));
@@ -112,6 +113,12 @@ fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): 
         // The largest asks for no limit: it waits until answered or cancelled.
         u32::MAX => None,
         ms => Some(Duration::from_millis(ms.min(TIMEOUT_MAX).into())),
+    };
+    // A proxy takes HTTP/1.1 only: asked for another, it is refused; left to choose, HTTP/1.1 it is.
+    let version = match version {
+        Version::Http2 | Version::Http3 if !settings.proxy.trim().is_empty() => return Err("A proxy takes HTTP/1.1 only: send it over HTTP/1.1, or with no proxy.".into()),
+        Version::Auto | Version::Http3Fallback if !settings.proxy.trim().is_empty() => Version::Http1,
+        v => v,
     };
     // Redirects are handled below so each target passes the extension's network grant.
     let mut config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(timeout).max_redirects(0).max_redirects_will_error(false);
@@ -130,21 +137,32 @@ fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): 
     let started = Instant::now();
     let said = |e: &ureq::Error| said(e, timeout.unwrap_or_default());
     let mut redirects = 0;
-    let mut answer = loop {
+    let answer = loop {
         if !may_connect(url.as_str()) {
             return Err(format!("This extension may not connect to {}.", url));
         }
-        let mut builder = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
-        for h in headers.iter().filter(|h| !(multipart && h.name.trim().eq_ignore_ascii_case("content-type"))) {
-            builder = builder.header(h.name.trim(), h.value.trim());
-        }
+        let mut sent: Vec<(String, String)> = headers.iter().filter(|h| !(multipart && h.name.trim().eq_ignore_ascii_case("content-type"))).map(|h| (h.name.trim().to_owned(), h.value.trim().to_owned())).collect();
         if let Some(kind) = kind.as_deref().filter(|_| multipart || !named) {
-            builder = builder.header("Content-Type", kind);
+            sent.push(("Content-Type".into(), kind.to_owned()));
         }
-        let req = builder.body(if body.is_empty() { Vec::new() } else { body.clone() }).map_err(|e| e.to_string())?;
-        let response = agent.run(req).map_err(|e| said(&e))?;
-        let status = response.status().as_u16();
-        let location = response.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let x = http_next::Exchange { headers: &sent, body: &body, verify: settings.verify_tls, limit: BODY_MAX as usize };
+        let next = http_next::once(version, &method, &url, &x, timeout.map(|t| t.saturating_sub(started.elapsed())), &waited(timeout.unwrap_or_default()))?;
+        let got = if let Some(got) = next {
+            got
+        } else {
+            let mut builder = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
+            for (n, v) in &sent {
+                builder = builder.header(n, v);
+            }
+            let req = builder.body(body.clone()).map_err(|e| e.to_string())?;
+            let mut response = agent.run(req).map_err(|e| said(&e))?;
+            let headers = response.headers().iter().map(|(name, value)| Header { name: name.to_string(), value: String::from_utf8_lossy(value.as_bytes()).into_owned() }).collect();
+            let status = response.status().as_u16();
+            let body = response.body_mut().with_config().limit(BODY_MAX).read_to_vec().map_err(|e| said(&e))?;
+            http_next::Got { version: Version::Http1, status, headers, body }
+        };
+        let status = got.status;
+        let location = got.headers.iter().find(|h| h.name.eq_ignore_ascii_case("location")).map(|h| h.value.clone());
         if settings.follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) && let Some(location) = location {
             if redirects >= 10 { return Err("The server redirected too many times.".into()); }
             let target = url.join(&location).map_err(|_| "The server sent an invalid redirect address.".to_string())?;
@@ -168,14 +186,12 @@ fn send_now_checked(request: Request, settings: Settings, (mut body, mut kind): 
             url = target;
             continue;
         }
-        break response;
+        break got;
     };
-    let headers = answer.headers().iter().map(|(name, value)| Header { name: name.to_string(), value: String::from_utf8_lossy(value.as_bytes()).into_owned() }).collect();
-    let status = answer.status().as_u16();
-    let body = answer.body_mut().with_config().limit(BODY_MAX).read_to_vec().map_err(|e| said(&e))?;
+    let http_next::Got { version, status, headers, body } = answer;
     let took = started.elapsed();
     let millis = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
-    Ok((ResponseBytes { status, headers, body, millis }, took))
+    Ok((ResponseBytes { status, headers, body, millis }, took, version))
 }
 
 /// The answer with its body as text, as `send` and `send-with` give it.
@@ -186,8 +202,7 @@ pub fn text(r: ResponseBytes) -> Response {
 /// Why there is no answer, in words a person can act on.
 fn said(e: &ureq::Error, timeout: Duration) -> String {
     match e {
-        ureq::Error::Timeout(_) if timeout.as_millis().is_multiple_of(1000) => format!("No answer within {} s.", timeout.as_secs()),
-        ureq::Error::Timeout(_) => format!("No answer within {} ms.", timeout.as_millis()),
+        ureq::Error::Timeout(_) => waited(timeout),
         ureq::Error::HostNotFound => "That host was not found.".into(),
         ureq::Error::ConnectionFailed => "Could not connect to that address.".into(),
         ureq::Error::ConnectProxyFailed(why) => format!("The proxy would not connect to the address: {why}."),
@@ -195,6 +210,11 @@ fn said(e: &ureq::Error, timeout: Duration) -> String {
         ureq::Error::Io(e) => io_said(e),
         e => e.to_string(),
     }
+}
+
+/// That no answer came within `timeout`.
+fn waited(timeout: Duration) -> String {
+    if timeout.as_millis().is_multiple_of(1000) { format!("No answer within {} s.", timeout.as_secs()) } else { format!("No answer within {} ms.", timeout.as_millis()) }
 }
 
 /// A failed connection, in words, without the OS's error number.
@@ -263,7 +283,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let running = Arc::new(AtomicUsize::new(0));
         let r = Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() };
-        drop(start(r, plain(), None, |_| false, |_| true, &running).unwrap());
+        drop(start(r, plain(), Version::Http1, None, |_| false, |_| true, &running).unwrap());
         assert_eq!(running.load(Ordering::SeqCst), 1, "dropping the answer does not end the request");
         // The server hangs up; the send ends and stops counting.
         drop(listener.accept().unwrap());
@@ -285,7 +305,7 @@ mod tests {
             s.store(true, Ordering::SeqCst);
         });
         let started = Instant::now();
-        let answer = send(Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() }, plain(), None, |_| false, |_| true, &stop);
+        let answer = send(Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() }, plain(), Version::Http1, None, |_| false, |_| true, &stop);
         assert_eq!(answer.unwrap_err(), "Cancelled.");
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(listener);
@@ -359,7 +379,92 @@ mod tests {
         let origin = format!("http://127.0.0.1:{allowed_port}");
         let r = Request { method: "GET".into(), url: format!("{origin}/"), headers: vec![], body: String::new() };
         let settings = Settings { timeout_ms: 2000, ..plain() };
-        let err = send_now_checked(r, settings, (vec![], None), move |u| u.starts_with(&origin)).unwrap_err();
+        let err = send_now_checked(r, settings, Version::Http1, (vec![], None), move |u| u.starts_with(&origin)).unwrap_err();
         assert!(err.contains("may not follow a redirect"), "{err}");
     }
+
+    #[test]
+    fn http2_sends_over_h2c_and_follows_a_redirect() {
+        let rt = crate::infra::runtime::runtime();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Each send dials its own connection: the redirect comes on a second.
+        rt.spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut conn = h2::server::handshake(tcp).await.unwrap();
+                    while let Some(Ok((request, mut reply))) = conn.accept().await {
+                        let path = request.uri().path().to_owned();
+                        let seen = format!("{} {path} {}", request.method(), request.headers()["x-token"].to_str().unwrap());
+                        let mut body = request.into_body();
+                        let mut got = Vec::new();
+                        while let Some(Ok(c)) = body.data().await {
+                            got.extend_from_slice(&c);
+                        }
+                        let answer = if path == "/old" { http::Response::builder().status(307).header("location", "/new") } else { http::Response::builder().status(201) };
+                        let mut send = reply.send_response(answer.body(()).unwrap(), false).unwrap();
+                        send.send_data(bytes::Bytes::from(format!("{seen} {}", String::from_utf8_lossy(&got))), true).unwrap();
+                    }
+                });
+            }
+        });
+        let headers = vec![Header { name: "X-Token".into(), value: "abc".into() }];
+        let r = Request { method: "POST".into(), url: format!("http://127.0.0.1:{port}/old"), headers, body: "hi".into() };
+        let (answer, _, used) = send_now_checked(r, plain(), Version::Http2, (b"hi".to_vec(), None), |_| true).unwrap();
+        assert_eq!((answer.status, used), (201, Version::Http2));
+        assert_eq!(String::from_utf8_lossy(&answer.body), "POST /new abc hi");
+    }
+
+    #[test]
+    fn http2_and_http3_refuse_a_proxy_and_http3_needs_https() {
+        let r = || Request { method: "GET".into(), url: "http://127.0.0.1:9/".into(), headers: vec![], body: String::new() };
+        let proxied = Settings { proxy: "http://127.0.0.1:8080".into(), ..plain() };
+        assert!(send_now_checked(r(), proxied, Version::Http2, (vec![], None), |_| true).unwrap_err().contains("HTTP/1.1 only"));
+        assert_eq!(send_now_checked(r(), plain(), Version::Http3, (vec![], None), |_| true).unwrap_err(), "HTTP/3 needs an https:// address.");
+    }
+
+
+    #[test]
+    #[ignore = "reaches the internet"]
+    fn a_public_server_answers_over_http2_and_http3() {
+        // Asked for, and fallen to: Auto takes HTTP/2 where the server agrees to it.
+        for (asked, came) in [(Version::Http2, Version::Http2), (Version::Http3, Version::Http3), (Version::Auto, Version::Http2), (Version::Http3Fallback, Version::Http3)] {
+            let r = Request { method: "GET".into(), url: "https://cloudflare.com/cdn-cgi/trace".into(), headers: vec![], body: String::new() };
+            let (answer, _, used) = send_now_checked(r, plain(), asked, (vec![], None), |_| true).unwrap();
+            let body = String::from_utf8_lossy(&answer.body);
+            assert_eq!(used, came);
+            assert!(body.contains(if came == Version::Http3 { "http=http/3" } else { "http=http/2" }), "{body}");
+        }
+        // github.com has no HTTP/3: it falls back, within the 3 s QUIC is given.
+        let r = Request { method: "GET".into(), url: "https://github.com/".into(), headers: vec![], body: String::new() };
+        let started = Instant::now();
+        let (answer, _, used) = send_now_checked(r, plain(), Version::Http3Fallback, (vec![], None), |_| true).unwrap();
+        assert_eq!((answer.status, used), (200, Version::Http2));
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    }
+
+
+    #[test]
+    fn auto_and_http3_fallback_send_http1_to_http_and_fallback_dials_tcp_when_quic_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().take(2).flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            }
+        });
+        for asked in [Version::Auto, Version::Http3Fallback] {
+            let r = Request { method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: String::new() };
+            let (answer, _, used) = send_now_checked(r, plain(), asked, (vec![], None), |_| true).unwrap();
+            assert_eq!((answer.status, used), (200, Version::Http1));
+        }
+        // Nothing listens over UDP or TCP: QUIC gives up, then the TCP fallback is what says why.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let r = Request { method: "GET".into(), url: format!("https://127.0.0.1:{closed}/"), headers: vec![], body: String::new() };
+        let e = send_now_checked(r, plain(), Version::Http3Fallback, (vec![], None), |_| true).unwrap_err();
+        assert!(e.starts_with("The connection was refused"), "{e}");
+    }
+
 }
