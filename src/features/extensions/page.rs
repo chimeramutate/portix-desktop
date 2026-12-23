@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use portix_extension::ui::{Card, HotbarItem, LogLine, NavGroup, Node, Pair, Pick, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
+use portix_extension::ui::{Card, Field, HotbarItem, LogLine, NavGroup, Node, Pair, Pick, Row as ExtRow, Status, Step, StepState, Tab as ExtTab, TextStyle, TreeItem};
 use portix_ui::{Palette, gpui};
 use gpui::{AnyElement, ClickEvent, CursorStyle, DragMoveEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, ListAlignment, ListState, PathPromptOptions, StyledText, div, list, prelude::*, px, rgb, rgba, uniform_list};
 
@@ -25,7 +25,8 @@ use crate::workspace::{View, Workspace};
 
 /// A text box a page asks for: its form, its name, secret or not, the text
 /// it starts with, and (multiline, wrap, code, bare, reveal, most lines).
-type Wanted = (String, String, bool, String, (bool, bool, bool, bool, bool, usize));
+/// A text box a page shows: form, name, secret, value, and (multiline, wrap, code, bare, reveal, lines, fill).
+type Wanted = (String, String, bool, String, (bool, bool, bool, bool, bool, usize, bool));
 
 /// What a click on a row of `pairs` changes.
 #[derive(Clone, Copy)]
@@ -487,10 +488,10 @@ impl Render for DraggedPane {
     }
 }
 
-/// Whether `nodes` hold a log or viewer, or panes, which fill the height they get.
+/// Whether `nodes` hold a log or viewer, panes, or a body that fills, which fill the height they get.
 fn fills(nodes: &[Node]) -> bool {
     let mut found = false;
-    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. } | Node::Web { height: None, .. })));
+    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. } | Node::Web { height: None, .. }) || matches!(c, Node::Form { fields, .. } if fields.iter().any(|f| f.fill && f.multiline))));
     found
 }
 
@@ -893,7 +894,7 @@ impl Workspace {
                     this.extensions.pages.scope.insert(key.clone(), scope_of(t));
                     each(t, &mut |n| match n {
                         Node::Form { id, fields, change, .. } => {
-                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false, f.reveal, 0))));
+                            wanted.extend(fields.iter().map(|f| (id.clone(), f.name.clone(), f.secret, f.value.clone(), (f.multiline, f.wrap, f.code, false, f.reveal, 0, f.fill))));
                             if let Some(event) = change {
                                 live.push((id.clone(), Live::Form { event: event.clone(), names: fields.iter().map(|f| f.name.clone()).collect() }));
                             }
@@ -901,8 +902,8 @@ impl Workspace {
                         Node::Pairs { id, rows, .. } => {
                             for (i, r) in rows.iter().chain([&Pair { key: String::new(), value: String::new(), on: true, secret: None }]).enumerate() {
                                 let secret = r.secret == Some(true);
-                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false, false, 0)));
-                                wanted.push((id.clone(), format!("{i}:v"), secret, r.value.clone(), (false, false, false, false, secret, 0)));
+                                wanted.push((id.clone(), format!("{i}:k"), false, r.key.clone(), (false, false, false, false, false, 0, false)));
+                                wanted.push((id.clone(), format!("{i}:v"), secret, r.value.clone(), (false, false, false, false, secret, 0, false)));
                             }
                             live.push((id.clone(), Live::Pairs { event: id.clone(), ons: rows.iter().map(|r| r.on).collect(), secrets: rows.iter().map(|r| r.secret).collect() }));
                         }
@@ -975,10 +976,10 @@ impl Workspace {
                     }) as crate::ui::text_input::EditVariable
                 });
                 let compact = this.compact(&key);
-                for (form, name, secret, value, (multiline, wrap, code, bare, reveal, lines)) in wanted {
+                for (form, name, secret, value, (multiline, wrap, code, bare, reveal, lines, fill)) in wanted {
                     let k = (key.clone(), this.extensions.pages.scoped(&key, &form), name);
                     if !this.extensions.pages.inputs.contains_key(&k) {
-                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).max_lines(lines).bare(bare).revealable(reveal));
+                        let input = cx.new(|cx| TextInput::new(secret, cx).multiline(multiline).wrap(wrap).code(code).max_lines(lines).fill(fill).bare(bare).revealable(reveal));
                         // Typing in a live form sends its fields once the typing stops.
                         let (at, field, mut last) = ((k.0.clone(), k.1.clone()), k.2.clone(), value.clone());
                         cx.observe(&input, move |this, input, cx| {
@@ -2198,15 +2199,18 @@ impl Workspace {
                 }
                 // A form with a body to write takes the page's width.
                 let wide = fields.iter().any(|f| f.multiline);
+                // A body that fills takes the height left, and its form with it.
+                let grows = |f: &Field| f.fill && f.multiline;
                 div()
                     .w_full()
                     .when(!wide, |d| d.max_w(px(420.)))
+                    .when(fields.iter().any(grows), |d| d.flex_1().min_h_0())
                     .flex()
                     .flex_col()
                     .gap_3()
                     .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
-                        field(p, &shown, input.into_any_element())
+                        field(p, &shown, input.into_any_element()).when(grows(f), |d| d.flex_1().min_h_0())
                     }))
                     .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
                     .into_any_element()
@@ -3153,6 +3157,13 @@ impl Workspace {
                     }))
                 })
         }));
+        // A strip cut at an edge fades out there, so tabs past it read as there to scroll to.
+        let (at, most) = (-handle.offset().x, handle.max_offset().width);
+        let fade = |right: bool| {
+            let (clear, solid) = (gpui::Hsla::from(rgb(p.surface)).opacity(0.), gpui::Hsla::from(rgb(p.surface)));
+            div().absolute().top_0().bottom_0().w(px(24.)).map(|d| if right { d.right_0() } else { d.left_0() }).bg(gpui::linear_gradient(if right { 90. } else { 270. }, gpui::linear_color_stop(clear, 0.), gpui::linear_color_stop(solid, 1.)))
+        };
+        let strip = div().relative().min_w_0().flex().child(strip).when(at > px(1.), |d| d.child(fade(false))).when(most - at > px(1.), |d| d.child(fade(true)));
         // The + stays in view after the tabs, however many there are.
         let bar = div().id(gpui::SharedString::from(format!("x-{}-{id}-bar", key.1))).flex().items_end().border_b_1().border_color(rgb(p.border)).child(strip).children(menu_view);
         let bar = match add {
@@ -4024,7 +4035,7 @@ impl Workspace {
                 .text_xs()
                 .text_color(rgb(p.muted))
                 // Every line, not just those find shows.
-                .child(format!("{total_rows} lines"));
+                .child(if total_rows == 1 { "1 line".to_owned() } else { format!("{total_rows} lines") });
             let body = div().relative().flex_1().min_h(px(240.)).flex().flex_col().rounded(px(6.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_dark)).font_family(crate::ui::MONO).text_xs().overflow_hidden().when(code, |d| d.child(code_title)).children(strip).children(header).child(list).when(no_match, |d| {
                 d.child(
                     div()
