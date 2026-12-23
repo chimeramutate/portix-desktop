@@ -4,7 +4,8 @@ use portix_ui::{self as ui, Icon, Palette, gpui};
 use gpui::{ClickEvent, Context, FontWeight, MouseButton, Window, div, prelude::*, px, rgb};
 
 use super::item::Layout;
-use crate::app::actions::{Down, EditProfile, Left, NewProfile, Open, Right, Up};
+use crate::app::actions::{DeleteProfile, Down, EditProfile, ImportProfiles, Left, NewProfile, NewS3, NewWebDav, Open, Right, Up};
+use crate::workspace::{key_cap, key_caps};
 use crate::domain::ssh::profiles::Profile;
 use crate::workspace::{Workspace, title};
 
@@ -74,11 +75,7 @@ impl Workspace {
 
     /// With no profiles yet: what to start with, each a click away, as the API client's start page.
     fn profiles_start(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mac = cfg!(target_os = "macos");
-        let cap = |k: &'static str| {
-            div().min_w(px(22.)).h(px(22.)).px_1().flex().items_center().justify_center().rounded(px(4.)).border_1().border_color(rgb(p.border)).bg(rgb(p.surface_card)).text_xs().text_color(rgb(p.muted)).child(k)
-        };
-        let row = |ix: usize, label: &'static str, keys: &[&'static str], run: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+        let row = |ix: usize, label: &'static str, keys: Vec<String>, run: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
             div()
                 .id(("profiles-start", ix))
                 .tab_index(0)
@@ -97,7 +94,7 @@ impl Workspace {
                 .hover(|d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
                 .focus(|d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
                 .child(label)
-                .child(div().flex().gap_1().children(keys.iter().map(|k| cap(k))))
+                .child(div().flex().gap_1().children(keys.into_iter().map(|k| key_cap(p, k))))
                 // The grid closes the form on a press; this one opens it instead.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 // The second press of a double click on a dialog's Delete lands here once the
@@ -109,7 +106,8 @@ impl Workspace {
                 }))
         };
         use super::panel::{Target, Type};
-        let new_ssh: &[&'static str] = if mac { &["\u{2318}", "N"] } else { &["Ctrl", "N"] };
+        let keys = |a: &dyn gpui::Action| key_caps(a, cx);
+        let (ssh, s3, dav, import) = (keys(&NewProfile), keys(&NewS3), keys(&NewWebDav), keys(&ImportProfiles));
         div().size_full().flex().items_center().justify_center().child(
             div()
                 .w(px(340.))
@@ -126,10 +124,10 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(row(0, "New SSH server", new_ssh, |this, w, cx| this.request_target(Target::New(Type::Ssh), w, cx)))
-                        .child(row(1, "New S3 storage", &[], |this, w, cx| this.request_target(Target::New(Type::S3), w, cx)))
-                        .child(row(2, "New WebDAV connection", &[], |this, w, cx| this.request_target(Target::New(Type::WebDav), w, cx)))
-                        .child(row(3, "Import profiles\u{2026}", &[], |this, w, cx| this.open_io(super::profile_io::IoDialog::Import, w, cx))),
+                        .child(row(0, "New SSH server", ssh, |this, w, cx| this.request_target(Target::New(Type::Ssh), w, cx)))
+                        .child(row(1, "New S3 storage", s3, |this, w, cx| this.request_target(Target::New(Type::S3), w, cx)))
+                        .child(row(2, "New WebDAV connection", dav, |this, w, cx| this.request_target(Target::New(Type::WebDav), w, cx)))
+                        .child(row(3, "Import profiles\u{2026}", import, |this, w, cx| this.open_io(super::profile_io::IoDialog::Import, w, cx))),
                 )
                 .child(
                     div()
@@ -178,6 +176,11 @@ impl Workspace {
                 let id = this.visible().get(this.selected).map(|p| p.id.clone());
                 if id.is_some() {
                     this.request_panel(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteProfile, window, cx| {
+                if let Some(id) = this.visible().get(this.selected).map(|p| p.id.clone()) {
+                    this.request_delete(id, window, cx);
                 }
             }))
             // Empty grid space is outside the profile form; cards stop this.

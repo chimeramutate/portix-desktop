@@ -10,27 +10,43 @@ use super::Workspace;
 /// An action's first key binding as this system writes it: "⇧⌘N" on macOS,
 /// "Ctrl+Shift+N" elsewhere; nothing if it has none.
 pub(crate) fn keys(action: &dyn Action, cx: &App) -> String {
+    key_caps(action, cx).join(if cfg!(target_os = "macos") { "" } else { "+" })
+}
+
+/// `keys` one key cap each: ["⇧", "⌘", "N"] or ["Ctrl", "Shift", "N"].
+pub(crate) fn key_caps(action: &dyn Action, cx: &App) -> Vec<String> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let Some(k) = keymap.bindings_for_action(action).next().and_then(|b| b.keystrokes().first().cloned()) else {
-        return String::new();
+        return Vec::new();
     };
     let m = *k.modifiers();
-    let mut key = k.key().to_owned();
-    if let Some(first) = key.get(..1) {
-        key = first.to_uppercase() + &key[1..];
+    let mac = cfg!(target_os = "macos");
+    let mods = if mac {
+        [(m.control, "\u{2303}"), (m.alt, "\u{2325}"), (m.shift, "\u{21e7}"), (m.platform, "\u{2318}")]
+    } else {
+        [(m.control, "Ctrl"), (m.alt, "Alt"), (m.shift, "Shift"), (m.platform, "Super")]
+    };
+    let mut caps: Vec<String> = mods.into_iter().filter(|(on, _)| *on).map(|(_, s)| s.to_owned()).collect();
+    caps.push(key_name(k.key(), mac));
+    caps
+}
+
+fn key_name(key: &str, mac: bool) -> String {
+    match (key, mac) {
+        ("backspace", true) => "\u{232b}".into(),
+        ("delete", true) => "\u{2326}".into(),
+        ("enter", true) => "\u{21a9}".into(),
+        ("escape", _) => "Esc".into(),
+        ("backspace", false) => "Backspace".into(),
+        ("delete", false) => "Del".into(),
+        ("enter", false) => "Enter".into(),
+        ("space", _) => "Space".into(),
+        _ => {
+            let mut c = key.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
     }
-    if cfg!(target_os = "macos") {
-        let marks = [(m.control, "\u{2303}"), (m.alt, "\u{2325}"), (m.shift, "\u{21e7}"), (m.platform, "\u{2318}")];
-        return marks.into_iter().filter(|(on, _)| *on).map(|(_, s)| s).collect::<String>() + &key;
-    }
-    let mut parts: Vec<&str> = [(m.control, "Ctrl"), (m.alt, "Alt"), (m.shift, "Shift"), (m.platform, "Super")]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, name)| name)
-        .collect();
-    parts.push(&key);
-    parts.join("+")
 }
 
 /// The next row an arrow reaches from `from`, past separators, going round.
