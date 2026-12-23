@@ -120,7 +120,8 @@ impl Workspace {
         .detach();
     }
 
-    /// The corner notes: a failure above, a toast below, newest at the bottom.
+    /// The corner notes: a failed connect, then a failure, then a toast, newest at the bottom.
+    /// They float over the views, so nothing under them moves.
     pub(super) fn notes_view(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let failed = self.open_error.clone().map(|(title, detail)| {
             let close = close_button(p, "error-close").on_click(cx.listener(|this, _, _, cx| {
@@ -131,8 +132,9 @@ impl Workspace {
             note(p, icon, title, div().text_xs().text_color(rgb(p.muted)).child(detail).into_any_element(), None, close)
         });
         let toast = self.toast_view(p, cx);
-        (failed.is_some() || toast.is_some()).then(|| {
-            div().absolute().right_4().bottom_4().w(px(340.)).flex().flex_col().gap_2().children(failed).children(toast).into_any_element()
+        let connect = self.connect_failed_view(p, cx);
+        (connect.is_some() || failed.is_some() || toast.is_some()).then(|| {
+            div().absolute().right_4().bottom_4().w(px(360.)).flex().flex_col().gap_2().children(connect).children(failed).children(toast).into_any_element()
         })
     }
 
@@ -160,7 +162,7 @@ impl Workspace {
     }
 }
 
-fn close_button(p: &'static Palette, id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn close_button(p: &'static Palette, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px_1()
@@ -173,7 +175,7 @@ fn close_button(p: &'static Palette, id: &'static str) -> gpui::Stateful<gpui::D
 }
 
 /// A card for the corner: icon, title over detail and anything under it, and its close button.
-fn note(p: &'static Palette, icon: AnyElement, title: String, detail: AnyElement, more: Option<AnyElement>, close: impl IntoElement) -> AnyElement {
+pub(crate) fn note(p: &'static Palette, icon: AnyElement, title: String, detail: AnyElement, more: Option<AnyElement>, close: impl IntoElement) -> AnyElement {
     div()
         .w_full()
         .occlude()

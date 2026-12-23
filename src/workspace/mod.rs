@@ -11,7 +11,7 @@ pub(crate) use app_menu::key_caps;
 pub(crate) use shortcuts::key_cap;
 mod render;
 mod terminals;
-mod toast;
+pub(crate) mod toast;
 pub(crate) mod zoom;
 
 use std::path::PathBuf;

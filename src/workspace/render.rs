@@ -241,8 +241,6 @@ impl Render for Workspace {
                     )
                     .when(show_panel && profiles_view, |row| row.child(portix_tour::anchor("tour-groups", self.side_panel(p, cx)).flex()))
                     .when(show_panel && terminals, |row| row.child(self.session_panel(p, cx)))
-                    // The connect-failed banner sits above either view; other
-                    // failures show in the corner, with the toasts.
                     .child(
                         div()
                             .relative()
@@ -251,7 +249,6 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .children(self.profile_busy_bar(p))
-                            .children(self.connect_failed_view(p, cx))
                             .child(div().flex_1().min_h_0().child(match self.sessions.get(self.active_session) {
                                 Some(_) if terminals => self.terminals_view(p, cx),
                                 _ if self.view == View::Extensions => self.extensions_view(p, cx),

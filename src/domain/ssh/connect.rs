@@ -133,7 +133,8 @@ pub struct Explained {
 pub fn explain(msg: &str) -> Explained {
     let m = msg.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
-    let (reason, hint) = if has(&["connection timed out", "timed out connecting"]) {
+    // "Operation timed out" is macOS's ETIMEDOUT (os error 60); Linux says 110, Windows 10060.
+    let (reason, hint) = if has(&["connection timed out", "timed out connecting", "operation timed out", "os error 60)", "os error 110)", "os error 10060)"]) {
         ("The server didn't answer in time.", "Check that you're on the right network or VPN, and that the server is up with its SSH port open.")
     } else if has(&["authentication timed out"]) {
         ("The server stopped answering while signing in.", "Try again. If it keeps happening, the server may be busy or a firewall is cutting the connection.")
@@ -409,6 +410,8 @@ mod tests {
         assert_eq!(explain("authentication failed").reason, "The server didn't accept the sign-in.");
         assert_eq!(explain("authentication timed out").reason, "The server stopped answering while signing in.");
         assert_eq!(explain("something odd").reason, "Something went wrong while connecting.");
+        assert_eq!(explain("Operation timed out (os error 60)").reason, "The server didn't answer in time.");
+        assert_eq!(explain("Connection timed out (os error 110)").reason, "The server didn't answer in time.");
     }
 
     #[test]
