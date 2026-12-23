@@ -39,26 +39,17 @@ impl Workspace {
                     !self.sessions.is_empty(),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    if this.sessions.is_empty() {
-                        return;
-                    }
                     if this.view == View::Terminals {
                         this.panel_collapsed = !this.panel_collapsed;
+                        cx.notify();
                     } else {
-                        this.view = View::Terminals;
-                        window.focus(&this.sessions[this.active_session].view.focus_handle(cx));
+                        this.show_terminals(window, cx);
                     }
-                    cx.notify();
                 })),
             )
             .child(
                 ui::rail_item(p, "rail-files", Icon::Cable, "Files", self.view == View::Files, !self.files.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.files.is_empty() {
-                            this.view = View::Files;
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.show_files(cx))),
             )
             .child(glyph_rail_item(p, "rail-tunnels", Glyph::SyncAlt, "Tunnels", self.view == View::Tunnels).on_click(cx.listener(|this, _, _, cx| this.show_tunnels(cx))))
             // Tools added to Portix, apart from SSH: each view of a switched-on extension, then Extensions.
@@ -74,6 +65,34 @@ impl Workspace {
                     }
                 },
             )))
+    }
+}
+
+impl Workspace {
+    /// The open terminals, focused; nothing while none is open.
+    pub(crate) fn show_terminals(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.get(self.active_session) {
+            self.view = View::Terminals;
+            window.focus(&s.view.focus_handle(cx));
+            cx.notify();
+        }
+    }
+
+    /// The open file tabs; nothing while none is open.
+    pub(crate) fn show_files(&mut self, cx: &mut Context<Self>) {
+        if !self.files.is_empty() {
+            self.view = View::Files;
+            cx.notify();
+        }
+    }
+
+    /// Closes the terminal or file tab in front, in those views.
+    pub(crate) fn close_front_tab(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        match self.view {
+            View::Terminals => self.close_session(self.active_session, window, cx),
+            View::Files => self.close_files_tab(self.active_files, window, cx),
+            _ => {}
+        }
     }
 }
 

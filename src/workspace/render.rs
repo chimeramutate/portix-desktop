@@ -5,7 +5,8 @@ use gpui::{ClickEvent, Context, Focusable, MouseButton, Render, Window, WindowCo
 
 use super::{View, Workspace, title};
 use super::zoom;
-use crate::app::actions::{About, CheckForUpdates, ShowAppearance, ShowMenu, ShowSettings, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
+use crate::features::ssh::profiles::{panel::{Target, Type}, profile_io::IoDialog};
+use crate::app::actions::{CloseTab, GoExtensions, GoFiles, GoProfiles, GoTerminals, GoTunnels, ImportProfiles, NewS3, NewWebDav, ShowShortcuts, About, CheckForUpdates, ShowAppearance, ShowMenu, ShowSettings, ShowTour, DialogCancel, DialogConfirm, Find, Minimize, NewProfile, Quit, Tab, TabPrev, ToggleFullScreen, UiZoomIn, UiZoomOut, UiZoomReset, Zoom};
 use crate::ui::dialogs::{self, DialogEvent};
 use crate::ui::form_widgets::{button, icon_button, icon_only_button};
 use crate::ui::icons::Glyph;
@@ -65,10 +66,11 @@ impl Render for Workspace {
         let extension_dialog = self.extension_dialog(p, cx);
         let tunnels_dialog = self.tunnels_dialog(p, cx);
         let profile_delete = self.profile_delete_dialog(p, cx);
+        let shortcuts = self.shortcuts_view(p, cx);
         let tour = self.tour_view(p, window, cx);
         let appearance = self.appearance_view(p, cx);
         let io_dialog = self.io_dialog_view(p, cx);
-        let covered = io_dialog.is_some() || file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tunnels_dialog.is_some() || profile_delete.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
+        let covered = io_dialog.is_some() || file_dialog.is_some() || card_menu.is_some() || theme_picker.is_some() || extension_dialog.is_some() || tunnels_dialog.is_some() || profile_delete.is_some() || shortcuts.is_some() || tour.is_some() || appearance.is_some() || self.asking.is_some();
 
         div()
             // A root context, so `!Terminal` holds when focus is on a rail item or button.
@@ -99,7 +101,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(cx)))
             .on_action(cx.listener(|this, _: &ShowTour, window, cx| this.show_tours_again(window, cx)))
             .on_action(cx.listener(|this, _: &ShowAppearance, window, cx| this.open_appearance(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                window.focus(&this.root_focus);
                 this.view = View::Settings;
                 cx.notify();
             }))
@@ -120,6 +123,37 @@ impl Render for Workspace {
                 this.show_profiles(window, cx);
                 this.request_panel(None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewS3, window, cx| {
+                this.show_profiles(window, cx);
+                this.request_target(Target::New(Type::S3), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewWebDav, window, cx| {
+                this.show_profiles(window, cx);
+                this.request_target(Target::New(Type::WebDav), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ImportProfiles, window, cx| {
+                this.show_profiles(window, cx);
+                this.open_io(IoDialog::Import, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoProfiles, window, cx| this.show_profiles(window, cx)))
+            .on_action(cx.listener(|this, _: &GoTerminals, window, cx| this.show_terminals(window, cx)))
+            // These views hold no focus of their own; the root keeps the keys working.
+            .on_action(cx.listener(|this, _: &GoFiles, window, cx| {
+                if !this.files.is_empty() {
+                    window.focus(&this.root_focus);
+                    this.show_files(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoTunnels, window, cx| {
+                window.focus(&this.root_focus);
+                this.show_tunnels(cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoExtensions, window, cx| {
+                window.focus(&this.root_focus);
+                this.show_extensions(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_front_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| this.open_shortcuts(window, cx)))
             .relative()
             .size_full()
             .flex()
@@ -240,6 +274,7 @@ impl Render for Workspace {
             .children(extension_dialog)
             .children(tunnels_dialog)
             .children(profile_delete)
+            .children(shortcuts)
             .children(tour)
             .children(appearance)
             .children(io_dialog)

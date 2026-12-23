@@ -6,6 +6,9 @@ mod appearance;
 mod tours;
 mod rail;
 mod settings_page;
+mod shortcuts;
+pub(crate) use app_menu::key_caps;
+pub(crate) use shortcuts::key_cap;
 mod render;
 mod terminals;
 mod toast;
@@ -231,6 +234,9 @@ pub struct Workspace {
     pub(crate) asking: Option<Asking>,
     /// Focused by dialogs without an input, so Enter and Escape still work.
     pub(crate) dialog_focus: FocusHandle,
+    /// The keyboard shortcuts list is open; where focus goes back to when it closes.
+    pub(crate) shortcuts: Option<Option<FocusHandle>>,
+    pub(crate) shortcuts_focus: FocusHandle,
     /// The profile side panel; kept across view and group switches.
     pub(crate) panel: Option<ProfilePanel>,
     /// The profile the card menu's Delete is asking about.
@@ -386,6 +392,8 @@ impl Workspace {
             attempts: Attempts::default(),
             asking: None,
             dialog_focus: cx.focus_handle(),
+            shortcuts: None,
+            shortcuts_focus: cx.focus_handle(),
             panel: None,
             deleting_profile: None,
             footer: footer::Footer::Loading,

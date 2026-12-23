@@ -5,7 +5,8 @@ use portix_ui::gpui::{App, Menu, MenuItem, OsAction};
 
 use super::actions::{
     About, CheckForUpdates, Hide, ShowAppearance, ShowTour, HideOthers, Minimize, NewProfile, OpenRepository, Quit, ReleaseNotes, ReportIssue, ShowAll, ToggleFullScreen,
-    UiZoomIn, UiZoomOut, UiZoomReset, Zoom, ShowSettings,
+    UiZoomIn, UiZoomOut, UiZoomReset, Zoom, ShowSettings, NewS3, NewWebDav, ImportProfiles, CloseTab, ShowShortcuts, GoProfiles, GoTerminals,
+    GoFiles, GoTunnels, GoExtensions,
 };
 use crate::infra::sftp::apps;
 use crate::ui::text_input;
@@ -48,7 +49,15 @@ fn menus() -> Vec<Menu> {
             ],
         });
     }
-    let mut file = vec![MenuItem::action("New Profile", NewProfile)];
+    let mut file = vec![
+        MenuItem::action("New SSH Server", NewProfile),
+        MenuItem::action("New S3 Storage", NewS3),
+        MenuItem::action("New WebDAV Connection", NewWebDav),
+        MenuItem::separator(),
+        MenuItem::action("Import Profiles\u{2026}", ImportProfiles),
+        MenuItem::separator(),
+        MenuItem::action("Close Tab", CloseTab),
+    ];
     if !mac {
         file.extend([MenuItem::separator(), MenuItem::action("Quit", Quit)]);
     }
@@ -71,6 +80,12 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Zoom Out", UiZoomOut),
                 MenuItem::action("Actual Size", UiZoomReset),
                 MenuItem::separator(),
+                MenuItem::action("Profiles", GoProfiles),
+                MenuItem::action("Terminals", GoTerminals),
+                MenuItem::action("Files", GoFiles),
+                MenuItem::action("Tunnels", GoTunnels),
+                MenuItem::action("Extensions", GoExtensions),
+                MenuItem::separator(),
                 MenuItem::action("Appearance\u{2026}", ShowAppearance),
                 MenuItem::action("Settings\u{2026}", ShowSettings),
                 MenuItem::separator(),
@@ -83,6 +98,7 @@ fn menus() -> Vec<Menu> {
         },
     ]);
     let mut help = vec![
+        MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
         MenuItem::action("Show Tour Again", ShowTour),
         MenuItem::separator(),
         MenuItem::action("Portix on GitHub", OpenRepository),

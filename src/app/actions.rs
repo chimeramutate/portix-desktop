@@ -10,7 +10,9 @@ actions!(
         Left, Right, Up, Down, Open, Tab, TabPrev, Quit, DialogConfirm, DialogCancel, NewProfile, EditProfile,
         PanelCancel, Hide, HideOthers, ShowAll, Minimize, Zoom, ToggleFullScreen, Find, ZoomIn, ZoomOut, ZoomReset,
         FindNext, FindPrev, FindClose, PathGo, PathComplete, Broadcast, UiZoomIn, UiZoomOut, UiZoomReset,
-        OpenRepository, ReleaseNotes, ReportIssue, About, CheckForUpdates, ShowMenu, ShowTour, ShowAppearance, ShowSettings
+        OpenRepository, ReleaseNotes, ReportIssue, About, CheckForUpdates, ShowMenu, ShowTour, ShowAppearance, ShowSettings,
+        GoProfiles, GoTerminals, GoFiles, GoTunnels, GoExtensions, NewS3, NewWebDav, ImportProfiles, CloseTab, DeleteProfile,
+        ShowShortcuts
     ]
 );
 
@@ -22,6 +24,16 @@ const TERM_FIND: &str = "ctrl-shift-f";
 const TERM_BROADCAST: &str = "cmd-b";
 #[cfg(not(target_os = "macos"))]
 const TERM_BROADCAST: &str = "ctrl-shift-b";
+// Off macOS Ctrl+W erases a word in the shell.
+#[cfg(target_os = "macos")]
+const CLOSE_TAB: &str = "cmd-w";
+#[cfg(not(target_os = "macos"))]
+const CLOSE_TAB: &str = "ctrl-shift-w";
+/// Delete in the profile grid; macOS has no forward Delete key on most keyboards.
+#[cfg(target_os = "macos")]
+const DELETE_PROFILE: &str = "cmd-backspace";
+#[cfg(not(target_os = "macos"))]
+const DELETE_PROFILE: &str = "delete";
 
 /// Window keys. Off macOS there is no Hide, and Ctrl+Q, Ctrl+H and Ctrl+M are
 /// keys the shell needs (XON, backspace, enter).
@@ -48,8 +60,12 @@ fn window_keys() -> Vec<KeyBinding> {
 
 /// Key bindings, by the key context they apply in.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys(window_keys());
-    cx.bind_keys([
+    cx.bind_keys(bindings());
+}
+
+pub(crate) fn bindings() -> Vec<KeyBinding> {
+    let mut all = window_keys();
+    all.extend([
         KeyBinding::new("left", Left, Some("ProfileGrid")),
         KeyBinding::new("right", Right, Some("ProfileGrid")),
         KeyBinding::new("up", Up, Some("ProfileGrid")),
@@ -90,7 +106,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", Down, Some("FileMenu")),
         KeyBinding::new("enter", DialogConfirm, Some("FileMenu")),
         KeyBinding::new("escape", DialogCancel, Some("FileMenu")),
-        KeyBinding::new("secondary-n", NewProfile, Some("ProfileGrid")),
+        // Off macOS a terminal needs Ctrl+N and Ctrl+I (Tab) itself.
+        KeyBinding::new("secondary-n", NewProfile, Some("Workspace && !Terminal")),
+        KeyBinding::new("secondary-shift-s", NewS3, Some("Workspace && !Terminal")),
+        KeyBinding::new("secondary-shift-d", NewWebDav, Some("Workspace && !Terminal")),
+        KeyBinding::new("secondary-i", ImportProfiles, Some("Workspace && !Terminal")),
+        KeyBinding::new(DELETE_PROFILE, DeleteProfile, Some("ProfileGrid")),
+        KeyBinding::new("secondary-1", GoProfiles, Some("Workspace")),
+        KeyBinding::new("secondary-2", GoTerminals, Some("Workspace")),
+        KeyBinding::new("secondary-3", GoFiles, Some("Workspace")),
+        KeyBinding::new("secondary-4", GoTunnels, Some("Workspace")),
+        KeyBinding::new("secondary-5", GoExtensions, Some("Workspace")),
+        KeyBinding::new("secondary-,", ShowSettings, Some("Workspace")),
+        KeyBinding::new("secondary-/", ShowShortcuts, Some("Workspace")),
+        KeyBinding::new(CLOSE_TAB, CloseTab, Some("Workspace")),
         KeyBinding::new("secondary-e", EditProfile, Some("ProfileGrid")),
         KeyBinding::new("escape", PanelCancel, Some("ProfilePanel")),
         KeyBinding::new("backspace", text_input::Backspace, Some("TextInput")),
@@ -121,4 +150,5 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", text_input::SuggestAccept, Some("Suggest")),
         KeyBinding::new("escape", text_input::SuggestClose, Some("Suggest")),
     ]);
+    all
 }
