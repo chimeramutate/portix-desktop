@@ -490,10 +490,10 @@ impl Render for DraggedPane {
     }
 }
 
-/// Whether `nodes` hold a log or viewer, panes, or a body that fills, which fill the height they get.
+/// Whether `nodes` hold a log or viewer or panes, which need the height they get. A filling form is not one: it scrolls its column when it does not fit.
 fn fills(nodes: &[Node]) -> bool {
     let mut found = false;
-    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. } | Node::Web { height: None, .. }) || matches!(c, Node::Form { fields, .. } if fields.iter().any(|f| f.fill && f.multiline))));
+    nodes.iter().for_each(|n| each(n, &mut |c| found |= matches!(c, Node::Log { .. } | Node::Viewer { .. } | Node::Panes { .. } | Node::Aside { .. } | Node::Web { height: None, .. })));
     found
 }
 
@@ -2201,18 +2201,18 @@ impl Workspace {
                 }
                 // A form with a body to write takes the page's width.
                 let wide = fields.iter().any(|f| f.multiline);
-                // A body that fills takes the height left, and its form with it.
+                // A body that fills takes the height left, and its form with it; no min_h_0, so they never shrink below their content and the column scrolls.
                 let grows = |f: &Field| f.fill && f.multiline;
                 div()
                     .w_full()
                     .when(!wide, |d| d.max_w(px(420.)))
-                    .when(fields.iter().any(grows), |d| d.flex_1().min_h_0())
+                    .when(fields.iter().any(grows), |d| d.flex_1())
                     .flex()
                     .flex_col()
                     .gap_3()
                     .children(fields.iter().zip(inputs).map(|(f, (_, _, input))| {
                         let shown = if f.placeholder.is_empty() { f.label.clone() } else { format!("{} (e.g. {})", f.label, f.placeholder) };
-                        field(p, &shown, input.into_any_element()).when(grows(f), |d| d.flex_1().min_h_0())
+                        field(p, &shown, input.into_any_element()).when(grows(f), |d| d.flex_1())
                     }))
                     .when(!submit.is_empty(), |d| d.child(div().flex().child(send_button)))
                     .into_any_element()
@@ -2975,8 +2975,15 @@ impl Workspace {
     fn pane_column(&self, key: &Key, side: &str, nodes: &[Node], below: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let column = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}", key.1))).min_h_0().flex().flex_col().gap_3();
         let column = if below { column.w_full().min_h(px(120.)) } else { column.min_w(px(280.)).h_full() };
-        let column = if fills(nodes) { column } else { column.overflow_y_scroll() };
-        column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)))
+        if fills(nodes) {
+            return column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)));
+        }
+        // Tabs on top stay put; what they show scrolls under them.
+        let Some((head @ Node::Tabs { .. }, body)) = nodes.split_first() else {
+            return column.overflow_y_scroll().children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)));
+        };
+        let scroller = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}-body", key.1))).flex_1().min_h_0().flex().flex_col().gap_3().overflow_y_scroll().children(body.iter().map(|n| self.ext_node(key, n, p, cx)));
+        column.child(div().flex_none().child(self.ext_node(key, head, p, cx))).child(scroller)
     }
 
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
