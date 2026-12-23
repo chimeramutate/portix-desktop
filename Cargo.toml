@@ -1,6 +1,6 @@
 [package]
 name = "portix-desktop"
-version = "0.1.27"
+version = "0.1.28"
 edition = "2024"
 license = "Apache-2.0"
 description = "SSH terminals and SFTP files, in one fast native app."
@@ -35,7 +35,7 @@ wasmtime-wasi = "=48.0.12"
 # Downloads the Store's list and packages (rustls, no OpenSSL).
 ureq = "3"
 url = "2"
-portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "cd13cfb108e605788ac063817dd6ee9b39b970d2" }
+portix-ssh = { git = "https://github.com/chimeramutate/portix-ssh", rev = "ef1ba54540ae57cf60bcaa035285305ad897f9df" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
 # gRPC for extensions: HTTP/2 over TCP or TLS.
 h2 = "0.4"
