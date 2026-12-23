@@ -2975,8 +2975,15 @@ impl Workspace {
     fn pane_column(&self, key: &Key, side: &str, nodes: &[Node], below: bool, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let column = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}", key.1))).min_h_0().flex().flex_col().gap_3();
         let column = if below { column.w_full().min_h(px(120.)) } else { column.min_w(px(280.)).h_full() };
-        let column = if fills(nodes) { column } else { column.overflow_y_scroll() };
-        column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)))
+        if fills(nodes) {
+            return column.children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)));
+        }
+        // Tabs on top stay put; what they show scrolls under them.
+        let Some((head @ Node::Tabs { .. }, body)) = nodes.split_first() else {
+            return column.overflow_y_scroll().children(nodes.iter().map(|n| self.ext_node(key, n, p, cx)));
+        };
+        let scroller = div().id(gpui::SharedString::from(format!("x-{}-pane-{side}-body", key.1))).flex_1().min_h_0().flex().flex_col().gap_3().overflow_y_scroll().children(body.iter().map(|n| self.ext_node(key, n, p, cx)));
+        column.child(div().flex_none().child(self.ext_node(key, head, p, cx))).child(scroller)
     }
 
     fn nav(&self, key: &Key, id: &str, groups: &[NavGroup], selected: Option<&str>, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
