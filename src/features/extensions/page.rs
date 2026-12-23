@@ -216,6 +216,8 @@ pub struct Pages {
     docking: Option<(Key, Option<bool>)>,
     /// A hotbar tile's right-click menu: (view, hotbar id, tile id, where).
     hotbar_menu: Option<(Key, String, String, gpui::Point<gpui::Pixels>)>,
+    /// Each copy table's width in the last frame, by view and table id.
+    table_width: Rc<RefCell<HashMap<(Key, String), f32>>>,
     /// The cell of a copy table copied last: (view, table, row, column).
     copied_cell: Option<(Key, String, usize, usize)>,
     /// The text a box copied last, with its view and when: its box says "Copied" for a moment.
@@ -2433,6 +2435,12 @@ impl Workspace {
                 (cells.max(word(c, 7.5)) + if i == 0 { 20. } else { 8. }).min(360.)
             })
             .collect();
+        // A table narrower than its columns' floors stacks each row's cells, the first
+        // as a quiet label over the rest, rather than breaking words or running past its edge.
+        let widths = self.extensions.pages.table_width.clone();
+        let at = (key.clone(), id.to_owned());
+        let room = widths.borrow().get(&at).map(|w| w - 24. - 16. * columns.len().saturating_sub(1) as f32);
+        let stack = columns.len() > 1 && room.is_some_and(|room| floor.iter().sum::<f32>() > room);
         let col = move |i: usize| div().flex_basis(px(basis.get(i).copied().unwrap_or(96.))).flex_grow().flex_shrink().min_w(px(floor.get(i).copied().unwrap_or(0.)));
         let copied = self.extensions.pages.copied_cell.as_ref().filter(|(k, t, ..)| k == key && t == id).map(|(_, _, r, c)| (*r, *c));
         let header = div()
@@ -2447,12 +2455,12 @@ impl Workspace {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.muted))
             .children(columns.iter().enumerate().map(|(i, c)| col(i).child(c.clone())));
+        let col = move |i: usize| if stack { div().min_w_0() } else { col(i) };
         let last = rows.len().saturating_sub(1);
         let body = rows.iter().enumerate().map(|(ri, r)| {
             div()
                 .flex()
-                .items_start()
-                .gap_4()
+                .map(|d| if stack { d.flex_col().gap(px(2.)) } else { d.items_start().gap_4() })
                 .px_3()
                 .py(px(8.))
                 .text_sm()
@@ -2463,6 +2471,7 @@ impl Workspace {
                     let (this, k, tid, value) = (cx.entity().downgrade(), key.clone(), id.to_owned(), text.clone());
                     let color = match (ci, r.status) {
                         (1, Some(s)) if s != Status::Ok => status_color(p, s),
+                        (0, _) if stack => p.muted,
                         _ => p.text,
                     };
                     col(ci)
@@ -2477,6 +2486,7 @@ impl Workspace {
                                 .rounded(px(4.))
                                 .cursor_pointer()
                                 .text_color(rgb(if done { p.accent } else { color }))
+                                .when(stack && ci == 0, |d| d.text_xs())
                                 .hover(|h| h.bg(rgb(p.surface_dark)))
                                 .when(ci == 0 && r.status.is_some(), |d| d.child(div().mt(px(6.)).size(px(8.)).flex_none().rounded_full().bg(rgb(status_color(p, r.status.unwrap_or(Status::Neutral))))))
                                 .child(div().min_w_0().child(text.clone()))
@@ -2491,7 +2501,17 @@ impl Workspace {
                         )
                 }))
         });
-        div().flex().flex_col().flex_none().rounded(px(6.)).border_1().border_color(rgb(p.border)).overflow_hidden().child(header).children(body)
+        // Its width for the next frame; a change draws again so the floors follow at once.
+        let measure = gpui::canvas(
+            move |bounds, window, _| {
+                let w = f32::from(bounds.size.width);
+                if widths.borrow_mut().insert(at.clone(), w).is_none_or(|was| (was - w).abs() > 0.5) {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        );
+        div().relative().flex().flex_col().flex_none().rounded(px(6.)).border_1().border_color(rgb(p.border)).overflow_hidden().child(measure.absolute().top_0().left_0().size_full()).when(!stack, |d| d.child(header)).children(body)
     }
 
     /// A list of sections in groups, like a cluster browser's side bar.
@@ -3787,6 +3807,10 @@ impl Workspace {
                 Some((end, _)) => format!("{} \u{2026}", &line.text[..end]),
                 None => line.text.clone(),
             };
+            // Code keeps its indent apart, so a wrapped row starts under the line's text
+            // rather than at the left edge; a row of only spaces keeps them as its text.
+            let lead = if code { message.len() - message.trim_start_matches([' ', '\t']).len() } else { 0 };
+            let lead = if lead == message.len() { 0 } else { lead };
             let (this_down, this_move, this_up) = (this.clone(), this.clone(), this.clone());
             let (k_down, k_move, k_up, all) = (list_key.clone(), list_key.clone(), list_key.clone(), list_rows.clone());
             // Several lines picked: whole rows; text in one line: just that text.
@@ -3810,7 +3834,15 @@ impl Workspace {
                 }
                 highlights.extend(code_highlights(&message[from..], p).into_iter().map(|(r, h)| (r.start + from..r.end + from, h)));
             }
-            let styled = StyledText::new(message.clone()).with_highlights(highlights);
+            let highlights: Vec<_> = highlights
+                .into_iter()
+                .filter_map(|(r, h)| {
+                    let r = r.start.max(lead) - lead..r.end.max(lead) - lead;
+                    (!r.is_empty()).then_some((r, h))
+                })
+                .collect();
+            let indent = (lead > 0).then(|| div().flex_none().child(message[..lead].to_owned()));
+            let styled = StyledText::new(message[lead..].to_owned()).with_highlights(highlights);
             let layout = styled.layout().clone();
             let (at_down, at_move) = (layout.clone(), layout.clone());
             // The match to bring into view is in this line: once laid out, scroll
@@ -3818,7 +3850,7 @@ impl Workspace {
             let aim_here = aim.clone().filter(|a| a.get().is_some_and(|(l, _)| l == ix));
             let aim_list = aim_list.clone();
             let len = message.len();
-            let at = move |l: &gpui::TextLayout, pos| l.index_for_position(pos).unwrap_or_else(|i| i).min(len);
+            let at = move |l: &gpui::TextLayout, pos| (l.index_for_position(pos).unwrap_or_else(|i| i) + lead).min(len);
             let hover = p.selected_soft;
             div()
                 .id(gpui::SharedString::from(format!("{list_id}-{ix}")))
@@ -3894,10 +3926,10 @@ impl Workspace {
                     )
                 })
                 // The message wraps in the room left; a cut line says what is left under it.
-                .child(div().flex_1().min_w_0().flex().flex_col().when(code, |d| d.pl(px(8.))).child(div().relative().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).children(guide_lines(&list_rows, row_guides.get(ix), p)).child(styled).when_some(aim_here, |d, aim| {
+                .child(div().flex_1().min_w_0().flex().flex_col().when(code, |d| d.pl(px(8.))).child(div().relative().cursor(gpui::CursorStyle::IBeam).text_color(rgb(text_color)).flex().children(guide_lines(&list_rows, row_guides.get(ix), p)).children(indent).child(div().flex_1().min_w_0().child(styled)).when_some(aim_here, |d, aim| {
                     d.on_children_prepainted(move |bounds, window, _| {
                         let (Some(text), Some((_, at))) = (bounds.first(), aim.take()) else { return };
-                        let Some(pos) = layout.position_for_index(at) else { return };
+                        let Some(pos) = layout.position_for_index(at.saturating_sub(lead)) else { return };
                         let down = pos.y - text.origin.y + px(4.) - px(36.);
                         // The list is mid-layout here and holds its state: scroll once it is done.
                         if down > px(0.) {
